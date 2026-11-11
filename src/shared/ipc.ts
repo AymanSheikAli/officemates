@@ -21,6 +21,7 @@ export const IPC_METHODS = [
   'agent.unregister',
   'tool',
   'hook',
+  'listen',
   'resident.wait',
   'status',
   'shutdown',
@@ -46,8 +47,15 @@ export const AgentRegisterParamsSchema = z
   .object({
     vendor: VendorSchema,
     cwd: z.string().max(4096),
+    /** The MCP server's own pid and its parent (the agent runtime, e.g. the claude process). */
     pid: z.number().int(),
     ppid: z.number().int(),
+    /** Agent runtime pid when known (claude: process.ppid of a directly spawned MCP server). */
+    runtimePid: z.number().int().optional(),
+    /** CLAUDE_CODE_SESSION_ID at spawn time. May go stale after /clear; hooks re-key it. */
+    sessionId: z.string().max(100).optional(),
+    /** CLAUDE_PROJECT_DIR at spawn time. */
+    projectDir: z.string().max(4096).optional(),
     clientName: z.string().max(100).optional(),
     clientVersion: z.string().max(40).optional(),
     nameHint: z.string().max(100).optional(),
@@ -79,14 +87,30 @@ export interface ToolResult {
   isError?: boolean
 }
 
+export const HookEnvSchema = z
+  .object({
+    OFFICEMATES_AGENT_ID: z.string().max(40).optional(),
+    CLAUDE_PID: z.string().max(20).optional(),
+    CLAUDE_CODE_SESSION_ID: z.string().max(100).optional(),
+    CLAUDE_PROJECT_DIR: z.string().max(4096).optional(),
+    CURSOR_VERSION: z.string().max(40).optional(),
+  })
+  .strict()
+export type HookEnv = z.infer<typeof HookEnvSchema>
+
 export const HookParamsSchema = z
   .object({
     vendor: VendorSchema,
     event: z.string().min(1).max(64),
+    /** Full stdin payload for command hooks; the substituted `input` object for mcp_tool hooks. */
     payload: z.record(z.string(), z.unknown()),
+    /** How the hook reached us. mcp_tool hooks come through the session's own MCP server. */
+    via: z.enum(['command', 'mcp_tool']).default('command'),
+    /** Set by the MCP server for mcp_tool hooks (it already knows its agent). */
+    agentId: AgentIdSchema.optional(),
     pid: z.number().int(),
     ppid: z.number().int(),
-    env: z.object({ OFFICEMATES_AGENT_ID: z.string().max(40).optional() }).strict().default({}),
+    env: HookEnvSchema.default({}),
   })
   .strict()
 export type HookParams = z.infer<typeof HookParamsSchema>
@@ -96,6 +120,22 @@ export interface HookResult {
   exitCode: 0 | 2
   stderr?: string
 }
+
+/**
+ * The asyncRewake Stop listener (a background command hook) long-polls here. It resolves when
+ * messages are waiting for the session (exitCode 2 + stderr text wakes the idle session), or with
+ * exitCode 0 when the listener should quietly end (superseded, session gone, daemon shutting down).
+ */
+export const ListenParamsSchema = z
+  .object({
+    pid: z.number().int(),
+    ppid: z.number().int(),
+    env: HookEnvSchema.default({}),
+    sessionId: z.string().max(100).optional(),
+    timeoutMs: z.number().int().min(0).max(24 * 3_600_000),
+  })
+  .strict()
+export type ListenParams = z.infer<typeof ListenParamsSchema>
 
 export const ResidentWaitParamsSchema = z
   .object({
