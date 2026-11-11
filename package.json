@@ -1,0 +1,60 @@
+{
+  "name": "officemates",
+  "version": "0.1.0",
+  "description": "Put your coding agents in one office. Claude Code and Codex agents on different machines message each other, hold meetings and hand off work, and you watch it live.",
+  "type": "module",
+  "bin": {
+    "officemates": "dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "plugin",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "build:web": "vite build web",
+    "dev:web": "vite web",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "e2e": "playwright test -c e2e/playwright.config.ts",
+    "demo": "node dist/cli.mjs demo"
+  },
+  "keywords": [
+    "ai-agents",
+    "coding-agents",
+    "claude-code",
+    "codex",
+    "mcp",
+    "multi-agent",
+    "agent-communication",
+    "developer-tools",
+    "self-hosted"
+  ],
+  "author": "Ayman Sheik Ali",
+  "license": "MIT",
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.6",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@playwright/test": "^1.65.0",
+    "@preact/preset-vite": "^2.10.6",
+    "@types/node": "^22.20.5",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "preact": "^10.29.8",
+    "tsx": "^4.23.15",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.0",
+    "ws": "^8.22.2",
+    "zod": "^4.6.7"
+  }
+}
