@@ -52,6 +52,8 @@ jobs:
       - run: npm ci
       # The browser Playwright bundles, with the system libraries it needs.
       - run: npx playwright install --with-deps chromium
+      # The motion test records office.mp4 with ffmpeg.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: npm run e2e
       - name: Keep screenshots and traces of a failed run
         if: failure()

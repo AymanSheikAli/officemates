@@ -4,6 +4,8 @@
     "includes": [
       "**",
       "!**/dist",
+      "!plugin/hooks/hooks.json",
+      "!plugin/.claude-plugin/plugin.json",
       "!**/node_modules",
       "!**/coverage",
       "!**/.dev",
@@ -28,7 +30,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "recommended": true,
+      "preset": "recommended",
       "suspicious": { "noExplicitAny": "warn" },
       "style": { "noNonNullAssertion": "off" }
     }

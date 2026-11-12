@@ -44,6 +44,11 @@ interface CardEl {
   live: boolean
   sent: 'allow' | 'deny' | null
   truncated: boolean
+  /** Re-measures the command box when its size changes (late font loads, first layout). */
+  ro: ResizeObserver | null
+  measurePending: boolean
+  /** Last placement written to the DOM; small wobble (breathing, a raised hand) is ignored. */
+  placed: { x: number; y: number; k: number; tail: string; tailOff: number } | null
   leaving: number
   w: number
   h: number
@@ -96,7 +101,14 @@ export class CardLayer {
   constructor(
     private readonly host: HTMLElement,
     private readonly actions: CardActions,
-  ) {}
+  ) {
+    // Web fonts can land after the first measurement and change how many rows a command takes.
+    document.fonts?.ready
+      .then(() => {
+        for (const c of this.cards.values()) this.refresh(c)
+      })
+      .catch(() => {})
+  }
 
   size(key: string): { w: number; h: number } | null {
     const c = this.cards.get(key)
@@ -158,6 +170,9 @@ export class CardLayer {
       live: false,
       sent: null,
       truncated: false,
+      ro: null,
+      measurePending: false,
+      placed: null,
       leaving: 0,
       w: 0,
       h: 0,
@@ -196,6 +211,19 @@ export class CardLayer {
       ev.stopPropagation()
       this.actions.step(1)
     })
+    if (typeof ResizeObserver !== 'undefined') {
+      // Measuring once is not enough: a card measured before layout or before its monospace font arrived
+      // would look clipped and keep Allow disabled for good. Re-measure on the next frame after any resize.
+      c.ro = new ResizeObserver(() => {
+        if (c.measurePending) return
+        c.measurePending = true
+        requestAnimationFrame(() => {
+          c.measurePending = false
+          if (this.cards.get(c.key) === c) this.refresh(c)
+        })
+      })
+      c.ro.observe(cmd)
+    }
     allow.setAttribute('aria-describedby', id)
     for (const ev of ['pointerdown', 'wheel', 'dblclick'] as const)
       root.addEventListener(ev, (e) => e.stopPropagation())
@@ -208,6 +236,12 @@ export class CardLayer {
     const id = c.approvalId
     const open = !!id && this.expanded.has(id)
     c.cmd.classList.toggle('expanded', open)
+    if (!c.cmd.isConnected || c.cmd.clientHeight === 0) {
+      // Not laid out yet: nothing can be read or clicked, and the ResizeObserver measures again once it is.
+      c.w = c.inner.offsetWidth
+      c.h = c.inner.offsetHeight
+      return
+    }
     c.cmd.removeAttribute('data-clip')
     const over = c.cmd.scrollHeight - c.cmd.clientHeight
     c.truncated = over > 1 && !open
@@ -343,17 +377,28 @@ export class CardLayer {
           c.expires.textContent = fmtLeft(c.expiresAt - F.wall)
         }
       }
-      c.inner.classList.toggle('tail-up', p.tail === 'up')
-      c.inner.classList.toggle('tail-none', p.tail === 'none')
-      c.root.classList.toggle('docked', p.tail === 'none')
-      const tail = (p.tailX - p.x) / p.k
-      c.root.style.setProperty(
-        '--tail',
-        `${Math.max(-c.w / 2 + 18, Math.min(c.w / 2 - 18, tail)).toFixed(1)}px`,
-      )
-      const anchor = p.tail === 'up' ? '-50%, 0' : '-50%, -100%'
-      c.root.style.transformOrigin = p.tail === 'up' ? '50% 0' : '50% 100%'
-      c.root.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(${anchor}) scale(${p.k.toFixed(3)})`
+      const tailOff = Math.max(-c.w / 2 + 18, Math.min(c.w / 2 - 18, (p.tailX - p.x) / p.k))
+      // The card is anchored to an animated character. Following every sub-pixel bob would keep the
+      // Allow button moving under the cursor, so it only moves for real changes: the camera, the layout,
+      // or the agent walking somewhere else.
+      const last = c.placed
+      const moved =
+        !last ||
+        last.tail !== p.tail ||
+        Math.abs(last.x - p.x) > 3 ||
+        Math.abs(last.y - p.y) > 3 ||
+        Math.abs(last.k - p.k) > 0.02 * last.k ||
+        Math.abs(last.tailOff - tailOff) > 3
+      if (moved) {
+        c.placed = { x: p.x, y: p.y, k: p.k, tail: p.tail, tailOff }
+        c.inner.classList.toggle('tail-up', p.tail === 'up')
+        c.inner.classList.toggle('tail-none', p.tail === 'none')
+        c.root.classList.toggle('docked', p.tail === 'none')
+        c.root.style.setProperty('--tail', `${tailOff.toFixed(1)}px`)
+        const anchor = p.tail === 'up' ? '-50%, 0' : '-50%, -100%'
+        c.root.style.transformOrigin = p.tail === 'up' ? '50% 0' : '50% 100%'
+        c.root.style.transform = `translate3d(${p.x.toFixed(1)}px, ${p.y.toFixed(1)}px, 0) translate(${anchor}) scale(${p.k.toFixed(3)})`
+      }
     }
     for (const [key, c] of this.cards) {
       if (seen.has(key)) continue
@@ -361,6 +406,7 @@ export class CardLayer {
         c.leaving = performance.now()
         c.root.classList.add('ocard-leave')
       } else if (performance.now() - c.leaving > 260) {
+        c.ro?.disconnect()
         c.root.remove()
         this.cards.delete(key)
       }
@@ -368,7 +414,10 @@ export class CardLayer {
   }
 
   clear(): void {
-    for (const c of this.cards.values()) c.root.remove()
+    for (const c of this.cards.values()) {
+      c.ro?.disconnect()
+      c.root.remove()
+    }
     this.cards.clear()
   }
 }

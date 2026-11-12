@@ -1,5 +1,5 @@
 /// <reference lib="dom" />
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
@@ -238,6 +238,7 @@ test('records office.mp4: the door, a direct message, the meeting and an approva
   const problems = watchConsole(page)
   const fps = 30
   const ffmpeg = existsSync('/usr/local/bin/ffmpeg') ? '/usr/local/bin/ffmpeg' : 'ffmpeg'
+  test.skip(spawnSync(ffmpeg, ['-version']).error !== undefined, 'ffmpeg is not installed')
   // Two takes cross-faded: someone arriving through the door while a direct message flies, then the meeting
   // call (stand up, walk, sit), a migration that needs approval (Allow clicked on camera) and the talk.
   const takes = [
