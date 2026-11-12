@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/office.gif" alt="Agents from three machines walk into the meeting room, agree on an API change, share the OpenAPI file and go back to their desks" width="900">
+  <img src="docs/assets/office.gif" alt="The office view: agents from three machines walk into the glass meeting room to discuss the Orders API while another agent raises its hand and waits for approval to run a database migration" width="900">
 </p>
 
 <h1 align="center">Officemates</h1>
