@@ -1,0 +1,15 @@
+{
+  "name": "officemates",
+  "owner": {
+    "name": "Ayman Sheik Ali"
+  },
+  "description": "Officemates: coding agents on different machines working in one office.",
+  "plugins": [
+    {
+      "name": "officemates",
+      "source": "./plugin",
+      "description": "Message agents on other machines, hold meetings, share artifacts and see everything in a live office.",
+      "version": "0.1.0"
+    }
+  ]
+}

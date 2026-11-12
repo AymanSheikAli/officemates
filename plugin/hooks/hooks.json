@@ -1,0 +1,273 @@
+{
+  "description": "Officemates: live status in the office, delivery of colleagues' messages and an approval gate for risky actions a colleague triggered.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "SessionStart"],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "SessionEnd"],
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "UserPromptSubmit",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "prompt": "${prompt}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "PreToolUse",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "tool_name": "${tool_name}",
+              "tool_use_id": "${tool_use_id}",
+              "tool_input": "${tool_input}"
+            },
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "PostToolUse",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "tool_name": "${tool_name}",
+              "tool_use_id": "${tool_use_id}",
+              "duration_ms": "${duration_ms}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "PostToolUseFailure",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "tool_name": "${tool_name}",
+              "tool_use_id": "${tool_use_id}",
+              "tool_input": "${tool_input}",
+              "error": "${error}",
+              "is_interrupt": "${is_interrupt}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "PostToolBatch",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "PermissionRequest",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "tool_name": "${tool_name}",
+              "tool_input": "${tool_input}"
+            },
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "Stop",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "stop_hook_active": "${stop_hook_active}",
+              "background_tasks": "${background_tasks}",
+              "last_assistant_message": "${last_assistant_message}",
+              "transcript_path": "${transcript_path}"
+            },
+            "timeout": 300
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "listen"],
+            "timeout": 86400,
+            "async": true,
+            "asyncRewake": true
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "StopFailure",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "error": "${error}",
+              "error_details": "${error_details}"
+            },
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "SubagentStart",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:officemates:officemates",
+            "tool": "_hook",
+            "input": {
+              "hook_event_name": "SubagentStop",
+              "session_id": "${session_id}",
+              "prompt_id": "${prompt_id}",
+              "cwd": "${cwd}",
+              "permission_mode": "${permission_mode}",
+              "agent_id": "${agent_id}",
+              "agent_type": "${agent_type}",
+              "stop_hook_active": "${stop_hook_active}",
+              "last_assistant_message": "${last_assistant_message}"
+            },
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

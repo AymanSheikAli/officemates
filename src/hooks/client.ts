@@ -2,11 +2,19 @@
 // Used for the events that cannot go through mcp_tool hooks (SessionStart, SessionEnd) and for the
 // asyncRewake Stop listener (`listen`), which wakes an idle session when a colleague's message lands.
 // It must never break the agent session: every failure path exits 0 silently.
+import { existsSync } from 'node:fs'
 import { IpcCallError, IpcClient } from '../shared/ipc-client'
-import { daemonSocketPath, officematesHome } from '../shared/paths'
+import { daemonSocketPath, homePaths, officematesHome } from '../shared/paths'
 
 const STDIN_MAX = 8 * 1024 * 1024
 const LISTEN_MAX_MS = 12 * 60 * 60 * 1000
+/**
+ * A listener that never reached the daemon gives up quickly: every Stop starts a new one, and one that
+ * lingered would pile up behind each turn (and keep a stream-json `claude -p` from exiting).
+ */
+const LISTEN_NEVER_CONNECTED_MS = 8_000
+/** After losing a daemon it was talking to (restart, upgrade), a listener keeps trying this long. */
+const LISTEN_RECONNECT_MS = 120_000
 const ENV_KEYS = [
   'OFFICEMATES_AGENT_ID',
   'CLAUDE_PID',
@@ -62,16 +70,29 @@ function emit(answer: HookAnswer | undefined): number {
   return answer?.exitCode === 2 ? 2 : 0
 }
 
-async function runListen(payload: Record<string, unknown>): Promise<number> {
+export interface ListenOptions {
+  neverConnectedMs?: number
+  reconnectMs?: number
+}
+
+export async function runListen(payload: Record<string, unknown>, opts: ListenOptions = {}): Promise<number> {
   // Keep listening across daemon restarts until the deadline; the daemon decides when to wake (exit 2)
   // or to retire this listener (exit 0, e.g. superseded by a newer listener for the same session).
+  const home = officematesHome()
+  // Not joined to a hub: no daemon will ever answer, so there is nothing to wait for.
+  if (!existsSync(homePaths(home).config)) return 0
+  const neverConnectedMs = opts.neverConnectedMs ?? LISTEN_NEVER_CONNECTED_MS
+  const reconnectMs = opts.reconnectMs ?? LISTEN_RECONNECT_MS
   const deadline = Date.now() + LISTEN_MAX_MS
   const sessionId = typeof payload.session_id === 'string' ? payload.session_id : undefined
   let backoff = 1000
+  let everConnected = false
+  let downSince = Date.now()
   while (Date.now() < deadline) {
     let client: IpcClient | undefined
     try {
-      client = await IpcClient.connect(daemonSocketPath(officematesHome()), 1500)
+      client = await IpcClient.connect(daemonSocketPath(home), 1500)
+      everConnected = true
       backoff = 1000
       const answer = await client.call<HookAnswer>(
         'listen',
@@ -81,7 +102,12 @@ async function runListen(payload: Record<string, unknown>): Promise<number> {
       return emit(answer)
     } catch (err) {
       if (err instanceof IpcCallError && err.code !== 'unavailable' && err.code !== 'timeout') return 0
-      await sleep(backoff)
+      // Lost a daemon we were connected to: the outage starts now.
+      if (client) downSince = Date.now()
+      const limit = everConnected ? reconnectMs : neverConnectedMs
+      const left = downSince + limit - Date.now()
+      if (left <= 0) return 0
+      await sleep(Math.min(backoff, left))
       backoff = Math.min(backoff * 2, 30_000)
     } finally {
       client?.close()
@@ -112,7 +138,15 @@ export async function runHookClient(argv: string[]): Promise<number> {
     client = await IpcClient.connect(daemonSocketPath(officematesHome()), 1500)
     const answer = await client.call<HookAnswer>(
       'hook',
-      { vendor, event, payload: record, via: 'command', pid: process.pid, ppid: process.ppid, env: pickEnv() },
+      {
+        vendor,
+        event,
+        payload: record,
+        via: 'command',
+        pid: process.pid,
+        ppid: process.ppid,
+        env: pickEnv(),
+      },
       // SessionEnd has a 1.5 s budget in Claude Code; everything else here is quick too.
       event === 'SessionEnd' ? 1200 : 5000,
     )
