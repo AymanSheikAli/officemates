@@ -4,6 +4,7 @@ import { adminTokenMatches } from './admin'
 import type { HubCore } from './core'
 import type { SessionRow } from './db'
 import { FAILURE_WINDOWS } from './directory'
+import { addressKey } from './http'
 import { SlidingWindowLimiter } from './ratelimit'
 
 export const SESSION_COOKIE = 'om_session'
@@ -57,15 +58,16 @@ export class OperatorAuth {
   /** Returns the new session token for the cookie. The admin token hash is read fresh, so rotations apply at once. */
   login(token: string, ip: string): { token: string; expiresAt: number } {
     const now = this.core.now()
-    const wait = this.failures.retryAfter(ip, now)
+    const address = addressKey(ip)
+    const wait = this.failures.retryAfter(address, now)
     if (wait > 0) {
       throw new OfficematesError('rate_limited', 'too many failed logins; try again later', {
         retryAfterMs: wait,
       })
     }
     if (!adminTokenMatches(this.core.db, token)) {
-      this.failures.hit(ip, now)
-      this.core.audit('anonymous', 'login.fail', null, { ip })
+      this.failures.hit(address, now)
+      this.core.anonAudit.record('login.fail', ip, null, {}, now)
       throw new OfficematesError('unauthorized', 'invalid token')
     }
     const session = randomToken(32)

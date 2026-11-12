@@ -57,7 +57,21 @@ export class Meetings {
       }
     }
     if (missing.length > 0) throw new OfficematesError('not_found', `unknown agent(s): ${missing.join(', ')}`)
-    this.core.messaging.rateCheck(creator.id, now)
+    // Open meetings are in every welcome and snapshot: one agent or machine cannot pile them up.
+    const { openMeetingsPerAgent, openMeetingsPerDevice } = this.core.limits
+    if (this.db.countOpenMeetingsBy({ agentId: creator.id }) >= openMeetingsPerAgent) {
+      throw new OfficematesError(
+        'conflict',
+        `you already host ${openMeetingsPerAgent} open meetings; end one before starting another`,
+      )
+    }
+    if (this.db.countOpenMeetingsBy({ deviceId }) >= openMeetingsPerDevice) {
+      throw new OfficematesError(
+        'conflict',
+        `agents on this machine already host ${openMeetingsPerDevice} open meetings; end one first`,
+      )
+    }
+    this.core.messaging.rateCheck(creator, now)
     const limits = this.core.policy.settings.meeting
     const room: RoomRow = {
       id: newRoomId(now),

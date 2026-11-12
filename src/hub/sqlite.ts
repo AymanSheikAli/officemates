@@ -28,6 +28,16 @@ export function loadSqlite(): SqliteModule {
   return cached
 }
 
+type DatabaseClass = SqliteModule['DatabaseSync']
+
+/**
+ * The database class under its current name. Node 26 renamed DatabaseSync to Database and keeps the old
+ * name only as a deprecated alias, so the new name wins wherever it exists.
+ */
+export function databaseClass(mod: SqliteModule = loadSqlite()): DatabaseClass {
+  return (mod as SqliteModule & { Database?: DatabaseClass }).Database ?? mod.DatabaseSync
+}
+
 export function isSqliteExperimentalWarning(warning: string | Error, rest: readonly unknown[]): boolean {
   const message = typeof warning === 'string' ? warning : warning.message
   const opt = rest[0]

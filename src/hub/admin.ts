@@ -79,3 +79,32 @@ export function rotateAdminToken(dataDir: string): string {
     db.close()
   }
 }
+
+export interface AuditSummary {
+  /** Rows that verified, from the first one on. */
+  verified: number
+  ok: boolean
+  /** seq of the first row that does not verify. */
+  brokenAt?: number
+  head?: { seq: number; hash: string }
+}
+
+/**
+ * CLI: verifies the whole audit chain of a hub data dir (the hub may be running) and returns its head.
+ * Kept somewhere else, the head lets an operator notice later that newest rows were deleted.
+ */
+export function auditSummaryInDataDir(dataDir: string): AuditSummary {
+  const db = HubDb.open(dataDir, { create: false })
+  try {
+    const check = db.verifyAuditChain()
+    const head = db.auditHead()
+    return {
+      verified: check.checked,
+      ok: check.ok,
+      ...(check.brokenAt !== undefined ? { brokenAt: check.brokenAt } : {}),
+      ...(head ? { head } : {}),
+    }
+  } finally {
+    db.close()
+  }
+}

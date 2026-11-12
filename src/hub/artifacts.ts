@@ -9,14 +9,64 @@ import {
   type Principal,
 } from '../shared/protocol'
 import type { HubCore } from './core'
+import { AmountWindow } from './ratelimit'
 
 type ArtifactPut = Extract<DeviceToHubFrame, { t: 'artifact.put' }>
 
+const MB = 1024 * 1024
+
 export class Artifacts {
+  private readonly bytes = new AmountWindow(60_000)
+
   constructor(private readonly core: HubCore) {}
 
   private get db() {
     return this.core.db
+  }
+
+  /** Housekeeping: limiter memory, and only the newest versions of each artifact are kept. */
+  prune(now: number): void {
+    this.bytes.prune(now)
+    const removed = this.db.pruneArtifactVersions(this.core.limits.artifactVersionsKept)
+    if (removed > 0) this.core.log.info('removed old artifact versions', { removed })
+  }
+
+  /** Operator action. Returns how many versions were deleted. */
+  remove(name: string, version: number | undefined, actor: string): number {
+    const deleted = this.db.deleteArtifacts(name, version)
+    if (deleted === 0) {
+      throw new OfficematesError(
+        'not_found',
+        version === undefined ? `no artifact '${name}'` : `no ${name} v${version}`,
+      )
+    }
+    this.core.audit(actor, 'artifact.delete', name, {
+      ...(version === undefined ? {} : { version }),
+      deleted,
+    })
+    return deleted
+  }
+
+  /** Per-machine upload budget and storage quota, and the hub-wide quota. */
+  private checkBudget(deviceId: string, size: number, now: number): void {
+    const limits = this.core.limits
+    const wait = this.bytes.retryAfter(deviceId, size, limits.deviceArtifactBytesPerMinute, now)
+    if (wait !== 0) {
+      throw new OfficematesError(
+        'rate_limited',
+        `slow down: the agents on this machine may upload at most ${Math.floor(limits.deviceArtifactBytesPerMinute / MB)} MB of artifacts per minute`,
+        wait > 0 ? { retryAfterMs: wait } : {},
+      )
+    }
+    if (this.db.artifactBytes(deviceId) + size > limits.deviceArtifactQuota) {
+      throw new OfficematesError(
+        'too_large',
+        `this machine's artifact storage on the hub is full (${Math.floor(limits.deviceArtifactQuota / MB)} MB); ask the operator to delete old artifacts`,
+      )
+    }
+    if (this.db.artifactBytes() + size > limits.hubArtifactQuota) {
+      throw new OfficematesError('too_large', "the hub's artifact storage is full; ask the operator")
+    }
   }
 
   /** Stores a new version. The device signs {by, name, mime, sha256, roomId, note}; content is bound by sha256. */
@@ -49,7 +99,9 @@ export class Artifacts {
         throw new OfficematesError('forbidden', 'you are not in this meeting')
       }
     }
-    this.core.messaging.rateCheck(agent.id, now)
+    this.checkBudget(deviceId, bytes.length, now)
+    this.core.messaging.rateCheck(agent, now)
+    this.bytes.add(deviceId, bytes.length, now)
     const meta = this.db.tx(() => {
       const m: ArtifactMeta = {
         name: frame.name,

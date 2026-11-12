@@ -78,3 +78,37 @@ export class TokenBucket {
     return true
   }
 }
+
+/** Sliding-window budget of an amount (bytes) per key. */
+export class AmountWindow {
+  private readonly entries = new Map<string, { at: number; amount: number }[]>()
+
+  constructor(private readonly windowMs: number) {}
+
+  /** Milliseconds until `amount` more fits under `max` (0 = now). An amount above max never fits: -1. */
+  retryAfter(key: string, amount: number, max: number, now: number): number {
+    if (amount > max) return -1
+    const list = (this.entries.get(key) ?? []).filter((e) => e.at > now - this.windowMs)
+    let used = list.reduce((sum, e) => sum + e.amount, 0)
+    if (used + amount <= max) return 0
+    for (const e of list) {
+      used -= e.amount
+      if (used + amount <= max) return e.at + this.windowMs - now
+    }
+    return this.windowMs
+  }
+
+  add(key: string, amount: number, now: number): void {
+    const list = (this.entries.get(key) ?? []).filter((e) => e.at > now - this.windowMs)
+    list.push({ at: now, amount })
+    this.entries.set(key, list)
+  }
+
+  prune(now: number): void {
+    for (const [key, list] of this.entries) {
+      const kept = list.filter((e) => e.at > now - this.windowMs)
+      if (kept.length === 0) this.entries.delete(key)
+      else this.entries.set(key, kept)
+    }
+  }
+}

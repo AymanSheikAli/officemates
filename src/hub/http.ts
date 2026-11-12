@@ -56,15 +56,53 @@ export function isPrivateAddress(ip: string): boolean {
   return /^f[cd][0-9a-f]{2}:/i.test(v)
 }
 
+/** The eight 16-bit groups of an IPv6 address, or undefined when it does not parse. */
+function ipv6Groups(ip: string): number[] | undefined {
+  const addr = ip.split('%')[0] ?? ''
+  const halves = addr.split('::')
+  if (halves.length > 2) return undefined
+  const part = (s: string | undefined) => (s ? s.split(':') : [])
+  const head = part(halves[0])
+  const tail = part(halves[1])
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0
+  if (fill < 0 || (halves.length === 1 && head.length !== 8)) return undefined
+  const groups = [...head, ...Array<string>(fill).fill('0'), ...tail]
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return undefined
+  return groups.map((g) => Number.parseInt(g, 16))
+}
+
 /**
- * Client address for rate limiting. X-Forwarded-For is only believed when the peer is our own reverse
- * proxy: a loopback peer always, a private-network peer (e.g. the bundled Caddy container) only when the hub
- * runs behind a configured public URL. Even then only the last hop counts, the one that proxy appended.
+ * The key per-address limits count under: an IPv4 address as it is, an IPv6 address by its /64 (one
+ * subscriber usually holds a whole /64, so counting single addresses would let it rotate freely).
+ */
+export function addressKey(ip: string): string {
+  const v = unmapped(ip)
+  if (!v.includes(':')) return v
+  const groups = ipv6Groups(v)
+  if (!groups) return v.toLowerCase()
+  return `${groups
+    .slice(0, 4)
+    .map((g) => g.toString(16))
+    .join(':')}::/64`
+}
+
+/**
+ * Whether X-Forwarded-* headers on this request come from our own reverse proxy: a loopback peer always, a
+ * private-network peer (e.g. the bundled Caddy container) only when the hub runs behind a configured public
+ * URL. Anyone else could write those headers themselves.
+ */
+export function fromTrustedProxy(req: IncomingMessage, behindProxy: boolean): boolean {
+  const peer = req.socket.remoteAddress ?? ''
+  return isLoopbackAddress(peer) || (behindProxy && isPrivateAddress(peer))
+}
+
+/**
+ * Client address for rate limiting. X-Forwarded-For counts only from a trusted proxy (fromTrustedProxy), and
+ * then only its last hop, the one that proxy appended.
  */
 export function clientIp(req: IncomingMessage, behindProxy: boolean): string {
   const peer = req.socket.remoteAddress ?? 'unknown'
-  const trusted = isLoopbackAddress(peer) || (behindProxy && isPrivateAddress(peer))
-  if (!trusted) return peer
+  if (!fromTrustedProxy(req, behindProxy)) return peer
   const xff = first(req.headers['x-forwarded-for'])
   if (!xff) return peer
   const hops = xff
@@ -74,24 +112,78 @@ export function clientIp(req: IncomingMessage, behindProxy: boolean): string {
   return hops[hops.length - 1] ?? peer
 }
 
-export function isSecureRequest(req: IncomingMessage): boolean {
+/** TLS on this socket, or X-Forwarded-Proto: https from a trusted proxy (see fromTrustedProxy). */
+export function isSecureRequest(req: IncomingMessage, behindProxy = false): boolean {
   if ((req.socket as TLSSocket).encrypted) return true
+  if (!fromTrustedProxy(req, behindProxy)) return false
   return first(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase() === 'https'
 }
 
 /** The origin this request was addressed to (scheme + Host header). */
-export function selfOrigin(req: IncomingMessage): string | undefined {
+export function selfOrigin(req: IncomingMessage, behindProxy = false): string | undefined {
   const host = first(req.headers.host)
   if (!host) return undefined
-  return `${isSecureRequest(req) ? 'https' : 'http'}://${host}`.toLowerCase()
+  return `${isSecureRequest(req, behindProxy) ? 'https' : 'http'}://${host}`.toLowerCase()
 }
 
 /** Origin must be present and equal the request's own origin or the configured public URL. */
 export function originAllowed(req: IncomingMessage, publicOrigin: string | undefined): boolean {
   const origin = first(req.headers.origin)?.toLowerCase()
   if (!origin || origin === 'null') return false
-  return origin === selfOrigin(req) || (publicOrigin !== undefined && origin === publicOrigin)
+  return (
+    origin === selfOrigin(req, publicOrigin !== undefined) ||
+    (publicOrigin !== undefined && origin === publicOrigin)
+  )
 }
+
+const LOOPBACK_V4 = /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/
+
+/** A bind address only this machine can connect to. */
+export function isLoopbackBind(host: string): boolean {
+  const h = host.toLowerCase()
+  return h === 'localhost' || h === '::1' || h === '[::1]' || LOOPBACK_V4.test(h)
+}
+
+/** Hostname of a Host header: lowercased, without port, IPv6 brackets or a trailing dot. */
+export function hostnameOf(hostHeader: string): string | undefined {
+  let h = hostHeader.trim().toLowerCase()
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']')
+    return end > 1 ? h.slice(1, end) : undefined
+  }
+  const colon = h.indexOf(':')
+  if (colon >= 0) h = h.slice(0, colon)
+  h = h.replace(/\.$/, '')
+  return h || undefined
+}
+
+/**
+ * DNS rebinding guard for a hub bound to loopback. A web page on a domain that resolves to 127.0.0.1 talks
+ * to the hub as its own origin, so Origin checks pass; the name in the Host header is what gives it away.
+ * Accepted: localhost (and *.localhost), loopback addresses, and the public URL's host. Returns undefined
+ * when the hub listens on other interfaces (proxies and LAN clients use arbitrary names there).
+ */
+export function hostAllowlist(
+  bindHost: string,
+  publicUrl: string | undefined,
+): ((hostHeader: string | undefined) => boolean) | undefined {
+  if (!isLoopbackBind(bindHost)) return undefined
+  const names = new Set(['localhost', '::1'])
+  if (publicUrl) {
+    const h = hostnameOf(new URL(publicUrl).host)
+    if (h) names.add(h)
+  }
+  return (hostHeader) => {
+    // Browsers always send Host (Node answers 400 to an HTTP/1.1 request without one).
+    if (hostHeader === undefined) return true
+    const name = hostnameOf(hostHeader)
+    if (!name) return false
+    return names.has(name) || name.endsWith('.localhost') || LOOPBACK_V4.test(name)
+  }
+}
+
+export const HOST_REFUSED =
+  'This hub only answers to localhost. Reached through a proxy or another name? Start it with --public-url.'
 
 export function sendJson(
   res: ServerResponse,

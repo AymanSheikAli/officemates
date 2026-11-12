@@ -2,7 +2,12 @@ import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import WebSocket, { type RawData, WebSocketServer } from 'ws'
 import { isOfficematesError } from '../shared/errors'
-import { type HubToUiFrame, UiToHubFrameSchema } from '../shared/protocol'
+import {
+  type HubToUiFrame,
+  UI_DELIVERY_PARAM,
+  type UiDeliveryFrame,
+  UiToHubFrameSchema,
+} from '../shared/protocol'
 import { CLOSE, type HubCore, type UiConn } from './core'
 import { describeZodError, rawToString } from './device-ws'
 import { TokenBucket } from './ratelimit'
@@ -30,11 +35,23 @@ export class UiSockets {
   }
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, sessionHash: string): void {
+    const query = new URL(req.url ?? '/', 'http://hub.invalid').searchParams
+    const deliveryUpdates = query.get(UI_DELIVERY_PARAM) === '1'
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      const session = new UiSession(ws, this.core, sessionHash, () => this.sessions.delete(session))
+      const session = new UiSession(ws, this.core, sessionHash, deliveryUpdates, () =>
+        this.sessions.delete(session),
+      )
       this.sessions.add(session)
       this.core.uis.add(session)
-      session.send(this.core.snapshot())
+      try {
+        session.send(this.core.snapshot())
+      } catch (e) {
+        // Without a snapshot the console shows nothing; say so instead of leaving it hanging.
+        this.core.log.error('could not build the office snapshot', {
+          error: e instanceof Error ? e.message : String(e),
+        })
+        session.close(1011, 'snapshot failed')
+      }
     })
   }
 
@@ -54,6 +71,7 @@ class UiSession implements UiConn {
     private readonly ws: WebSocket,
     private readonly core: HubCore,
     readonly sessionHash: string,
+    readonly deliveryUpdates: boolean,
     private readonly onGone: () => void,
   ) {
     this.bucket = new TokenBucket(60, 20, core.now())
@@ -65,7 +83,7 @@ class UiSession implements UiConn {
     ws.on('error', (e) => core.log.debug('ui socket error', { error: e.message }))
   }
 
-  send(frame: HubToUiFrame): void {
+  send(frame: HubToUiFrame | UiDeliveryFrame): void {
     if (this.ws.readyState !== WebSocket.OPEN) return
     if (this.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
       this.close(CLOSE.timeout, 'too slow')

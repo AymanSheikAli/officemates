@@ -6,6 +6,7 @@ import { type ErrorCode, errorMessage, OfficematesError } from './errors'
 import { LIMITS } from './limits'
 import { type Logger, silentLogger } from './log'
 import { type DeviceToHubFrame, type HubToDeviceFrame, HubToDeviceFrameSchema, WS_PATHS } from './protocol'
+import { cleanLine } from './text'
 
 /**
  * Device side of the hub protocol: signed handshake (with hub key pinning), request/response
@@ -139,7 +140,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
     if (this.stopped) return
     const url = toWsUrl(this.opts.hubUrl, WS_PATHS.device)
     const ws = new WebSocket(url, {
-      maxPayload: LIMITS.FRAME_MAX,
+      maxPayload: LIMITS.DEVICE_FRAME_MAX,
       perMessageDeflate: false,
       handshakeTimeout: 10_000,
     })
@@ -297,9 +298,9 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       deviceId: this.opts.deviceId,
       ts,
       sig,
-      version: this.opts.version,
-      hostname: this.opts.hostname.slice(0, 255),
-      platform: this.opts.platform.slice(0, 40),
+      version: cleanLine(this.opts.version, 40),
+      hostname: cleanLine(this.opts.hostname, 255),
+      platform: cleanLine(this.opts.platform, 40),
     }
     ws.send(JSON.stringify(auth))
   }
@@ -311,6 +312,8 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
     this.stopHeartbeat()
     this.failPending(new OfficematesError('unavailable', 'connection to the hub closed'))
     if (wasAuthed) this.emit('disconnected', reason || String(code))
+    // Reconnecting would only fetch the same frame again; say why instead of retrying in silence.
+    if (code === 1009) this.log.warn('the hub sent a frame larger than this machine accepts', { code })
     if (code === 4403 || code === 4401) {
       // Revoked/unknown devices get a fatal error frame first; if not, treat the close code as fatal.
       if (!this.stopped) this.fatal(new OfficematesError('unauthorized', reason || 'rejected by the hub'))

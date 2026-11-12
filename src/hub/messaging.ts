@@ -3,10 +3,46 @@ import { OfficematesError } from '../shared/errors'
 import { newMessageId, newRoomId } from '../shared/ids'
 import { DEFAULTS, LIMITS } from '../shared/limits'
 import type { Envelope, HubToDeviceFrame, Meeting, Principal, Target } from '../shared/protocol'
-import type { HubCore } from './core'
-import type { AgentRow, RoomRow, RoomStatus, StoredMessage } from './db'
-import { SlidingWindowLimiter } from './ratelimit'
-import { type HandleLookup, principalLabel, type RoomInfo, roomTopicOf, uiMessage } from './views'
+import { cleanMultiline } from '../shared/text'
+import type { DeviceConn, HubCore } from './core'
+import type { AgentRow, DeliveryCursor, RoomRow, RoomStatus, StalledDelivery, StoredMessage } from './db'
+import { AmountWindow, SlidingWindowLimiter } from './ratelimit'
+import {
+  deliveryStatus,
+  type HandleLookup,
+  principalLabel,
+  type RoomInfo,
+  roomTopicOf,
+  uiMessage,
+} from './views'
+
+/** A message unacknowledged this long (since it last reached the machine, or was stored) has stalled. */
+export const STALL_MS = 5 * 60_000
+
+/** A backlog flush pauses while this much is still buffered for the machine. */
+const FLUSH_LOW_WATER = 1024 * 1024
+/** Messages read from the database per backlog page. */
+const FLUSH_PAGE = 100
+const FLUSH_WAIT_MS = 20
+/** One "queue full" toast per agent per this long. */
+const QUEUE_NOTICE_MS = 10 * 60_000
+/** Old messages deleted per batch (a few batches per housekeeping run). */
+const PRUNE_BATCH = 5000
+
+interface FlushOpts {
+  onlyUnsent: boolean
+  roomId?: string
+}
+
+/** A backlog being sent to one connection, page by page, as fast as the machine reads it. */
+interface Flush {
+  conn: DeviceConn
+  opts: FlushOpts
+  cursor: DeliveryCursor | undefined
+  /** Asked for again while running: one more pass when this one ends. */
+  again: FlushOpts | undefined
+  timer: NodeJS.Timeout | undefined
+}
 
 export interface SendResult {
   /** Recipient agents whose machine got the message now. */
@@ -29,6 +65,11 @@ export class Messaging {
   private readonly rate = new SlidingWindowLimiter([
     { windowMs: 60_000, max: DEFAULTS.RATE_PER_AGENT_PER_MINUTE },
   ])
+  private readonly deviceRate = new SlidingWindowLimiter([{ windowMs: 60_000, max: 1 }])
+  private readonly bytesPerMinute = new AmountWindow(60_000)
+  private readonly bytesPerDay = new AmountWindow(24 * 60 * 60_000)
+  private readonly flushes = new Map<string, Flush>()
+  private readonly queueNotices = new Map<string, number>()
 
   constructor(private readonly core: HubCore) {}
 
@@ -38,17 +79,54 @@ export class Messaging {
 
   prune(now: number): void {
     this.rate.prune(now)
+    this.deviceRate.prune(now)
+    this.bytesPerMinute.prune(now)
+    this.bytesPerDay.prune(now)
+    for (const [k, t] of this.queueNotices) if (now - t > QUEUE_NOTICE_MS) this.queueNotices.delete(k)
+    const cutoff = now - this.core.limits.messageRetentionMs
+    for (let i = 0; i < 4; i++) if (this.db.pruneMessages(cutoff, PRUNE_BATCH) < PRUNE_BATCH) break
+    this.db.pruneApprovals(cutoff)
+    this.db.pruneRooms(cutoff, PRUNE_BATCH)
   }
 
-  /** Per-agent message budget (policy.rate.perAgentPerMinute). */
-  rateCheck(agentId: string, now: number): void {
-    const max = this.core.policy.settings.rate.perAgentPerMinute
-    const r = this.rate.take(agentId, now, [{ windowMs: 60_000, max }])
-    if (!r.ok) {
-      throw new OfficematesError('rate_limited', `slow down: at most ${max} messages per minute`, {
-        retryAfterMs: r.retryAfterMs,
-      })
+  /** Text a machine's agents may store on the hub, per minute and per day. */
+  private bytesCheck(deviceId: string, bytes: number, now: number): void {
+    const { deviceMessageBytesPerMinute: perMinute, deviceMessageBytesPerDay: perDay } = this.core.limits
+    const wait = Math.max(
+      this.bytesPerMinute.retryAfter(deviceId, bytes, perMinute, now),
+      this.bytesPerDay.retryAfter(deviceId, bytes, perDay, now),
+    )
+    if (wait !== 0) {
+      throw new OfficematesError(
+        'rate_limited',
+        'slow down: the agents on this machine sent too much text recently; share long content as an artifact',
+        wait > 0 ? { retryAfterMs: wait } : {},
+      )
     }
+    this.bytesPerMinute.add(deviceId, bytes, now)
+    this.bytesPerDay.add(deviceId, bytes, now)
+  }
+
+  /**
+   * Message budget of the agent (policy.rate.perAgentPerMinute) and of its whole machine (limits): a
+   * machine registers as many agents as it likes.
+   */
+  rateCheck(agent: AgentRow, now: number): void {
+    const max = this.core.policy.settings.rate.perAgentPerMinute
+    const deviceMax = this.core.limits.deviceMessagesPerMinute
+    const mine = [{ windowMs: 60_000, max }]
+    const machine = [{ windowMs: 60_000, max: deviceMax }]
+    const waitAgent = this.rate.retryAfter(agent.id, now, mine)
+    const waitDevice = this.deviceRate.retryAfter(agent.deviceId, now, machine)
+    if (waitAgent > 0 || waitDevice > 0) {
+      const message =
+        waitAgent > 0
+          ? `slow down: at most ${max} messages per minute`
+          : `slow down: the agents on this machine may send at most ${deviceMax} messages per minute together`
+      throw new OfficematesError('rate_limited', message, { retryAfterMs: Math.max(waitAgent, waitDevice) })
+    }
+    this.rate.hit(agent.id, now, mine)
+    this.deviceRate.hit(agent.deviceId, now, machine)
   }
 
   /** Agent messages wait while the hub is paused or their room is paused by a brake. */
@@ -74,7 +152,8 @@ export class Messaging {
     this.checkReply(env, sender)
     this.checkArtifactRef(env)
     const target = this.resolveTarget(env, sender)
-    this.rateCheck(sender.id, now)
+    this.rateCheck(sender, now)
+    this.bytesCheck(deviceId, Buffer.byteLength(env.text), now)
     // The DM room is created only once the message is known to go through.
     const { room, recipients } =
       target.kind === 'dm'
@@ -178,8 +257,11 @@ export class Messaging {
 
   // ---------- hub-originated messages ----------
 
-  operatorSay(to: Target, text: string, now: number): StoredMessage {
+  operatorSay(to: Target, rawText: string, now: number): StoredMessage {
     const operatorId = this.core.identity.operatorId
+    // Pasted text may carry terminal escapes or CRLF; the hub signs this one itself, so it cleans it.
+    const text = cleanMultiline(rawText, LIMITS.TEXT_MAX)
+    if (!text.trim()) throw err('bad_request', 'the message is empty')
     let room: RoomRow
     let recipients: AgentRow[]
     if (to.kind === 'agent') {
@@ -237,12 +319,60 @@ export class Messaging {
 
   private store(env: Envelope, room: RoomRow, recipients: AgentRow[], now: number): StoredMessage {
     const countsAsTurn = env.from.kind === 'agent' && room.kind === 'meeting'
+    const cap = this.core.limits.queuedPerAgent
+    const dropped = new Map<string, string[]>()
     this.db.tx(() => {
       this.db.insertMessage(env, room.id, now)
       for (const r of recipients) this.db.insertDelivery(env.id, r.deviceId, r.id, now)
       this.db.recordRoomMessage(room.id, now, countsAsTurn)
+      // A queue that only grows (a machine away for long, a flood) is cut from its oldest end.
+      for (const r of recipients) {
+        const over = this.db.countOpenDeliveries(r.id) - cap
+        if (over > 0) dropped.set(r.id, this.db.dropOldestDeliveries(r.id, over, now))
+      }
     })
+    for (const [agentId, ids] of dropped) this.queueFull(agentId, ids, now)
     return { envelope: env, roomId: room.id, receivedAt: now }
+  }
+
+  private queueFull(agentId: string, ids: readonly string[], now: number): void {
+    this.core.pushDelivery(ids)
+    this.core.log.warn('message queue full; gave up the oldest messages', { agentId, dropped: ids.length })
+    const last = this.queueNotices.get(agentId) ?? 0
+    if (now - last < QUEUE_NOTICE_MS) return
+    this.queueNotices.set(agentId, now)
+    const cap = this.core.limits.queuedPerAgent
+    this.core.toast(
+      'warn',
+      `The message queue for ${this.core.handleOf(agentId)} is full (${cap} waiting): the oldest were given up.`,
+    )
+    // The agent learns it too, once it reads its messages again.
+    const agent = this.db.getAgent(agentId)
+    if (!agent) return
+    const operatorId = this.core.identity.operatorId
+    const room = this.dmRoom(
+      { kind: 'operator', operatorId },
+      { kind: 'operator', id: operatorId },
+      { kind: 'agent', id: agentId },
+      now,
+    )
+    this.system(
+      room,
+      { kind: 'agent', agentId },
+      `Older messages to you were given up unread: more than ${cap} were waiting for you. Ask colleagues to send again what still matters.`,
+      [agent],
+      now,
+    )
+  }
+
+  /** Operator action: give up everything still queued for a machine. Returns the number of messages. */
+  clearQueue(deviceId: string, actor: string): number {
+    const now = this.core.now()
+    this.cancelFlush(deviceId)
+    const ids = this.db.clearDeviceQueue(deviceId, now)
+    this.core.audit(actor, 'device.clear_queue', deviceId, { messages: ids.length })
+    this.core.pushDelivery(ids.slice(0, 500))
+    return ids.length
   }
 
   private dispatch(
@@ -259,29 +389,47 @@ export class Messaging {
     let deliveredTo = 0
     let queued = 0
     for (const [deviceId, count] of perDevice) {
-      if (!held && this.core.devices.has(deviceId)) {
+      if (!held && this.flushCovers(deviceId, room.id, m.receivedAt)) {
+        // The machine is catching up on a backlog: the flush sends this one in order after it.
+        deliveredTo += count
+      } else if (!held && this.core.devices.has(deviceId)) {
         // One frame per machine: the daemon fans out to its local recipients.
-        this.core.toDevice(deviceId, this.deliverFrame(m, info, handles))
+        const local = recipients.filter((r) => r.deviceId === deviceId).map((r) => r.id)
+        this.core.toDevice(deviceId, this.deliverFrame(m, info, handles, local))
         this.db.markSent(m.envelope.id, deviceId, now)
         deliveredTo += count
       } else {
         queued += count
       }
     }
-    this.core.toUis({ t: 'message', message: uiMessage(m, info, handles) })
+    const delivery = deliveryStatus({
+      recipients: recipients.length,
+      delivered: deliveredTo,
+      acked: 0,
+      stalled: 0,
+    })
+    this.core.toUis({ t: 'message', message: uiMessage(m, info, handles, delivery) })
     return { deliveredTo, queued }
   }
 
-  private deliverFrame(m: StoredMessage, room: RoomInfo, handles: HandleLookup): HubToDeviceFrame {
+  private deliverFrame(
+    m: StoredMessage,
+    room: RoomInfo,
+    handles: HandleLookup,
+    recipients: readonly string[],
+  ): HubToDeviceFrame {
     const ui: { fromLabel: string; roomTopic?: string } = {
       fromLabel: principalLabel(m.envelope.from, handles).slice(0, 120),
     }
     const topic = roomTopicOf(room)
     if (topic !== undefined) ui.roomTopic = topic
+    // Recipients come from the delivery records: the machine needs no copy of the meeting to fan out (a
+    // meeting may have started and ended while it was away).
     const frame: Extract<HubToDeviceFrame, { t: 'msg.deliver' }> = {
       t: 'msg.deliver',
       envelope: m.envelope,
       ui,
+      recipients: [...new Set(recipients)].slice(0, 1000),
     }
     if (m.envelope.from.kind === 'agent') {
       // Lets receivers pin (TOFU) and verify the sender's device key.
@@ -296,34 +444,142 @@ export class Messaging {
     this.db.tx(() => {
       for (const id of ids) this.db.ackDelivery(id, deviceId, now)
     })
+    this.core.pushDelivery(ids)
+  }
+
+  /** 5 s ticker: deliveries that just passed STALL_MS are flagged once and the operator gets one toast. */
+  checkStalled(now: number): void {
+    const stalled = this.db.markStalledDeliveries(now - STALL_MS, now, this.core.policy.paused)
+    if (stalled.length === 0) return
+    this.core.pushDelivery(stalled.map((d) => d.messageId))
+    this.core.toast('warn', this.stallText(stalled))
+  }
+
+  private stallText(stalled: readonly StalledDelivery[]): string {
+    const byAgent = new Map<string, { count: number; deviceId: string }>()
+    for (const d of stalled) {
+      const entry = byAgent.get(d.agentId) ?? { count: 0, deviceId: d.deviceId }
+      entry.count++
+      byAgent.set(d.agentId, entry)
+    }
+    const parts: string[] = []
+    for (const [agentId, { count, deviceId }] of byAgent) {
+      const what = `${count} message${count === 1 ? '' : 's'} to ${this.core.handleOf(agentId)}`
+      let why = 'not picked up yet'
+      if (!this.core.devices.has(deviceId))
+        why = `${this.db.getDevice(deviceId)?.name ?? 'its machine'} is offline`
+      else if (this.db.getAgent(agentId)?.online === false) why = 'the agent is not running'
+      parts.push(`${what} (${why})`)
+    }
+    const shown = parts.slice(0, 3).join('; ')
+    const more = parts.length > 3 ? `; and ${parts.length - 3} more` : ''
+    return `Undelivered for more than ${STALL_MS / 60_000} minutes: ${shown}${more}.`
   }
 
   /** On (re)connect: everything still unacknowledged for the device, except what a pause holds. */
-  redeliver(deviceId: string, now: number): number {
-    return this.flushDevice(deviceId, { onlyUnsent: false }, now)
+  redeliver(deviceId: string, _now: number): void {
+    this.cancelFlush(deviceId)
+    this.startFlush(deviceId, { onlyUnsent: false })
   }
 
   /** After a pause lifts: push what was held, to every connected machine. */
-  flushHeld(now: number, roomId?: string): void {
+  flushHeld(_now: number, roomId?: string): void {
     for (const deviceId of this.db.devicesWithUnsent(roomId)) {
-      this.flushDevice(
-        deviceId,
-        roomId === undefined ? { onlyUnsent: true } : { onlyUnsent: true, roomId },
-        now,
-      )
+      this.startFlush(deviceId, roomId === undefined ? { onlyUnsent: true } : { onlyUnsent: true, roomId })
     }
   }
 
-  private flushDevice(deviceId: string, opts: { onlyUnsent: boolean; roomId?: string }, now: number): number {
-    if (!this.core.devices.has(deviceId)) return 0
-    const handles = this.core.handleLookup()
-    let sent = 0
-    for (const m of this.db.listUndelivered(deviceId, opts)) {
-      if (this.isHeld(m.envelope.from.kind, m.roomStatus)) continue
-      this.core.toDevice(deviceId, this.deliverFrame(m, { kind: m.roomKind, topic: m.roomTopic }, handles))
-      this.db.markSent(m.envelope.id, deviceId, now)
-      sent++
-    }
-    return sent
+  /** A running flush will reach this new message (same room filter, not behind its cursor). */
+  private flushCovers(deviceId: string, roomId: string, receivedAt: number): boolean {
+    const f = this.flushes.get(deviceId)
+    if (!f || this.core.devices.get(deviceId) !== f.conn) return false
+    if (f.opts.roomId !== undefined && f.opts.roomId !== roomId) return false
+    return f.cursor === undefined || receivedAt >= f.cursor.receivedAt
   }
+
+  private startFlush(deviceId: string, opts: FlushOpts): void {
+    const conn = this.core.devices.get(deviceId)
+    if (!conn) return
+    const running = this.flushes.get(deviceId)
+    if (running && running.conn === conn) {
+      running.again = running.again ? mergeFlushOpts(running.again, opts) : opts
+      return
+    }
+    if (running) this.cancelFlush(deviceId)
+    const flush: Flush = { conn, opts, cursor: undefined, again: undefined, timer: undefined }
+    this.flushes.set(deviceId, flush)
+    this.continueFlush(deviceId, flush)
+  }
+
+  private cancelFlush(deviceId: string): void {
+    const f = this.flushes.get(deviceId)
+    if (!f) return
+    if (f.timer) clearTimeout(f.timer)
+    this.flushes.delete(deviceId)
+  }
+
+  /**
+   * Sends the backlog in pages and pauses while the machine's socket still holds FLUSH_LOW_WATER bytes: a
+   * long-offline machine catches up at its own pace instead of being cut off as too slow, again and again.
+   */
+  private continueFlush(deviceId: string, f: Flush): void {
+    f.timer = undefined
+    if (this.flushes.get(deviceId) !== f) return
+    if (this.core.closed || this.db.isClosed || this.core.devices.get(deviceId) !== f.conn) {
+      this.flushes.delete(deviceId)
+      return
+    }
+    const now = this.core.now()
+    const handles = this.core.handleLookup()
+    const sent: string[] = []
+    try {
+      for (;;) {
+        if (this.core.devices.get(deviceId) !== f.conn) {
+          this.flushes.delete(deviceId)
+          return
+        }
+        if (f.conn.bufferedAmount >= FLUSH_LOW_WATER) {
+          f.timer = setTimeout(() => this.continueFlush(deviceId, f), FLUSH_WAIT_MS)
+          f.timer.unref()
+          return
+        }
+        const page = this.db.listUndeliveredPage(deviceId, f.opts, f.cursor, FLUSH_PAGE)
+        let complete = page.length < FLUSH_PAGE
+        for (const m of page) {
+          if (f.conn.bufferedAmount >= FLUSH_LOW_WATER) {
+            complete = false
+            break
+          }
+          f.cursor = { receivedAt: m.receivedAt, rowid: m.rowid }
+          if (this.isHeld(m.envelope.from.kind, m.roomStatus)) continue
+          const room = { kind: m.roomKind, topic: m.roomTopic }
+          f.conn.send(this.deliverFrame(m, room, handles, m.recipients))
+          this.db.markSent(m.envelope.id, deviceId, now)
+          sent.push(m.envelope.id)
+        }
+        if (!complete) continue
+        if (!f.again) {
+          this.flushes.delete(deviceId)
+          return
+        }
+        f.opts = f.again
+        f.again = undefined
+        f.cursor = undefined
+      }
+    } catch (e) {
+      this.flushes.delete(deviceId)
+      this.core.log.error('backlog flush failed', {
+        deviceId,
+        error: e instanceof Error ? e.message : String(e),
+      })
+    } finally {
+      this.core.pushDelivery(sent)
+    }
+  }
+}
+
+function mergeFlushOpts(a: FlushOpts, b: FlushOpts): FlushOpts {
+  if (!a.onlyUnsent || !b.onlyUnsent) return { onlyUnsent: false }
+  if (a.roomId !== undefined && a.roomId === b.roomId) return a
+  return { onlyUnsent: true }
 }

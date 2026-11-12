@@ -9,6 +9,7 @@ import {
   type AgentUpsert,
   type DeviceToHubFrame,
   type HubInfo,
+  lineText,
   type MachineInfo,
   PublicKeySchema,
   type UsageDelta,
@@ -16,6 +17,7 @@ import {
 import { type IssuedInvite, issueInvite } from './admin'
 import { CLOSE, type DeviceConn, type HubCore, localDayKey, type PendingConn } from './core'
 import type { AgentRow, DeviceRow, DeviceStatus } from './db'
+import { addressKey } from './http'
 import { checkInvite, type InviteOptions, inviteLookupHash } from './invites'
 import { type RateWindow, SlidingWindowLimiter } from './ratelimit'
 
@@ -30,9 +32,9 @@ export const PairRequestSchema = z
     code: z.string().min(1).max(64),
     publicKey: PublicKeySchema,
     name: z.string().min(1).max(100),
-    hostname: z.string().max(255),
-    platform: z.string().max(40),
-    version: z.string().max(40),
+    hostname: lineText(255),
+    platform: lineText(40),
+    version: lineText(40),
   })
   .strict()
 export type PairRequestBody = z.infer<typeof PairRequestSchema>
@@ -41,6 +43,8 @@ export interface PairResult {
   deviceId: string
   status: 'approved' | 'pending'
   hub: HubInfo
+  /** The machine's name in the office: the requested one, made unique (mac -> mac-2). */
+  name: string
 }
 
 type AuthFrame = Extract<DeviceToHubFrame, { t: 'auth' }>
@@ -65,8 +69,6 @@ export function uniqueName(desired: string, taken: (name: string) => boolean): s
 
 export class Directory {
   private readonly pairFailures = new SlidingWindowLimiter(FAILURE_WINDOWS)
-  /** Caps audit rows for repeated device auth failures from one address. */
-  private readonly authFailureAudit = new SlidingWindowLimiter([{ windowMs: 60_000, max: 10 }])
 
   constructor(private readonly core: HubCore) {}
 
@@ -76,7 +78,6 @@ export class Directory {
 
   prune(now: number): void {
     this.pairFailures.prune(now)
-    this.authFailureAudit.prune(now)
   }
 
   // ---------- invites and pairing ----------
@@ -88,7 +89,8 @@ export class Directory {
   /** POST /api/pair. Every failure counts against the caller's address. */
   pair(body: PairRequestBody, ip: string): PairResult {
     const now = this.core.now()
-    const wait = this.pairFailures.retryAfter(ip, now)
+    const address = addressKey(ip)
+    const wait = this.pairFailures.retryAfter(address, now)
     if (wait > 0) {
       throw new OfficematesError('rate_limited', 'too many failed pairing attempts; try again later', {
         retryAfterMs: wait,
@@ -99,8 +101,8 @@ export class Directory {
       message: string,
       reason: string,
     ) => {
-      this.pairFailures.hit(ip, now)
-      this.core.audit('anonymous', 'pair.fail', null, { ip, reason, name: body.name.slice(0, 48) })
+      this.pairFailures.hit(address, now)
+      this.core.anonAudit.record('pair.fail', ip, null, { reason, name: body.name.slice(0, 48) }, now)
       return new OfficematesError(code, message)
     }
     const codeHash = inviteLookupHash(body.code)
@@ -146,7 +148,7 @@ export class Directory {
     this.core.log.info('device paired', { deviceId, name, status })
     this.core.broadcastMachine(deviceId)
     if (status === 'pending') this.core.toast('info', `New machine '${name}' is waiting for approval.`)
-    return { deviceId, status, hub: this.core.hubInfo() }
+    return { deviceId, status, hub: this.core.hubInfo(), name }
   }
 
   /** GET /api/pair/:deviceId, signed by the device key. */
@@ -258,10 +260,7 @@ export class Directory {
   }
 
   private auditAuthFailure(ip: string, deviceId: string, reason: string): void {
-    const now = this.core.now()
-    if (this.authFailureAudit.take(ip, now).ok) {
-      this.core.audit('anonymous', 'device.auth_fail', deviceId, { ip, reason })
-    }
+    this.core.anonAudit.record('device.auth_fail', ip, deviceId, { reason }, this.core.now())
   }
 
   addPending(conn: PendingConn): void {
@@ -288,7 +287,7 @@ export class Directory {
     this.core.devices.set(id, conn)
     if (previous && previous !== conn) previous.close(CLOSE.replaced, 'replaced by a newer connection')
     this.db.touchDevice(id, now, conn.info)
-    conn.send(this.core.welcome(id))
+    for (const frame of this.core.welcomeFrames(id)) conn.send(frame)
     this.core.messaging.redeliver(id, now)
     this.core.approvals.resendDecisions(id, now)
     this.core.broadcastMachine(id)
@@ -332,6 +331,7 @@ export class Directory {
     if (existing && existing.deviceId !== deviceId) {
       throw new OfficematesError('forbidden', 'agent id belongs to another machine')
     }
+    if (!existing) this.makeRoomForAgent(deviceId)
     // Names are unique per machine. A clash (another session, or an old id for the same folder) gets a
     // suffix instead of an error so registration never fails; the reply carries the final name.
     const name = uniqueName(u.name, (n) => this.db.agentNameTaken(deviceId, n, u.agentId))
@@ -356,6 +356,26 @@ export class Directory {
     }
     this.db.upsertAgent(row)
     return this.core.broadcastAgent(row)
+  }
+
+  /**
+   * Every agent of every machine is in each welcome and snapshot, so a machine gets a limited number. At the
+   * limit, the machine's least recently seen offline agent is forgotten (its desk freed); with every agent
+   * online, a new one is refused.
+   */
+  private makeRoomForAgent(deviceId: string): void {
+    const max = this.core.limits.agentsPerDevice
+    for (let n = this.db.countAgentsByDevice(deviceId); n >= max; n--) {
+      const oldest = this.db.oldestOfflineAgent(deviceId)
+      if (!oldest) {
+        throw new OfficematesError(
+          'conflict',
+          `this machine already has ${max} agents online; stop one before starting another`,
+        )
+      }
+      this.db.deleteAgent(oldest.id)
+      this.core.log.info('forgot an old offline agent to make room', { deviceId, agentId: oldest.id })
+    }
   }
 
   /** Smallest seat index not taken by any agent of this machine (desks stay reserved). */
@@ -387,7 +407,13 @@ export class Directory {
   }
 
   addUsage(deviceId: string, agentId: string, delta: UsageDelta, now: number): void {
-    this.ownAgent(deviceId, agentId)
-    this.db.addUsage(localDayKey(now), agentId, delta)
+    const agent = this.ownAgent(deviceId, agentId)
+    const day = localDayKey(now)
+    this.db.addUsage(day, agentId, delta)
+    // Per-agent counters are for operators; machines never get them.
+    if (this.core.uis.size > 0) {
+      const info = this.core.uiAgentView(this.core.agentView(agent), this.db.usageForDay(day, agentId))
+      this.core.toUis({ t: 'agent.update', agent: info })
+    }
   }
 }

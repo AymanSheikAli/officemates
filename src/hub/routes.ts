@@ -101,14 +101,19 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
         res,
         200,
         { ok: true },
-        { 'Set-Cookie': sessionCookie(session.token, isSecureRequest(req)) },
+        { 'Set-Cookie': sessionCookie(session.token, isSecureRequest(req, publicOrigin !== undefined)) },
       )
     }
 
     if (path === '/api/logout' && method === 'POST') {
       requireOrigin(ctx)
       core.auth.logout(req.headers.cookie)
-      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearedSessionCookie(isSecureRequest(req)) })
+      return sendJson(
+        res,
+        200,
+        { ok: true },
+        { 'Set-Cookie': clearedSessionCookie(isSecureRequest(req, publicOrigin !== undefined)) },
+      )
     }
 
     if (path === '/api/pair' && method === 'POST') {
@@ -132,7 +137,7 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
       if (body.autoApprove !== undefined) opts.autoApprove = body.autoApprove
       if (body.ttlMinutes !== undefined) opts.ttlMs = body.ttlMinutes * 60_000
       const invite = core.directory.createInvite(opts, 'operator')
-      const hubUrl = deps.publicUrl?.replace(/\/+$/, '') ?? selfOrigin(req) ?? ''
+      const hubUrl = deps.publicUrl?.replace(/\/+$/, '') ?? selfOrigin(req, publicOrigin !== undefined) ?? ''
       return sendJson(res, 200, {
         code: invite.display,
         expiresAt: invite.expiresAt,
@@ -145,23 +150,27 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
       return sendJson(res, 200, { machines: core.db.listDevices().map((d) => core.machineView(d)) })
     }
 
-    m = /^\/api\/machines\/([^/]+)\/(approve|revoke|rename)$/.exec(path)
+    m = /^\/api\/machines\/([^/]+)\/(approve|revoke|rename|clear-queue)$/.exec(path)
     if (m && method === 'POST') {
       operatorMutation(ctx)
       const id = DeviceIdSchema.safeParse(m[1])
-      if (!id.success) throw new OfficematesError('not_found', 'unknown machine')
+      if (!id.success || !core.db.getDevice(id.data))
+        throw new OfficematesError('not_found', 'unknown machine')
       const action = m[2]
       if (action === 'approve')
         return sendJson(res, 200, { machine: core.directory.approve(id.data, 'operator') })
       if (action === 'revoke')
         return sendJson(res, 200, { machine: core.directory.revoke(id.data, 'operator') })
+      if (action === 'clear-queue')
+        return sendJson(res, 200, { cleared: core.messaging.clearQueue(id.data, 'operator') })
       const body = parse(RenameSchema, await readJsonBody(req, LIMITS.HTTP_BODY_MAX))
       return sendJson(res, 200, { machine: core.directory.rename(id.data, body.name, 'operator') })
     }
 
     m = /^\/api\/artifacts\/([^/]+)$/.exec(path)
-    if (m && method === 'GET') {
-      requireSession(ctx)
+    if (m && (method === 'GET' || method === 'DELETE')) {
+      if (method === 'DELETE') operatorMutation(ctx)
+      else requireSession(ctx)
       let raw: string
       try {
         raw = decodeURIComponent(m[1] as string)
@@ -177,6 +186,8 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
           throw new OfficematesError('bad_request', 'invalid version')
         version = Number(v)
       }
+      if (method === 'DELETE')
+        return sendJson(res, 200, { deleted: core.artifacts.remove(name.data, version, 'operator') })
       return sendJson(res, 200, core.artifacts.get(name.data, version))
     }
 
@@ -192,11 +203,17 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
       const limit = Number.isFinite(limitRaw) ? Math.min(500, Math.max(1, Math.floor(limitRaw))) : 100
       const beforeRaw = url.searchParams.get('before')
       const before = beforeRaw !== null && /^\d+$/.test(beforeRaw) ? Number(beforeRaw) : undefined
-      const chain = core.db.verifyAuditChain()
+      // Only rows added since the last check are hashed here (a bounded step); a full re-verification
+      // runs in the background when asked for with ?verify=full.
+      if (url.searchParams.get('verify') === 'full') core.auditChain.restart()
+      if (!core.auditChain.step()) core.auditChain.catchUp()
+      const chain = core.auditChain.status()
       return sendJson(res, 200, {
         rows: core.db.listAudit(limit, before),
         chainOk: chain.ok,
         ...(chain.brokenAt !== undefined ? { brokenAt: chain.brokenAt } : {}),
+        head: chain.head,
+        verified: chain.verified,
       })
     }
 

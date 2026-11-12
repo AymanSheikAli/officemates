@@ -93,6 +93,9 @@ export const HookEnvSchema = z
     CLAUDE_PID: z.string().max(20).optional(),
     CLAUDE_CODE_SESSION_ID: z.string().max(100).optional(),
     CLAUDE_PROJECT_DIR: z.string().max(4096).optional(),
+    /** `sdk-cli` in `claude -p` runs, `cli` interactively (with CLAUDE_CODE_SESSION_ATTENDED: print mode). */
+    CLAUDE_CODE_ENTRYPOINT: z.string().max(40).optional(),
+    CLAUDE_CODE_SESSION_ATTENDED: z.string().max(8).optional(),
     CURSOR_VERSION: z.string().max(40).optional(),
   })
   .strict()

@@ -12,12 +12,23 @@ import { isOfficematesError, OfficematesError } from '../shared/errors'
 import { LIMITS } from '../shared/limits'
 import { type DeviceToHubFrame, DeviceToHubFrameSchema, type HubToDeviceFrame } from '../shared/protocol'
 import { CLOSE, type DeviceConnInfo, type HubCore, type PendingConn } from './core'
-import { TokenBucket } from './ratelimit'
+import { addressKey, isLoopbackAddress } from './http'
+import { SlidingWindowLimiter, TokenBucket } from './ratelimit'
 
-const AUTH_TIMEOUT_MS = 10_000
+/** Sockets still in the challenge, hub-wide and per client address (IPv6: per /64). */
 const MAX_UNAUTHENTICATED = 256
+const MAX_UNAUTHENTICATED_PER_ADDRESS = 8
+/** Device socket attempts per client address and minute. */
+const UPGRADES_PER_ADDRESS = [{ windowMs: 60_000, max: 120 }]
+/**
+ * Bytes a socket may send before it authenticated. The auth frame is a few hundred bytes; anything bigger
+ * would only make the hub buffer a partial frame for an anonymous client.
+ */
+const PRE_AUTH_MAX_BYTES = 64 * 1024
 /** A machine that stops reading its socket is cut off instead of growing our memory. */
 const MAX_BUFFERED_BYTES = 16 * 1024 * 1024
+
+export type UpgradeOutcome = 'ok' | 'busy' | 'rate_limited'
 
 export function rawToString(data: RawData): string {
   if (Buffer.isBuffer(data)) return data.toString('utf8')
@@ -47,19 +58,39 @@ export class DeviceSockets {
     perMessageDeflate: false,
   })
   private readonly sessions = new Set<DeviceSession>()
+  private readonly attempts = new SlidingWindowLimiter(UPGRADES_PER_ADDRESS)
+  private prunedAt = 0
 
   constructor(private readonly core: HubCore) {}
 
-  /** False when too many sockets are still unauthenticated; the caller answers 503. */
-  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, ip: string): boolean {
+  /**
+   * 'busy' when too many sockets are still unauthenticated (hub-wide or from this address; the caller
+   * answers 503), 'rate_limited' when this address opens sockets too fast (429). Loopback clients (this
+   * machine, or a proxy that does not pass the client address) only count against the hub-wide cap.
+   */
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, ip: string): UpgradeOutcome {
+    const now = this.core.now()
+    if (now - this.prunedAt > 60_000) {
+      this.prunedAt = now
+      this.attempts.prune(now)
+    }
+    const key = addressKey(ip)
+    const local = isLoopbackAddress(ip)
+    if (!local && !this.attempts.take(key, now).ok) return 'rate_limited'
     let unauthenticated = 0
-    for (const s of this.sessions) if (s.unauthenticated) unauthenticated++
-    if (unauthenticated >= MAX_UNAUTHENTICATED) return false
+    let fromAddress = 0
+    for (const s of this.sessions) {
+      if (!s.unauthenticated) continue
+      unauthenticated++
+      if (s.addressKey === key) fromAddress++
+    }
+    if (unauthenticated >= MAX_UNAUTHENTICATED) return 'busy'
+    if (!local && fromAddress >= MAX_UNAUTHENTICATED_PER_ADDRESS) return 'busy'
     this.wss.handleUpgrade(req, socket, head, (ws) => {
-      const session = new DeviceSession(ws, this.core, ip, () => this.sessions.delete(session))
+      const session = new DeviceSession(ws, socket, this.core, ip, () => this.sessions.delete(session))
       this.sessions.add(session)
     })
-    return true
+    return 'ok'
   }
 
   closeAll(): void {
@@ -75,34 +106,56 @@ class DeviceSession implements PendingConn {
   deviceId = ''
   info: DeviceConnInfo = { version: '', hostname: '', platform: '' }
   lastFrameAt: number
+  readonly addressKey: string
   private state: State = 'challenge'
+  /** This socket completed the handshake once (its late acks still count after a close). */
+  private authedOnce = false
   private readonly nonce = randomToken(24)
   private readonly bucket: TokenBucket
   private timer: NodeJS.Timeout | undefined
+  private stopCounting: (() => void) | undefined
 
   constructor(
     private readonly ws: WebSocket,
+    socket: Duplex,
     private readonly core: HubCore,
     readonly remoteAddress: string,
     private readonly onGone: () => void,
   ) {
     const now = core.now()
     this.lastFrameAt = now
+    this.addressKey = addressKey(remoteAddress)
     this.bucket = new TokenBucket(200, 50, now)
     ws.on('message', (data, isBinary) => this.onMessage(data, isBinary))
     ws.on('close', () => this.onSocketClosed())
     ws.on('error', (e) => core.log.debug('device socket error', { error: e.message }))
+    // The socket's maxPayload is sized for authenticated machines; before the handshake a client may not
+    // make the hub buffer more than a small auth frame.
+    let received = 0
+    const onData = (chunk: Buffer) => {
+      received += chunk.length
+      if (received > PRE_AUTH_MAX_BYTES && this.state === 'challenge') {
+        core.log.debug('dropping a device socket that sent too much before authenticating')
+        this.terminate()
+      }
+    }
+    socket.on('data', onData)
+    this.stopCounting = () => socket.off('data', onData)
     const hubId = core.identity.id
     const hubSig = signBytes(core.identity.privateKey, handshakePayload.challenge(hubId, this.nonce, now))
     this.send({ t: 'challenge', nonce: this.nonce, hubId, ts: now, hubSig })
     this.timer = setTimeout(() => {
       if (this.state === 'challenge') this.close(CLOSE.timeout, 'authentication timeout')
-    }, AUTH_TIMEOUT_MS)
+    }, core.authTimeoutMs)
     this.timer.unref()
   }
 
   get unauthenticated(): boolean {
     return this.state === 'challenge'
+  }
+
+  get bufferedAmount(): number {
+    return this.ws.bufferedAmount
   }
 
   send(frame: HubToDeviceFrame): void {
@@ -112,7 +165,21 @@ class DeviceSession implements PendingConn {
       this.close(CLOSE.timeout, 'too slow')
       return
     }
-    this.ws.send(JSON.stringify(this.sign(frame)))
+    const text = JSON.stringify(this.sign(frame))
+    // Never send what the machine's link would refuse (it would drop the connection).
+    if (text.length > LIMITS.DEVICE_FRAME_MAX / 3 && Buffer.byteLength(text) > LIMITS.DEVICE_FRAME_MAX) {
+      this.core.log.error('a frame for a device is too large; not sent', { t: frame.t, bytes: text.length })
+      if (frame.t === 'ok') {
+        this.send({
+          t: 'error',
+          reqId: frame.reqId,
+          code: 'too_large',
+          message: 'the answer is too large to send to this machine',
+        })
+      }
+      return
+    }
+    this.ws.send(text)
   }
 
   /**
@@ -140,11 +207,17 @@ class DeviceSession implements PendingConn {
     setTimeout(() => this.ws.terminate(), 2000).unref()
   }
 
+  private terminate(): void {
+    if (this.state !== 'closed') this.leave()
+    this.ws.terminate()
+  }
+
   promote(): void {
     if (this.state !== 'pending') return
     if (this.timer) clearTimeout(this.timer)
     this.core.directory.removePending(this)
     this.state = 'authed'
+    this.authedOnce = true
     this.lastFrameAt = this.core.now()
     this.core.directory.deviceConnected(this)
   }
@@ -152,6 +225,8 @@ class DeviceSession implements PendingConn {
   private leave(): void {
     const was = this.state
     this.state = 'closed'
+    this.stopCounting?.()
+    this.stopCounting = undefined
     if (this.timer) clearTimeout(this.timer)
     if (was === 'authed') this.core.directory.deviceDisconnected(this)
     if (was === 'pending') this.core.directory.removePending(this)
@@ -179,7 +254,10 @@ class DeviceSession implements PendingConn {
   }
 
   private onMessage(data: RawData, isBinary: boolean): void {
-    if (this.state === 'closed') return
+    if (this.state === 'closed') {
+      this.lateAck(data, isBinary)
+      return
+    }
     const now = this.core.now()
     this.lastFrameAt = now
     try {
@@ -226,6 +304,23 @@ class DeviceSession implements PendingConn {
     }
   }
 
+  /**
+   * Acks that arrive after the hub closed this socket (for example while it was being cut off) still
+   * settle deliveries; otherwise the next connection gets the same messages again.
+   */
+  private lateAck(data: RawData, isBinary: boolean): void {
+    if (!this.authedOnce || isBinary) return
+    try {
+      const raw: unknown = JSON.parse(rawToString(data))
+      const parsed = DeviceToHubFrameSchema.safeParse(raw)
+      if (parsed.success && parsed.data.t === 'msg.ack' && !this.core.closed && !this.core.db.isClosed) {
+        this.core.messaging.ack(this.deviceId, parsed.data.ids, this.core.now())
+      }
+    } catch (e) {
+      this.core.log.debug('late ack failed', { error: e instanceof Error ? e.message : String(e) })
+    }
+  }
+
   private onAuth(frame: DeviceToHubFrame): void {
     if (frame.t !== 'auth') {
       this.reply(undefined, new OfficematesError('bad_request', 'authenticate first'))
@@ -233,6 +328,8 @@ class DeviceSession implements PendingConn {
       return
     }
     if (this.timer) clearTimeout(this.timer)
+    this.stopCounting?.()
+    this.stopCounting = undefined
     const outcome = this.core.directory.authenticate(frame, this.nonce, this.remoteAddress)
     if (outcome.kind === 'reject') {
       this.send({ t: 'error', code: outcome.code, message: outcome.message })
@@ -257,6 +354,7 @@ class DeviceSession implements PendingConn {
       return
     }
     this.state = 'authed'
+    this.authedOnce = true
     this.core.directory.deviceConnected(this)
   }
 

@@ -5,7 +5,9 @@ import { canonicalJson } from '../shared/canonical'
 import { OfficematesError } from '../shared/errors'
 import type {
   AgentStatus,
+  AgentUsage,
   Approval,
+  ApprovalResolution,
   ArtifactMeta,
   Envelope,
   Level,
@@ -16,7 +18,7 @@ import type {
   Vendor,
 } from '../shared/protocol'
 import { AUDIT_GENESIS, type AuditRecord, auditHash, type ChainCheck, verifyAuditRows } from './audit'
-import { loadSqlite } from './sqlite'
+import { databaseClass } from './sqlite'
 
 // Every SQL statement the hub runs lives in this file.
 
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
   created_at INTEGER NOT NULL,
   sent_at INTEGER,
   acked_at INTEGER,
+  stalled_at INTEGER,
   PRIMARY KEY (message_id, agent_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS deliveries_device_open ON deliveries (device_id, acked_at);
@@ -284,10 +287,36 @@ export interface StoredMessage {
   receivedAt: number
 }
 
+/** Per-message delivery counts (see DeliveryStatus in the protocol). */
+export interface DeliveryCounts {
+  recipients: number
+  delivered: number
+  acked: number
+  stalled: number
+}
+
+/** A delivery that just passed the stall threshold. */
+export interface StalledDelivery {
+  messageId: string
+  agentId: string
+  deviceId: string
+  sent: boolean
+}
+
 export interface UndeliveredMessage extends StoredMessage {
   roomKind: 'dm' | 'meeting' | null
   roomStatus: RoomStatus | null
   roomTopic: string | null
+}
+
+export interface DeliveryCursor {
+  receivedAt: number
+  rowid: number
+}
+
+export interface UndeliveredPageItem extends UndeliveredMessage, DeliveryCursor {
+  /** The device's agents the message is still waiting for. */
+  recipients: string[]
 }
 
 export interface ArtifactRecord {
@@ -312,6 +341,9 @@ export interface AuditInput {
 }
 
 type Row = Record<string, unknown>
+
+/** Number.MAX_SAFE_INTEGER, inlined into SQL. */
+const MAX_SAFE = 9007199254740991
 
 // ---------- value helpers ----------
 
@@ -454,7 +486,32 @@ function toApproval(r: Row): Approval {
   if (decidedAt !== null) a.decidedAt = decidedAt
   const decidedBy = optStr(r.decided_by)
   if (decidedBy !== null) a.decidedBy = decidedBy
+  const resolution = approvalResolution(a)
+  if (resolution) a.resolution = resolution
   return a
+}
+
+/**
+ * Why a settled approval ended. Machines cancel a terminal approval once the user answered the permission
+ * prompt in the terminal, and a blocking one when the agent no longer waits for it (turn interrupted,
+ * session gone); the hub cancels on its own only when it revokes the machine.
+ */
+export function approvalResolution(
+  a: Pick<Approval, 'kind' | 'status' | 'decidedBy'>,
+): ApprovalResolution | undefined {
+  switch (a.status) {
+    case 'pending':
+      return undefined
+    case 'allowed':
+      return 'allowed by operator'
+    case 'denied':
+      return 'denied by operator'
+    case 'expired':
+      return 'expired'
+    case 'cancelled':
+      if (a.decidedBy === 'system') return 'machine revoked'
+      return a.kind === 'terminal' ? 'answered in terminal' : 'withdrawn by agent'
+  }
 }
 
 function toAudit(r: Row): AuditRecord {
@@ -479,9 +536,12 @@ export function dbPath(dataDir: string): string {
 // ---------- database ----------
 
 export class HubDb {
+  /** Called with the newest audit row this connection appended, once it is committed. */
+  onAuditAppended: ((head: { seq: number; hash: string }) => void) | undefined
   private readonly statements = new Map<string, StatementSync>()
   private depth = 0
   private closed = false
+  private pendingAuditHead: { seq: number; hash: string } | undefined
 
   private constructor(
     private readonly db: DatabaseSync,
@@ -499,8 +559,8 @@ export class HubDb {
       throw new OfficematesError('not_found', `no hub data in ${dataDir} (start the hub there first)`)
     }
     if (isNew) mkdirSync(dataDir, { recursive: true, mode: 0o700 })
-    const { DatabaseSync } = loadSqlite()
-    const raw = new DatabaseSync(path)
+    const Database = databaseClass()
+    const raw = new Database(path)
     const hubDb = new HubDb(raw, path)
     try {
       raw.exec('PRAGMA busy_timeout = 5000')
@@ -530,6 +590,25 @@ export class HubDb {
 
   private migrate(): void {
     this.db.exec(SCHEMA)
+    // Added after v0.1's first schema. A nullable column is invisible to older builds, so the schema
+    // version stays and an older hub still opens this database.
+    const hasStalledAt = () =>
+      this.all('PRAGMA table_info(deliveries)').some((r) => str(r.name) === 'stalled_at')
+    if (!hasStalledAt()) {
+      try {
+        this.db.exec('ALTER TABLE deliveries ADD COLUMN stalled_at INTEGER')
+      } catch (e) {
+        // Another process (a CLI command on the same data dir) may have added it a moment ago.
+        if (!hasStalledAt()) throw e
+      }
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS deliveries_waiting ON deliveries (created_at)
+       WHERE acked_at IS NULL AND stalled_at IS NULL`,
+    )
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS deliveries_agent_open ON deliveries (agent_id) WHERE acked_at IS NULL',
+    )
     const current = this.getMeta('schema_version')
     if (current === undefined) this.setMeta('schema_version', String(SCHEMA_VERSION))
     else if (Number(current) > SCHEMA_VERSION) {
@@ -597,8 +676,12 @@ export class HubDb {
     try {
       const result = fn()
       this.db.exec('COMMIT')
+      const head = this.pendingAuditHead
+      this.pendingAuditHead = undefined
+      if (head) this.onAuditAppended?.(head)
       return result
     } catch (e) {
+      this.pendingAuditHead = undefined
       try {
         this.db.exec('ROLLBACK')
       } catch {
@@ -791,6 +874,24 @@ export class HubDb {
     )
   }
 
+  countAgentsByDevice(deviceId: string): number {
+    return num(this.get('SELECT COUNT(*) AS n FROM agents WHERE device_id = $deviceId', { deviceId })?.n)
+  }
+
+  /** The machine's offline agent seen longest ago. */
+  oldestOfflineAgent(deviceId: string): AgentRow | undefined {
+    const r = this.get(
+      `SELECT * FROM agents WHERE device_id = $deviceId AND online = 0
+       ORDER BY last_seen_at, created_at LIMIT 1`,
+      { deviceId },
+    )
+    return r ? toAgent(r) : undefined
+  }
+
+  deleteAgent(id: string): void {
+    this.run('DELETE FROM agents WHERE id = $id', { id })
+  }
+
   usedSeats(deviceId: string): number[] {
     return this.all('SELECT seat FROM agents WHERE device_id = $deviceId ORDER BY seat', { deviceId }).map(
       (r) => num(r.seat),
@@ -942,6 +1043,18 @@ export class HubDb {
 
   listPausedDmRooms(): RoomRow[] {
     return this.all(`SELECT * FROM rooms WHERE kind = 'dm' AND status = 'paused'`).map(toRoom)
+  }
+
+  /** Open meetings started by one agent, or by the agents of one machine. */
+  countOpenMeetingsBy(by: { agentId: string } | { deviceId: string }): number {
+    const [path, value] = 'agentId' in by ? ['$.agentId', by.agentId] : ['$.deviceId', by.deviceId]
+    return num(
+      this.get(
+        `SELECT COUNT(*) AS n FROM rooms WHERE kind = 'meeting' AND status IN ('active', 'paused')
+           AND json_extract(created_by_json, $path) = $value`,
+        { path, value },
+      )?.n,
+    )
   }
 
   countOpenMeetings(): number {
@@ -1160,6 +1273,123 @@ export class HubDb {
     }))
   }
 
+  /**
+   * One page of listUndelivered, after a (received_at, rowid) cursor, with the device's recipient agents of
+   * each message (the ones still unacknowledged).
+   */
+  listUndeliveredPage(
+    deviceId: string,
+    opts: { onlyUnsent: boolean; roomId?: string },
+    after: DeliveryCursor | undefined,
+    limit: number,
+  ): UndeliveredPageItem[] {
+    return this.all(
+      `SELECT m.rowid AS rid, m.*, d.agents AS recipients_json,
+         r.kind AS room_kind, r.status AS room_status, r.topic AS room_topic
+       FROM messages m
+         JOIN (SELECT message_id, json_group_array(agent_id) AS agents FROM deliveries
+               WHERE device_id = $deviceId AND acked_at IS NULL AND ($onlyUnsent = 0 OR sent_at IS NULL)
+               GROUP BY message_id) d
+           ON d.message_id = m.id
+         LEFT JOIN rooms r ON r.id = m.room_id
+       WHERE ($roomId IS NULL OR m.room_id = $roomId)
+         AND (m.received_at > $afterAt OR (m.received_at = $afterAt AND m.rowid > $afterRowid))
+       ORDER BY m.received_at, m.rowid
+       LIMIT $limit`,
+      {
+        deviceId,
+        onlyUnsent: opts.onlyUnsent ? 1 : 0,
+        roomId: opts.roomId ?? null,
+        afterAt: after?.receivedAt ?? -1,
+        afterRowid: after?.rowid ?? -1,
+        limit,
+      },
+    ).map((r) => ({
+      ...toStoredMessage(r),
+      roomKind: optStr(r.room_kind) as UndeliveredMessage['roomKind'],
+      roomStatus: optStr(r.room_status) as RoomStatus | null,
+      roomTopic: optStr(r.room_topic),
+      rowid: num(r.rid),
+      recipients: json<string[]>(r.recipients_json),
+    }))
+  }
+
+  /** Messages still waiting for one agent. */
+  countOpenDeliveries(agentId: string): number {
+    return num(
+      this.get('SELECT COUNT(*) AS n FROM deliveries WHERE agent_id = $agentId AND acked_at IS NULL', {
+        agentId,
+      })?.n,
+    )
+  }
+
+  /** Gives up the agent's `count` oldest waiting messages (marked acked); returns their ids. */
+  dropOldestDeliveries(agentId: string, count: number, now: number): string[] {
+    return this.all(
+      `UPDATE deliveries SET acked_at = $now
+       WHERE rowid IN (SELECT rowid FROM deliveries WHERE agent_id = $agentId AND acked_at IS NULL
+                       ORDER BY created_at, rowid LIMIT $count)
+       RETURNING message_id`,
+      { agentId, count, now },
+    ).map((r) => str(r.message_id))
+  }
+
+  /** The operator gives up everything still queued for a machine; returns the message ids. */
+  clearDeviceQueue(deviceId: string, now: number): string[] {
+    const ids = this.all(
+      'SELECT DISTINCT message_id FROM deliveries WHERE device_id = $deviceId AND acked_at IS NULL',
+      { deviceId },
+    ).map((r) => str(r.message_id))
+    this.run('UPDATE deliveries SET acked_at = $now WHERE device_id = $deviceId AND acked_at IS NULL', {
+      deviceId,
+      now,
+    })
+    return ids
+  }
+
+  /** Deletes up to `limit` messages received before `before`, with their deliveries. */
+  pruneMessages(before: number, limit = 5000): number {
+    return this.tx(() => {
+      const ids = JSON.stringify(
+        this.all('SELECT id FROM messages WHERE received_at < $before ORDER BY received_at LIMIT $limit', {
+          before,
+          limit,
+        }).map((r) => str(r.id)),
+      )
+      this.run('DELETE FROM deliveries WHERE message_id IN (SELECT value FROM json_each($ids))', { ids })
+      return this.run('DELETE FROM messages WHERE id IN (SELECT value FROM json_each($ids))', { ids })
+    })
+  }
+
+  /** Deletes settled approvals decided (or created) before `before`. */
+  pruneApprovals(before: number): number {
+    return this.run(
+      `DELETE FROM approvals WHERE status != 'pending' AND COALESCE(decided_at, created_at) < $before`,
+      { before },
+    )
+  }
+
+  /**
+   * Deletes up to `limit` rooms without messages left: meetings that ended before `before` and DM rooms
+   * quiet since then. A DM room comes back on the next message.
+   */
+  pruneRooms(before: number, limit = 5000): number {
+    return this.tx(() => {
+      const ids = JSON.stringify(
+        this.all(
+          `SELECT r.id FROM rooms r
+           WHERE ((r.kind = 'meeting' AND r.status = 'ended' AND r.ended_at < $before)
+                  OR (r.kind = 'dm' AND r.last_message_at < $before))
+             AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room_id = r.id)
+           LIMIT $limit`,
+          { before, limit },
+        ).map((r) => str(r.id)),
+      )
+      this.run('DELETE FROM room_members WHERE room_id IN (SELECT value FROM json_each($ids))', { ids })
+      return this.run('DELETE FROM rooms WHERE id IN (SELECT value FROM json_each($ids))', { ids })
+    })
+  }
+
   /** Devices that still have unsent deliveries (optionally for one room). */
   devicesWithUnsent(roomId?: string): string[] {
     return this.all(
@@ -1177,6 +1407,55 @@ export class HubDb {
          SELECT id FROM messages WHERE room_id = $roomId AND from_agent IS NOT NULL AND received_at >= $since)`,
       { roomId, since, now },
     )
+  }
+
+  /** Delivery counts for the given messages; messages nobody receives are absent. */
+  deliveryCounts(messageIds: readonly string[]): Map<string, DeliveryCounts> {
+    const out = new Map<string, DeliveryCounts>()
+    if (messageIds.length === 0) return out
+    const rows = this.all(
+      `SELECT message_id, COUNT(*) AS recipients,
+         SUM(CASE WHEN sent_at IS NOT NULL OR acked_at IS NOT NULL THEN 1 ELSE 0 END) AS delivered,
+         SUM(CASE WHEN acked_at IS NOT NULL THEN 1 ELSE 0 END) AS acked,
+         SUM(CASE WHEN acked_at IS NULL AND stalled_at IS NOT NULL THEN 1 ELSE 0 END) AS stalled
+       FROM deliveries WHERE message_id IN (SELECT value FROM json_each($ids))
+       GROUP BY message_id`,
+      { ids: JSON.stringify(messageIds) },
+    )
+    for (const r of rows) {
+      out.set(str(r.message_id), {
+        recipients: num(r.recipients),
+        delivered: num(r.delivered),
+        acked: num(r.acked),
+        stalled: num(r.stalled),
+      })
+    }
+    return out
+  }
+
+  /**
+   * Marks deliveries unacknowledged since `cutoff` (counted from the last push to the machine, else from
+   * when the message was stored) as stalled, once each, and returns them. Agent messages a pause holds
+   * on purpose are left alone.
+   */
+  markStalledDeliveries(cutoff: number, now: number, paused: boolean, limit = 500): StalledDelivery[] {
+    return this.all(
+      `UPDATE deliveries SET stalled_at = $now
+       WHERE rowid IN (
+         SELECT d.rowid FROM deliveries d
+           JOIN messages m ON m.id = d.message_id
+           LEFT JOIN rooms r ON r.id = m.room_id
+         WHERE d.acked_at IS NULL AND d.stalled_at IS NULL AND COALESCE(d.sent_at, d.created_at) <= $cutoff
+           AND NOT (m.from_agent IS NOT NULL AND ($paused = 1 OR r.status = 'paused'))
+         LIMIT $limit)
+       RETURNING message_id, agent_id, device_id, sent_at`,
+      { cutoff, now, paused: paused ? 1 : 0, limit },
+    ).map((r) => ({
+      messageId: str(r.message_id),
+      agentId: str(r.agent_id),
+      deviceId: str(r.device_id),
+      sent: optNum(r.sent_at) !== null,
+    }))
   }
 
   // ---------- artifacts ----------
@@ -1232,6 +1511,35 @@ export class HubDb {
        ORDER BY created_at DESC, name, version DESC LIMIT $limit`,
       { limit },
     ).map(toArtifactMeta)
+  }
+
+  /** Bytes of stored artifact versions, of one machine's agents or of everyone. */
+  artifactBytes(deviceId?: string): number {
+    return num(
+      this.get(
+        `SELECT COALESCE(SUM(size), 0) AS n FROM artifacts
+         WHERE $deviceId IS NULL OR json_extract(by_json, '$.deviceId') = $deviceId`,
+        { deviceId: deviceId ?? null },
+      )?.n,
+    )
+  }
+
+  /** Keeps the newest `keep` versions of every artifact name. */
+  pruneArtifactVersions(keep: number): number {
+    return this.run(
+      `DELETE FROM artifacts WHERE rowid IN (
+         SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY name ORDER BY version DESC) AS rn
+                            FROM artifacts) WHERE rn > $keep)`,
+      { keep },
+    )
+  }
+
+  /** Deletes one version, or every version of a name. */
+  deleteArtifacts(name: string, version?: number): number {
+    return this.run('DELETE FROM artifacts WHERE name = $name AND ($version IS NULL OR version = $version)', {
+      name,
+      version: version ?? null,
+    })
   }
 
   listRoomArtifacts(roomId: string): ArtifactMeta[] {
@@ -1391,6 +1699,7 @@ export class HubDb {
           hash,
         },
       )
+      this.pendingAuditHead = { seq, hash }
       return { ...entry, prevHash, hash }
     })
   }
@@ -1403,28 +1712,77 @@ export class HubDb {
     ).map(toAudit)
   }
 
+  /** Verifies the whole chain in one go. The hub uses AuditChain instead, which works in steps. */
   verifyAuditChain(): ChainCheck {
     return verifyAuditRows(this.all('SELECT * FROM audit ORDER BY seq').map(toAudit))
   }
 
+  /** Oldest first. */
+  auditRowsAfter(seq: number, limit: number): AuditRecord[] {
+    return this.all('SELECT * FROM audit WHERE seq > $seq ORDER BY seq LIMIT $limit', { seq, limit }).map(
+      toAudit,
+    )
+  }
+
+  auditRowAt(seq: number): AuditRecord | undefined {
+    const r = this.get('SELECT * FROM audit WHERE seq = $seq', { seq })
+    return r ? toAudit(r) : undefined
+  }
+
+  auditHead(): { seq: number; hash: string } | undefined {
+    const r = this.get('SELECT seq, hash FROM audit ORDER BY seq DESC LIMIT 1')
+    return r ? { seq: num(r.seq), hash: str(r.hash) } : undefined
+  }
+
   // ---------- usage ----------
 
+  /** Counters stop at Number.MAX_SAFE_INTEGER: node:sqlite refuses to read an INTEGER above 2^53. */
   addUsage(day: string, agentId: string, d: UsageDelta): void {
     this.run(
       `INSERT INTO usage (day, agent_id, input, output, cache_read, cache_write)
-       VALUES ($day, $agentId, $input, $output, $cacheRead, $cacheWrite)
-       ON CONFLICT (day, agent_id) DO UPDATE SET input = input + excluded.input, output = output + excluded.output,
-         cache_read = cache_read + excluded.cache_read, cache_write = cache_write + excluded.cache_write`,
+       VALUES ($day, $agentId, MIN($input, ${MAX_SAFE}), MIN($output, ${MAX_SAFE}), MIN($cacheRead, ${MAX_SAFE}),
+         MIN($cacheWrite, ${MAX_SAFE}))
+       ON CONFLICT (day, agent_id) DO UPDATE SET
+         input = MIN(MIN(input, ${MAX_SAFE}) + excluded.input, ${MAX_SAFE}),
+         output = MIN(MIN(output, ${MAX_SAFE}) + excluded.output, ${MAX_SAFE}),
+         cache_read = MIN(MIN(cache_read, ${MAX_SAFE}) + excluded.cache_read, ${MAX_SAFE}),
+         cache_write = MIN(MIN(cache_write, ${MAX_SAFE}) + excluded.cache_write, ${MAX_SAFE})`,
       { day, agentId, input: d.input, output: d.output, cacheRead: d.cacheRead, cacheWrite: d.cacheWrite },
     )
   }
 
+  /** Per-agent counters for one day, keyed by agent id. Rows written by an older hub are clamped too. */
+  usageForDay(day: string, agentId?: string): Map<string, AgentUsage> {
+    const rows = this.all(
+      `SELECT agent_id, MIN(input, ${MAX_SAFE}) AS input, MIN(output, ${MAX_SAFE}) AS output,
+         MIN(cache_read, ${MAX_SAFE}) AS cache_read, MIN(cache_write, ${MAX_SAFE}) AS cache_write FROM usage
+       WHERE day = $day AND ($agentId IS NULL OR agent_id = $agentId)`,
+      { day, agentId: agentId ?? null },
+    )
+    const out = new Map<string, AgentUsage>()
+    for (const r of rows) {
+      const u = {
+        day,
+        input: num(r.input),
+        output: num(r.output),
+        cacheRead: num(r.cache_read),
+        cacheWrite: num(r.cache_write),
+      }
+      const tokens = Math.min(u.input + u.output + u.cacheRead + u.cacheWrite, Number.MAX_SAFE_INTEGER)
+      out.set(str(r.agent_id), { ...u, tokens })
+    }
+    return out
+  }
+
+  /** TOTAL() sums in floating point, so no amount of usage makes this throw. */
   tokensForDay(day: string): number {
-    return num(
+    const n = num(
       this.get(
-        `SELECT COALESCE(SUM(input + output + cache_read + cache_write), 0) AS n FROM usage WHERE day = $day`,
+        `SELECT TOTAL(MIN(input, ${MAX_SAFE}) + MIN(output, ${MAX_SAFE}) + MIN(cache_read, ${MAX_SAFE})
+           + MIN(cache_write, ${MAX_SAFE})) AS n FROM usage WHERE day = $day`,
         { day },
       )?.n,
     )
+    return Math.min(Math.floor(n), Number.MAX_SAFE_INTEGER)
   }
 }

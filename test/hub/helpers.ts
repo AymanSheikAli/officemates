@@ -254,6 +254,9 @@ export class TestDevice {
     const link = this.link
     this.link = undefined
     await link?.stop()
+    // The link resolves on its own close event; the hub may handle its side a moment later.
+    const deadline = Date.now() + 2000
+    while (link && this.hub.core.devices.has(this.deviceId) && Date.now() < deadline) await sleep(5)
   }
 
   get connected(): boolean {

@@ -10,7 +10,7 @@ import type { IssuedInvite } from './admin'
 import { HubCore } from './core'
 import { HubDb } from './db'
 import { DeviceSockets } from './device-ws'
-import { clientIp, originAllowed, securityHeaders } from './http'
+import { clientIp, HOST_REFUSED, hostAllowlist, originAllowed, securityHeaders, sendJson } from './http'
 import { initHub } from './identity'
 import { createRequestHandler } from './routes'
 import { defaultWebDir, StaticFiles } from './static'
@@ -116,17 +116,37 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
     uiSockets = uiClients
     const upgradeHeaders = securityHeaders(publicOrigin?.startsWith('https:') ?? false)
 
-    server = createServer(createRequestHandler({ core, statics, ...(publicUrl ? { publicUrl } : {}) }))
+    const handler = createRequestHandler({ core, statics, ...(publicUrl ? { publicUrl } : {}) })
+    const hostOk = hostAllowlist(host, publicUrl)
+    server = createServer((req, res) => {
+      if (hostOk && !hostOk(req.headers.host)) {
+        sendJson(res, 403, { error: { code: 'forbidden', message: HOST_REFUSED } }, upgradeHeaders)
+        return
+      }
+      handler(req, res)
+    })
     server.headersTimeout = 20_000
     server.requestTimeout = 60_000
     server.on('upgrade', (req, socket, head) => {
+      // Before anything else: an oversized or broken handshake must not surface as an unhandled error.
       socket.on('error', () => socket.destroy())
       try {
+        if (hostOk && !hostOk(req.headers.host))
+          return rejectUpgrade(socket, 403, 'Forbidden', upgradeHeaders)
         const path = new URL(req.url ?? '/', 'http://hub.invalid').pathname
         if (path === WS_PATHS.device) {
-          if (!deviceSockets.handleUpgrade(req, socket, head, clientIp(req, publicOrigin !== undefined))) {
-            rejectUpgrade(socket, 503, 'Service Unavailable', upgradeHeaders)
-          }
+          // Machines are not browsers. A web page must not open device sockets: each one would hold an
+          // unauthenticated slot until the challenge times out.
+          if (req.headers.origin !== undefined) return rejectUpgrade(socket, 403, 'Forbidden', upgradeHeaders)
+          const outcome = deviceSockets.handleUpgrade(
+            req,
+            socket,
+            head,
+            clientIp(req, publicOrigin !== undefined),
+          )
+          if (outcome === 'busy') rejectUpgrade(socket, 503, 'Service Unavailable', upgradeHeaders)
+          if (outcome === 'rate_limited')
+            rejectUpgrade(socket, 429, 'Too Many Requests', { ...upgradeHeaders, 'Retry-After': '30' })
           return
         }
         if (path === WS_PATHS.ui) {
@@ -153,6 +173,9 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
     const url = `http://${hostForUrl(host)}:${port}`
     core.audit('hub', 'hub.start', null, { version: VERSION, port, demo: core.demo })
     log.info('hub listening', { url, hubId: identity.id, demo: core.demo })
+    // The audit chain is verified in the background, a slice per event-loop turn.
+    core.auditChain.checkpoint(identity.id, identity.privateKey)
+    core.auditChain.catchUp()
 
     const ticker = setInterval(() => core.tick(), TICK_MS)
     ticker.unref()
@@ -163,6 +186,9 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
     const close = (): Promise<void> => {
       closing ??= (async () => {
         clearInterval(ticker)
+        try {
+          core.anonAudit.flush(Date.now(), true)
+        } catch {}
         core.closed = true
         uiClients.closeAll()
         deviceSockets.closeAll()

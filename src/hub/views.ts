@@ -1,5 +1,7 @@
 import type {
   AgentInfo,
+  AgentUsage,
+  DeliveryStatus,
   Level,
   MachineInfo,
   Meeting,
@@ -8,7 +10,7 @@ import type {
   Target,
   UiMessage,
 } from '../shared/protocol'
-import type { AgentRow, DeviceRow, MemberRow, RoomRow, StoredMessage } from './db'
+import type { AgentRow, DeliveryCounts, DeviceRow, MemberRow, RoomRow, StoredMessage } from './db'
 
 // Row -> protocol shape mappers. Optional fields are omitted (never null) so frames pass the strict schemas.
 
@@ -56,6 +58,11 @@ export function agentInfo(a: AgentRow, machineName: string, defaultLevel: Level)
   if (a.project !== null) info.project = a.project
   if (a.model !== null) info.model = a.model
   return info
+}
+
+/** The operator's view of an agent: the shared shape plus today's token counters. */
+export function uiAgentInfo(info: AgentInfo, usage: AgentUsage | undefined): AgentInfo {
+  return usage ? { ...info, usage } : info
 }
 
 export function meetingView(r: RoomRow, members: readonly MemberRow[]): Meeting {
@@ -113,7 +120,21 @@ export function roomTopicOf(room: RoomInfo | undefined): string | undefined {
   return room?.kind === 'meeting' && room.topic ? room.topic : undefined
 }
 
-export function uiMessage(m: StoredMessage, room: RoomInfo | undefined, handles: HandleLookup): UiMessage {
+/** Undefined when nobody receives the message (nothing to track). */
+export function deliveryStatus(c: DeliveryCounts | undefined): DeliveryStatus | undefined {
+  if (!c || c.recipients === 0) return undefined
+  const state = c.acked >= c.recipients ? 'acked' : c.delivered >= c.recipients ? 'delivered' : 'queued'
+  const status: DeliveryStatus = { state, recipients: c.recipients, delivered: c.delivered, acked: c.acked }
+  if (c.stalled > 0) status.stalled = true
+  return status
+}
+
+export function uiMessage(
+  m: StoredMessage,
+  room: RoomInfo | undefined,
+  handles: HandleLookup,
+  delivery?: DeliveryStatus,
+): UiMessage {
   const roomTopic = roomTopicOf(room)
   const msg: UiMessage = {
     ...m.envelope,
@@ -121,5 +142,9 @@ export function uiMessage(m: StoredMessage, room: RoomInfo | undefined, handles:
     toLabel: targetLabel(m.envelope.to, handles, roomTopic).slice(0, 200),
   }
   if (roomTopic !== undefined) msg.roomTopic = roomTopic
+  // A notice to one agent (meeting invite, loop pause) still belongs to a room the UI may show it in.
+  if (m.envelope.from.kind === 'system' && m.envelope.to.kind === 'agent' && m.roomId !== null)
+    msg.roomId = m.roomId
+  if (delivery) msg.delivery = delivery
   return msg
 }

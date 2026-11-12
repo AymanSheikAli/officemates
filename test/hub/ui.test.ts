@@ -86,8 +86,12 @@ describe('operator login', () => {
     const limited = await api(h, '/api/login', { body: { token: h.adminToken } })
     expect(limited.status).toBe(429)
     expect(limited.headers.get('retry-after')).not.toBeNull()
+    // Anonymous failures are audited once per address and hour, with a summary row for the rest.
     const actions = h.core.db.listAudit(100).map((r) => r.action)
-    expect(actions.filter((a) => a === 'login.fail')).toHaveLength(10)
+    expect(actions.filter((a) => a === 'login.fail')).toHaveLength(1)
+    h.core.anonAudit.flush(Date.now(), true)
+    const summary = h.core.db.listAudit(100).find((r) => r.action === 'login.fail' && r.detail.repeated)
+    expect(summary?.detail.repeated).toBe(9)
   })
 
   it('logs out and closes that operator socket', async () => {

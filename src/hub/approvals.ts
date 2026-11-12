@@ -1,6 +1,7 @@
 import { OfficematesError } from '../shared/errors'
 import type { Approval, ApprovalRequest } from '../shared/protocol'
 import type { HubCore } from './core'
+import { SlidingWindowLimiter } from './ratelimit'
 
 /** Longest an approval may stay open. */
 export const APPROVAL_TTL_MAX_MS = 24 * 60 * 60_000
@@ -8,7 +9,33 @@ export const APPROVAL_TTL_MAX_MS = 24 * 60 * 60_000
 const DECISION_REPLAY_MS = 10 * 60_000
 
 export class Approvals {
+  private readonly perAgent = new SlidingWindowLimiter([{ windowMs: 60_000, max: 1 }])
+  private readonly perDevice = new SlidingWindowLimiter([{ windowMs: 60_000, max: 1 }])
+
   constructor(private readonly core: HubCore) {}
+
+  prune(now: number): void {
+    this.perAgent.prune(now)
+    this.perDevice.prune(now)
+  }
+
+  /** Each request toasts the operator: an agent or a machine may not flood them. */
+  private rateCheck(agentId: string, deviceId: string, now: number): void {
+    const { approvalsPerAgentPerMinute, approvalsPerDevicePerMinute } = this.core.limits
+    const mine = [{ windowMs: 60_000, max: approvalsPerAgentPerMinute }]
+    const machine = [{ windowMs: 60_000, max: approvalsPerDevicePerMinute }]
+    const wait = Math.max(
+      this.perAgent.retryAfter(agentId, now, mine),
+      this.perDevice.retryAfter(deviceId, now, machine),
+    )
+    if (wait > 0) {
+      throw new OfficematesError('rate_limited', 'too many approval requests; try again shortly', {
+        retryAfterMs: wait,
+      })
+    }
+    this.perAgent.hit(agentId, now, mine)
+    this.perDevice.hit(deviceId, now, machine)
+  }
 
   private get db() {
     return this.core.db
@@ -24,6 +51,7 @@ export class Approvals {
     const agent = this.core.directory.ownAgent(deviceId, req.agentId)
     if (this.db.getApproval(req.approvalId)) throw new OfficematesError('conflict', 'duplicate approval id')
     if (req.expiresAt <= now) throw new OfficematesError('bad_request', 'expiresAt is in the past')
+    this.rateCheck(agent.id, deviceId, now)
     const approval: Approval = {
       ...req,
       expiresAt: Math.min(req.expiresAt, now + APPROVAL_TTL_MAX_MS),

@@ -2,14 +2,17 @@ import type { KeyObject } from 'node:crypto'
 import { z } from 'zod'
 import { handshakePayload, signBytes } from './crypto'
 import { OfficematesError } from './errors'
-import { type HubInfo, HubInfoSchema } from './protocol'
+import { type HubInfo, HubInfoSchema, NameSchema } from './protocol'
+import { cleanLine } from './text'
 
 const PairResponseSchema = z.object({
   deviceId: z.string(),
   status: z.enum(['approved', 'pending']),
   hub: HubInfoSchema,
+  /** The machine's name in the office (an older hub does not say). */
+  name: NameSchema.optional(),
 })
-export type PairResponse = { deviceId: string; status: 'approved' | 'pending'; hub: HubInfo }
+export type PairResponse = { deviceId: string; status: 'approved' | 'pending'; hub: HubInfo; name?: string }
 
 export interface PairRequest {
   hubUrl: string
@@ -41,9 +44,9 @@ export async function pairDevice(req: PairRequest): Promise<PairResponse> {
       code: req.code,
       publicKey: req.publicKey,
       name: req.name,
-      hostname: req.hostname,
-      platform: req.platform,
-      version: req.version,
+      hostname: cleanLine(req.hostname, 255),
+      platform: cleanLine(req.platform, 40),
+      version: cleanLine(req.version, 40),
     }),
   })
   if (!res.ok) throw await readError(res)

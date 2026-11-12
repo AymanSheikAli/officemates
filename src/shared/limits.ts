@@ -1,7 +1,13 @@
 export const LIMITS = {
   TEXT_MAX: 16_384,
   ARTIFACT_MAX: 1_048_576,
+  /** Largest frame a machine may send the hub. */
   FRAME_MAX: 2_097_152,
+  /**
+   * Largest frame the hub sends a machine. Bigger than FRAME_MAX: JSON escaping can make a reply (an
+   * artifact.get of a stored artifact) larger than the frame that stored it.
+   */
+  DEVICE_FRAME_MAX: 8_388_608,
   HTTP_BODY_SMALL: 65_536,
   HTTP_BODY_MAX: 2_097_152,
   TOPIC_MAX: 120,

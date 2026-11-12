@@ -67,6 +67,7 @@ describe('pairing', () => {
         publicKey: hub.handle.hubPublicKey,
         version: expect.any(String),
       },
+      name: 'macbook-pro',
     })
     await dev.connect()
     const welcome = dev.welcome
