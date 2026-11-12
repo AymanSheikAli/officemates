@@ -1,7 +1,13 @@
 import type { IncomingMessage } from 'node:http'
 import type { Duplex } from 'node:stream'
 import WebSocket, { type RawData, WebSocketServer } from 'ws'
-import { handshakePayload, randomToken, signBytes } from '../shared/crypto'
+import {
+  handshakePayload,
+  randomToken,
+  SIGNED_DEVICE_FRAMES,
+  signBytes,
+  signedFramePayload,
+} from '../shared/crypto'
 import { isOfficematesError, OfficematesError } from '../shared/errors'
 import { LIMITS } from '../shared/limits'
 import { type DeviceToHubFrame, DeviceToHubFrameSchema, type HubToDeviceFrame } from '../shared/protocol'
@@ -106,7 +112,20 @@ class DeviceSession implements PendingConn {
       this.close(CLOSE.timeout, 'too slow')
       return
     }
-    this.ws.send(JSON.stringify(frame))
+    this.ws.send(JSON.stringify(this.sign(frame)))
+  }
+
+  /**
+   * Frames that change what the machine does are signed for this device (the welcome also for this
+   * handshake), so a relay on a plain ws:// link can neither forge nor replay them elsewhere.
+   */
+  private sign(frame: HubToDeviceFrame): HubToDeviceFrame {
+    if (!SIGNED_DEVICE_FRAMES.has(frame.t) || !this.deviceId) return frame
+    const { sig: _old, ...rest } = frame as HubToDeviceFrame & { sig?: string }
+    const body: Record<string, unknown> = JSON.parse(JSON.stringify(rest))
+    if ((frame.t === 'policy' || frame.t === 'control') && body.ts === undefined) body.ts = this.core.now()
+    const payload = signedFramePayload(this.deviceId, body, frame.t === 'welcome' ? this.nonce : undefined)
+    return { ...body, sig: signBytes(this.core.identity.privateKey, payload) } as HubToDeviceFrame
   }
 
   /** Closes the socket. The hub forgets the connection immediately rather than waiting for the close handshake. */

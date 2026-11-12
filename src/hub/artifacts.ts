@@ -69,7 +69,7 @@ export class Artifacts {
     return meta
   }
 
-  get(name: string, version?: number): { artifact: ArtifactMeta; content: string } {
+  get(name: string, version?: number): { artifact: ArtifactMeta; content: string; sig?: string } {
     const rec = this.db.getArtifact(name, version)
     if (!rec) {
       throw new OfficematesError(
@@ -77,6 +77,7 @@ export class Artifacts {
         version === undefined ? `no artifact '${name}'` : `no ${name} v${version}`,
       )
     }
-    return { artifact: rec.meta, content: rec.content }
+    // The uploader's device signature travels along, so readers can check it against their pinned key.
+    return { artifact: rec.meta, content: rec.content, ...(rec.sig ? { sig: rec.sig } : {}) }
   }
 }

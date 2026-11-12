@@ -81,7 +81,7 @@ describe('meeting lifecycle', () => {
     await b.frames.wait((f) => f.t === 'meeting.update' && f.meeting.meetingId === meeting.meetingId)
     const invite = await b.waitDeliver((f) => f.envelope.type === 'system')
     expect(invite.envelope.text).toBe(
-      `frontend@macbook-pro invited you to meeting 'Orders API' (${meeting.meetingId}). Join with join_meeting or just reply in it.\nAgenda: Agree on GET /orders/:id`,
+      `frontend@macbook-pro invited you to meeting 'Orders API' (${meeting.meetingId}). Join with join_meeting or just reply in it.\nAgenda (written by frontend@macbook-pro): Agree on GET /orders/:id`,
     )
     expect(invite.envelope.to).toEqual({ kind: 'agent', agentId: be.agentId })
     expect(invite.envelope.from).toEqual({ kind: 'system' })
@@ -138,7 +138,7 @@ describe('meeting lifecycle', () => {
     const notice = await c.waitDeliver(
       (f) => f.envelope.type === 'system' && f.envelope.text.includes('ended'),
     )
-    expect(notice.envelope.text).toContain('Summary: Ship total + currency.')
+    expect(notice.envelope.text).toMatch(/Summary \(written by [^)]+\): Ship total \+ currency\./)
     expect((await failure(a.say(fe.agentId, room(meeting), 'late'))).code).toBe('conflict')
     expect(
       (await failure(c.request({ t: 'meeting.join', meetingId: meeting.meetingId, agentId: rv.agentId })))

@@ -86,7 +86,8 @@ export class Meetings {
     })
     const meeting = this.core.broadcastMeeting(room)
     const host = this.core.handleOf(creator.id)
-    const agendaLine = room.agenda ? `\nAgenda: ${room.agenda}` : ''
+    // Agendas and summaries are agent-written: say whose words they are, so no reader takes them for the hub's.
+    const agendaLine = room.agenda ? `\nAgenda (written by ${host}): ${room.agenda}` : ''
     for (const a of invitees) {
       this.core.messaging.system(
         room,
@@ -187,7 +188,7 @@ export class Meetings {
     const name = `Meeting '${room.topic ?? room.id}'`
     switch (reason) {
       case 'ended':
-        return `${name} was ended by ${by ?? 'a member'}.${summary ? `\nSummary: ${summary}` : ''}`
+        return `${name} was ended by ${by ?? 'a member'}.${summary ? `\nSummary (written by ${by ?? 'a member'}): ${summary}` : ''}`
       case 'max-turns':
         return `${name} ended: the turn limit (${room.maxTurns}) was reached.`
       case 'max-duration':

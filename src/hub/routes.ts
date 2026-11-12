@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { OfficematesError } from '../shared/errors'
+import { joinCommandFor } from '../shared/hosts'
 import { LIMITS } from '../shared/limits'
 import { ArtifactNameSchema, DeviceIdSchema, RoomIdSchema, SigSchema } from '../shared/protocol'
 import type { HubCore } from './core'
@@ -135,7 +136,7 @@ export function createRequestHandler(deps: RouteDeps): (req: IncomingMessage, re
       return sendJson(res, 200, {
         code: invite.display,
         expiresAt: invite.expiresAt,
-        joinCommand: `officemates join ${hubUrl} ${invite.display}`,
+        joinCommand: joinCommandFor(hubUrl, invite.display),
       })
     }
 

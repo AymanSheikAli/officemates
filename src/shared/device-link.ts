@@ -1,16 +1,11 @@
-import { EventEmitter } from 'node:events'
 import type { KeyObject } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import WebSocket from 'ws'
-import { handshakePayload, signBytes, verifyBytes } from './crypto'
-import { OfficematesError, type ErrorCode, errorMessage } from './errors'
+import { handshakePayload, SIGNED_DEVICE_FRAMES, signBytes, signedFramePayload, verifyBytes } from './crypto'
+import { type ErrorCode, errorMessage, OfficematesError } from './errors'
 import { LIMITS } from './limits'
 import { type Logger, silentLogger } from './log'
-import {
-  type DeviceToHubFrame,
-  type HubToDeviceFrame,
-  HubToDeviceFrameSchema,
-  WS_PATHS,
-} from './protocol'
+import { type DeviceToHubFrame, type HubToDeviceFrame, HubToDeviceFrameSchema, WS_PATHS } from './protocol'
 
 /**
  * Device side of the hub protocol: signed handshake (with hub key pinning), request/response
@@ -67,6 +62,11 @@ export function toWsUrl(hubUrl: string, path: string): string {
 export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
   private ws: WebSocket | undefined
   private authed = false
+  /** Nonce of the hub challenge this socket verified (signed by the pinned key); undefined until then. */
+  private verifiedNonce: string | undefined
+  /** Newest signed policy/control timestamp: an older one is a replay. */
+  private lastControlTs = 0
+  private lastPolicyTs = 0
   private stopped = true
   private attempt = 0
   private reqSeq = 0
@@ -138,9 +138,14 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
   private connect(): void {
     if (this.stopped) return
     const url = toWsUrl(this.opts.hubUrl, WS_PATHS.device)
-    const ws = new WebSocket(url, { maxPayload: LIMITS.FRAME_MAX, perMessageDeflate: false, handshakeTimeout: 10_000 })
+    const ws = new WebSocket(url, {
+      maxPayload: LIMITS.FRAME_MAX,
+      perMessageDeflate: false,
+      handshakeTimeout: 10_000,
+    })
     this.ws = ws
     this.authed = false
+    this.verifiedNonce = undefined
     ws.on('message', (data) => this.onRaw(ws, data.toString()))
     ws.on('close', (code, reason) => this.onClose(ws, code, reason.toString()))
     ws.on('error', (err) => this.log.debug('hub socket error', { error: err.message }))
@@ -162,17 +167,33 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       return
     }
     const frame = result.data
+    if (SIGNED_DEVICE_FRAMES.has(frame.t) && !this.verifySigned(parsed as Record<string, unknown>)) {
+      if (frame.t === 'welcome') {
+        this.fatal(
+          new OfficematesError('forbidden', 'the hub skipped or failed the signed challenge; refusing it'),
+        )
+        return
+      }
+      this.log.error('SECURITY: dropped a hub frame without a valid hub signature', { t: frame.t })
+      return
+    }
     switch (frame.t) {
       case 'challenge':
         this.onChallenge(ws, frame)
         return
-      case 'welcome':
+      case 'welcome': {
+        // Only after this socket verified the pinned hub's challenge, and only for that same hub.
+        if (frame.hub.id !== this.opts.hubId || frame.hub.publicKey !== this.opts.hubPublicKey) {
+          this.fatal(new OfficematesError('forbidden', 'hub key mismatch in welcome: refusing to connect'))
+          return
+        }
         this.authed = true
         this.attempt = 0
         this.startHeartbeat()
         this.emit('welcome', frame)
         this.emit('connected')
         return
+      }
       case 'ok': {
         const p = this.pending.get(frame.reqId)
         if (p) {
@@ -212,8 +233,42 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       case 'pong':
         return
       default:
+        if (!this.authed) {
+          this.log.warn('hub frame before the handshake finished; ignoring it', { t: frame.t })
+          return
+        }
+        if (frame.t === 'control' || frame.t === 'policy') {
+          // Signed, but possibly old: never let a replayed resume or policy undo a newer one.
+          const ts = frame.ts ?? 0
+          const last = frame.t === 'control' ? this.lastControlTs : this.lastPolicyTs
+          if (ts < last || Math.abs(Date.now() - ts) > LIMITS.CLOCK_SKEW_MS) {
+            this.log.warn('dropped a stale or replayed hub frame', { t: frame.t })
+            return
+          }
+          if (frame.t === 'control') this.lastControlTs = ts
+          else this.lastPolicyTs = ts
+        }
         this.emit('frame', frame)
     }
+  }
+
+  /** Hub signature over the frame for this device (welcome: for this handshake's verified nonce). */
+  private verifySigned(raw: Record<string, unknown>): boolean {
+    if (raw.t === 'welcome' && this.verifiedNonce === undefined) return false
+    if (raw.t !== 'welcome' && !this.authed) return false
+    const sig = raw.sig
+    if (typeof sig !== 'string') return false
+    let payload: string
+    try {
+      payload = signedFramePayload(
+        this.opts.deviceId,
+        raw,
+        raw.t === 'welcome' ? this.verifiedNonce : undefined,
+      )
+    } catch {
+      return false
+    }
+    return verifyBytes(this.opts.hubPublicKey, payload, sig)
   }
 
   private onChallenge(ws: WebSocket, frame: Extract<HubToDeviceFrame, { t: 'challenge' }>): void {
@@ -222,7 +277,11 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       this.fatal(new OfficematesError('forbidden', 'hub identity changed (hub id mismatch)'))
       return
     }
-    const okSig = verifyBytes(hubPublicKey, handshakePayload.challenge(hubId, frame.nonce, frame.ts), frame.hubSig)
+    const okSig = verifyBytes(
+      hubPublicKey,
+      handshakePayload.challenge(hubId, frame.nonce, frame.ts),
+      frame.hubSig,
+    )
     if (!okSig) {
       this.fatal(new OfficematesError('forbidden', 'hub key mismatch: refusing to authenticate'))
       return
@@ -230,6 +289,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
     if (Math.abs(Date.now() - frame.ts) > LIMITS.CLOCK_SKEW_MS) {
       this.log.warn('clock skew with hub exceeds the limit; authentication may fail')
     }
+    this.verifiedNonce = frame.nonce
     const ts = Date.now()
     const sig = signBytes(this.opts.privateKey, handshakePayload.auth(hubId, frame.nonce, ts))
     const auth: DeviceToHubFrame = {

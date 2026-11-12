@@ -1,6 +1,32 @@
-import { type Socket, createConnection } from 'node:net'
+import { lstatSync } from 'node:fs'
+import { createConnection, type Socket } from 'node:net'
+import { dirname } from 'node:path'
 
 // Deliberately dependency-free: the hook client bundles this file and must start fast.
+
+/**
+ * Why a socket path must not be trusted, or undefined when it is fine. The daemon's socket lives in a
+ * directory only this user can enter (the /tmp fallback included); a socket somewhere else, a symlink, or
+ * one owned by another user could be another local user listening in to answer our hooks.
+ */
+export function untrustedSocket(socketPath: string): string | undefined {
+  if (typeof process.getuid !== 'function') return undefined
+  const uid = process.getuid()
+  let dir: ReturnType<typeof lstatSync>
+  let sock: ReturnType<typeof lstatSync>
+  try {
+    dir = lstatSync(dirname(socketPath))
+    sock = lstatSync(socketPath)
+  } catch {
+    return undefined // missing: connect() reports it as unavailable
+  }
+  if (dir.isSymbolicLink() || !dir.isDirectory()) return 'its directory is not a plain directory'
+  if (dir.uid !== uid) return 'its directory belongs to another user'
+  if ((dir.mode & 0o077) !== 0) return 'its directory is open to other users'
+  if (sock.isSymbolicLink() || !sock.isSocket()) return 'it is not a socket'
+  if (sock.uid !== uid) return 'it belongs to another user'
+  return undefined
+}
 
 export class IpcCallError extends Error {
   constructor(
@@ -25,15 +51,34 @@ export class IpcClient {
   private readonly pending = new Map<number, Pending>()
   private buffer = ''
   private closed = false
+  private closeListeners: Array<() => void> = []
 
   private constructor(private readonly socket: Socket) {
     socket.setEncoding('utf8')
     socket.on('data', (chunk: string) => this.onData(chunk))
-    socket.on('close', () => this.failAll(new IpcCallError('unavailable', 'daemon connection closed')))
+    socket.on('close', () => {
+      this.failAll(new IpcCallError('unavailable', 'daemon connection closed'))
+      const listeners = this.closeListeners
+      this.closeListeners = []
+      for (const l of listeners) l()
+    })
     socket.on('error', (err) => this.failAll(new IpcCallError('unavailable', err.message)))
   }
 
+  /** True once the connection closed or failed; every later call rejects. */
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  /** Runs once when the socket closes (daemon exit, restart or close()). */
+  onClose(listener: () => void): void {
+    if (this.socket.destroyed) listener()
+    else this.closeListeners.push(listener)
+  }
+
   static connect(socketPath: string, timeoutMs = 1500): Promise<IpcClient> {
+    const bad = untrustedSocket(socketPath)
+    if (bad) return Promise.reject(new IpcCallError('unavailable', `refusing the daemon socket: ${bad}`))
     return new Promise((resolve, reject) => {
       const socket = createConnection(socketPath)
       const timer = setTimeout(() => {

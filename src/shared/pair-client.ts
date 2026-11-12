@@ -1,8 +1,8 @@
-import { handshakePayload, signBytes } from './crypto'
 import type { KeyObject } from 'node:crypto'
+import { z } from 'zod'
+import { handshakePayload, signBytes } from './crypto'
 import { OfficematesError } from './errors'
 import { type HubInfo, HubInfoSchema } from './protocol'
-import { z } from 'zod'
 
 const PairResponseSchema = z.object({
   deviceId: z.string(),

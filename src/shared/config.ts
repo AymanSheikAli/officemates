@@ -15,7 +15,10 @@ export const MachineConfigSchema = z
     name: NameSchema,
     pairedAt: z.number().int().nonnegative(),
     /** Local policy floor: the hub can tighten levels but never raise an agent above this. */
-    policy: z.object({ maxLevel: LevelSchema.default('collaborate') }).strict().default({ maxLevel: 'collaborate' }),
+    policy: z
+      .object({ maxLevel: LevelSchema.default('collaborate') })
+      .strict()
+      .default({ maxLevel: 'collaborate' }),
     /** How much tool activity detail leaves this machine for the office view. */
     shareActivity: z.enum(['full', 'kind-only', 'off']).default('full'),
     /** 'all': every session on this machine joins. 'marked': only projects with a .officemates.json. */

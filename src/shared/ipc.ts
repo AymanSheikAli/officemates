@@ -111,6 +111,11 @@ export const HookParamsSchema = z
     pid: z.number().int(),
     ppid: z.number().int(),
     env: HookEnvSchema.default({}),
+    /**
+     * Set by the MCP server when its own cache knows colleagues started or steered this turn (prompt_id).
+     * The daemon treats the turn as gated even if it has no record of it (e.g. after a restart).
+     */
+    peerTurn: z.boolean().optional(),
   })
   .strict()
 export type HookParams = z.infer<typeof HookParamsSchema>
@@ -119,6 +124,11 @@ export interface HookResult {
   stdout?: string
   exitCode: 0 | 2
   stderr?: string
+  /**
+   * The turn this hook belongs to, when known. peerInfluenced turns are the ones the policy gate covers;
+   * the MCP server caches them so a PreToolUse gate can fail closed if the daemon is unreachable.
+   */
+  turn?: { promptId: string; peerInfluenced: boolean }
 }
 
 /**
@@ -132,7 +142,11 @@ export const ListenParamsSchema = z
     ppid: z.number().int(),
     env: HookEnvSchema.default({}),
     sessionId: z.string().max(100).optional(),
-    timeoutMs: z.number().int().min(0).max(24 * 3_600_000),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(24 * 3_600_000),
   })
   .strict()
 export type ListenParams = z.infer<typeof ListenParamsSchema>

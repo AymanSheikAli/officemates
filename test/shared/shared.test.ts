@@ -15,9 +15,9 @@ import {
   verifyObject,
 } from '../../src/shared/crypto'
 import {
-  ID_PATTERNS,
   base32,
   formatInviteCode,
+  ID_PATTERNS,
   newAgentId,
   newApprovalId,
   newInviteCode,

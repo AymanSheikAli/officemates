@@ -160,7 +160,14 @@ export const MeetingMemberSchema = z
   .strict()
 export type MeetingMember = z.infer<typeof MeetingMemberSchema>
 
-export const MeetingEndReasonSchema = z.enum(['ended', 'max-turns', 'max-duration', 'idle', 'loop', 'operator'])
+export const MeetingEndReasonSchema = z.enum([
+  'ended',
+  'max-turns',
+  'max-duration',
+  'idle',
+  'loop',
+  'operator',
+])
 
 export const MeetingSchema = z
   .object({
@@ -231,8 +238,16 @@ export const PolicyBundleSchema = z
     meeting: z
       .object({
         maxTurns: z.number().int().min(2).max(500),
-        maxMinutes: z.number().int().min(1).max(24 * 60),
-        idleMinutes: z.number().int().min(1).max(24 * 60),
+        maxMinutes: z
+          .number()
+          .int()
+          .min(1)
+          .max(24 * 60),
+        idleMinutes: z
+          .number()
+          .int()
+          .min(1)
+          .max(24 * 60),
       })
       .strict(),
     rate: z.object({ perAgentPerMinute: z.number().int().min(1).max(600) }).strict(),
@@ -313,9 +328,7 @@ export const DeviceToHubFrameSchema = z.discriminatedUnion('t', [
   z.object({ t: z.literal('agent.remove'), ...withReq, agentId: AgentIdSchema }).strict(),
   z.object({ t: z.literal('agent.status'), agentId: AgentIdSchema, status: AgentStatusSchema }).strict(),
   z.object({ t: z.literal('msg.send'), ...withReq, envelope: EnvelopeSchema }).strict(),
-  z
-    .object({ t: z.literal('msg.ack'), ids: z.array(MessageIdSchema).max(LIMITS.ACK_BATCH_MAX) })
-    .strict(),
+  z.object({ t: z.literal('msg.ack'), ids: z.array(MessageIdSchema).max(LIMITS.ACK_BATCH_MAX) }).strict(),
   z
     .object({
       t: z.literal('meeting.start'),
@@ -390,6 +403,8 @@ export const HubToDeviceFrameSchema = z.discriminatedUnion('t', [
       agents: z.array(AgentInfoSchema),
       meetings: z.array(MeetingSchema),
       policy: PolicyBundleSchema,
+      /** Hub signature over signedFramePayload(deviceId, frame, challenge nonce). */
+      sig: SigSchema.optional(),
     })
     .strict(),
   z.object({ t: z.literal('ok'), reqId: ReqIdSchema, data: z.unknown().optional() }).strict(),
@@ -426,10 +441,25 @@ export const HubToDeviceFrameSchema = z.discriminatedUnion('t', [
       decision: z.enum(['allow', 'deny']),
       by: z.string().max(40),
       ts: TimestampSchema,
+      sig: SigSchema.optional(),
     })
     .strict(),
-  z.object({ t: z.literal('policy'), policy: PolicyBundleSchema }).strict(),
-  z.object({ t: z.literal('control'), action: z.enum(['pause', 'resume']) }).strict(),
+  z
+    .object({
+      t: z.literal('policy'),
+      policy: PolicyBundleSchema,
+      ts: TimestampSchema.optional(),
+      sig: SigSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      t: z.literal('control'),
+      action: z.enum(['pause', 'resume']),
+      ts: TimestampSchema.optional(),
+      sig: SigSchema.optional(),
+    })
+    .strict(),
   z.object({ t: z.literal('pong') }).strict(),
 ])
 export type HubToDeviceFrame = z.infer<typeof HubToDeviceFrameSchema>

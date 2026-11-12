@@ -1,9 +1,9 @@
 import {
-  type KeyObject,
   createHash,
   createPrivateKey,
   createPublicKey,
   generateKeyPairSync,
+  type KeyObject,
   randomBytes,
   sign,
   timingSafeEqual,
@@ -129,4 +129,21 @@ export const handshakePayload = {
     `officemates-challenge-v1|${hubId}|${nonce}|${ts}`,
   auth: (hubId: string, nonce: string, ts: number): string => `officemates-auth-v1|${hubId}|${nonce}|${ts}`,
   pairStatus: (deviceId: string, ts: number): string => `officemates-pair-status-v1|${deviceId}|${ts}`,
+}
+
+/**
+ * Hub -> device frames that change what a machine does (the welcome with its peers and policy, approval
+ * decisions, policy and pause/resume) are signed with the hub key for one device. The welcome is also
+ * bound to the handshake nonce, so a relay on a plain ws:// link cannot swap or replay it.
+ */
+export const SIGNED_DEVICE_FRAMES: ReadonlySet<string> = new Set([
+  'welcome',
+  'approval.decision',
+  'policy',
+  'control',
+])
+
+export function signedFramePayload(deviceId: string, frame: Record<string, unknown>, nonce?: string): string {
+  const { sig: _sig, ...rest } = frame
+  return canonicalJson({ v: 'officemates-frame-v1', deviceId, ...(nonce ? { nonce } : {}), frame: rest })
 }

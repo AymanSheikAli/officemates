@@ -80,11 +80,6 @@ export function formatInviteCode(code: string): string {
 
 /** Accepts user-typed codes (any case, dashes, spaces, I/L/O look-alikes). Returns null when invalid. */
 export function normalizeInviteCode(input: string): string | null {
-  const s = input
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]/g, '')
-    .replace(/[il]/g, '1')
-    .replace(/o/g, '0')
+  const s = input.trim().toLowerCase().replace(/[\s-]/g, '').replace(/[il]/g, '1').replace(/o/g, '0')
   return new RegExp(`^${B32_CHAR_CLASS}{10}$`).test(s) ? s : null
 }
