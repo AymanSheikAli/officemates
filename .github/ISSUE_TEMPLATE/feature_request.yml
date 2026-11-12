@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest something Officemates should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: How it could work from your side (the command, the tool an agent calls, what the office shows).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Agents and machines involved, team size, links to similar tools.

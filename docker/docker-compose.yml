@@ -1,0 +1,72 @@
+# Officemates hub behind Caddy, which gets and renews the TLS certificate on its own.
+#
+# Point the domain's DNS at this host, open ports 80 and 443, then from the repository root:
+#   OFFICEMATES_DOMAIN=office.example.com docker compose -f docker/docker-compose.yml up -d --build
+#   docker compose -f docker/docker-compose.yml logs hub          # first run: the operator login link
+#   docker compose -f docker/docker-compose.yml exec hub officemates invite
+# Lost the login link: docker compose -f docker/docker-compose.yml exec hub officemates hub token --rotate
+
+name: officemates
+
+services:
+  hub:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: officemates-hub:local
+    restart: unless-stopped
+    init: true
+    command:
+      - hub
+      - --host
+      - 0.0.0.0
+      - --data-dir
+      - /data
+      - --public-url
+      - https://${OFFICEMATES_DOMAIN:?set OFFICEMATES_DOMAIN to the domain name of the hub}
+    # Reachable only through Caddy.
+    expose:
+      - "7777"
+    volumes:
+      - hub-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    init: true
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      OFFICEMATES_DOMAIN: ${OFFICEMATES_DOMAIN:?set OFFICEMATES_DOMAIN to the domain name of the hub}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    # The caddy binary carries this file capability; without it in the set the container cannot start.
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      hub:
+        condition: service_healthy
+
+volumes:
+  # SQLite in WAL mode: keep it on a local volume, not on NFS or SMB.
+  hub-data:
+  caddy-data:
+  caddy-config:

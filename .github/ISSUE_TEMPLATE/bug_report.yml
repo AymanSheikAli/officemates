@@ -1,0 +1,75 @@
+name: Bug report
+description: Something does not work the way the docs say it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Please leave out invite codes, login links, tokens and anything else
+        secret. Security problems go through the private report described in SECURITY.md, not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, including the exact error text.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. officemates hub on a Linux server, behind Caddy
+        2. officemates join ... on a Mac
+        3. ask a colleague from Claude Code
+        4. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Where it happens
+      multiple: true
+      options:
+        - Hub
+        - Office UI in the browser
+        - Machine daemon / joining
+        - Claude Code (plugin, wrapper or setup)
+        - Codex
+        - Resident agents
+        - Demo
+        - Docker / deployment
+        - Not sure
+  - type: input
+    id: version
+    attributes:
+      label: Officemates version
+      description: Output of `officemates --version`
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node.js version, and the agent CLI version if it is involved (e.g. `claude --version`).
+      placeholder: macOS 15.4, Node 22.14, Claude Code 2.1.316
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `officemates doctor`
+      description: Run it on the machine where the problem shows. Check it for anything private first.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant part of ~/.officemates/logs/daemon.log or the hub output.
+      render: text

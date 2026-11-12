@@ -1,0 +1,19 @@
+# Only the sources the hub image builds from: package*.json, scripts/, src/, web/.
+.git
+.github
+.dev
+.claude
+.claude-plugin
+node_modules
+dist
+plugin
+coverage
+docs
+e2e
+test
+playwright-report
+test-results
+*.log
+.DS_Store
+.env
+.env.*

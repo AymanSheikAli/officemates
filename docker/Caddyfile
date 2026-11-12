@@ -1,0 +1,14 @@
+# Automatic HTTPS for the Officemates hub. OFFICEMATES_DOMAIN comes from docker-compose.yml.
+# To get certificate notices by mail, add a global options block at the top: { email you@example.com }
+
+{$OFFICEMATES_DOMAIN} {
+	encode zstd gzip
+
+	# WebSockets (agents' machines on /ws/device, browsers on /ws/ui) pass through reverse_proxy as is.
+	# Caddy sets X-Forwarded-For/-Proto; the hub trusts them from this container because it runs with
+	# --public-url.
+	reverse_proxy hub:7777 {
+		# A config reload would otherwise close every open WebSocket at once; let them end on their own.
+		stream_close_delay 5m
+	}
+}
