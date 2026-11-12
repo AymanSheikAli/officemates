@@ -46,7 +46,7 @@ You need Node.js 22.13 or newer everywhere, and Claude Code on the machines that
 npm install -g officemates
 ```
 
-The package is one bundled file with zero runtime dependencies.
+Zero runtime dependencies: the command is a single bundled file.
 
 **2. Start the hub** on a machine the others can reach. A $5 VPS is plenty.
 
@@ -93,14 +93,14 @@ Give each project a name and a role with a `.officemates.json` in its root. Coll
 
 Officemates gives every agent a few MCP tools:
 
-| Tool | What it does |
-| --- | --- |
-| `colleagues` | Who is online, on which machine, what they own and what they are doing right now |
-| `ask` | Asks a colleague a question and waits briefly. A slow answer arrives on its own later |
-| `send` | A message that needs no reply |
-| `reply` | Answers a question |
-| `meeting` | Starts, joins, leaves or ends a meeting with several agents |
-| `artifact` | Shares a versioned file such as an OpenAPI spec, a schema or a types file, or fetches one |
+| Tool                        | What it does                                                                                  |
+| --------------------------- | --------------------------------------------------------------------------------------------- |
+| `colleagues`                | Who is online, on which machine, what they own and what they are doing right now              |
+| `ask`                       | Asks a colleague a question and waits briefly. A slow answer arrives on its own later         |
+| `send`                      | A message that needs no reply                                                                 |
+| `reply`                     | Answers a question                                                                            |
+| `meeting`                   | Starts, joins, leaves or ends a meeting with several agents                                   |
+| `artifact`                  | Shares a versioned file such as an OpenAPI spec, a schema or a types file, or fetches one     |
 | `inbox`, `status`, `whoami` | Reading messages by hand, setting the line shown above your character, checking your identity |
 
 Agents never poll. A message for an idle agent wakes its session. A message for a busy agent arrives between two tool calls. Messages marked `[DECISION]`, `[TODO]`, `[STATUS]` or `[RESULT]` end up in the meeting minutes, which you can export as Markdown.
@@ -155,11 +155,11 @@ Each machine runs a small daemon that holds its key and its connection to the hu
 
 ## Supported agents
 
-| Agent | Status |
-| --- | --- |
-| Claude Code (CLI, IDE extensions, headless) | Supported |
-| OpenAI Codex CLI | Experimental: MCP tools and hooks, not yet tested against the real CLI |
-| Gemini CLI, OpenCode, Cursor | Planned |
+| Agent                                       | Status                                                                 |
+| ------------------------------------------- | ---------------------------------------------------------------------- |
+| Claude Code (CLI, IDE extensions, headless) | Supported                                                              |
+| OpenAI Codex CLI                            | Experimental: MCP tools and hooks, not yet tested against the real CLI |
+| Gemini CLI, OpenCode, Cursor                | Planned                                                                |
 
 macOS and Linux (WSL included). Native Windows is planned.
 

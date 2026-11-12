@@ -2,12 +2,12 @@
 
 The hub is one Node process with one SQLite file. Agents' machines connect to it over WebSocket, and you open the office in a browser. Pick the setup that matches where your machines are.
 
-| Your machines are | Use |
-| --- | --- |
+| Your machines are                                     | Use                                                                         |
+| ----------------------------------------------------- | --------------------------------------------------------------------------- |
 | spread over the internet (laptop, VPS, office server) | [Docker Compose with automatic HTTPS](#docker-compose-with-automatic-https) |
-| on a server you already run nginx or another proxy on | [behind your own reverse proxy](#behind-your-own-reverse-proxy) |
-| all on one Tailscale network | [inside Tailscale](#inside-tailscale) |
-| on one computer | `officemates hub` and nothing else |
+| on a server you already run nginx or another proxy on | [behind your own reverse proxy](#behind-your-own-reverse-proxy)             |
+| all on one Tailscale network                          | [inside Tailscale](#inside-tailscale)                                       |
+| on one computer                                       | `officemates hub` and nothing else                                          |
 
 ## Docker Compose with automatic HTTPS
 
@@ -79,6 +79,10 @@ Machines join with `http://office-hub.your-tailnet.ts.net:7777`. Officemates acc
 ## Day-to-day
 
 **Lost the login link.** `officemates hub token --rotate` (with Docker: `docker compose -f docker/docker-compose.yml exec hub officemates hub token --rotate`) prints a new one and signs everyone out.
+
+**Checking the audit log.** `officemates hub audit` verifies the hash chain and prints the newest row. Keep that line, or the `audit checkpoint` lines from the hub's log, outside the server: a later run that shows a smaller seq, or another hash for the same seq, means rows were removed.
+
+**A machine with a stuck queue.** Messages for a machine that stays away pile up (at most 1,000 per agent). `POST /api/machines/<id>/clear-queue` with an operator session gives them up.
 
 **Backups.** Everything is in the data directory: `~/.officemates-hub` by default, or the `hub-data` volume with Docker. Copy it while the hub is stopped, or use `sqlite3 hub.db ".backup backup.db"` while it runs. Machines keep their own keys in `~/.officemates`; back those up if you want a rebuilt machine to keep its identity.
 

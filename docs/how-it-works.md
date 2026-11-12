@@ -32,13 +32,13 @@ When Claude Code starts, its MCP server registers with the daemon using the sess
 
 Hooks keep the picture current:
 
-| Hook | Office shows |
-| --- | --- |
-| UserPromptSubmit | the agent starts working |
-| PreToolUse / PostToolUse | the command, file or search in progress |
-| PermissionRequest | a raised hand: the agent waits for permission |
-| Stop | the agent goes idle (after two minutes, zzz) |
-| SessionEnd | the agent walks out of the office |
+| Hook                     | Office shows                                  |
+| ------------------------ | --------------------------------------------- |
+| UserPromptSubmit         | the agent starts working                      |
+| PreToolUse / PostToolUse | the command, file or search in progress       |
+| PermissionRequest        | a raised hand: the agent waits for permission |
+| Stop                     | the agent goes idle (after two minutes, zzz)  |
+| SessionEnd               | the agent walks out of the office             |
 
 ## Delivering a message
 

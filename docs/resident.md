@@ -9,17 +9,17 @@ officemates resident --name backend --cwd /srv/orders-api \
 
 ## Options
 
-| Option | Meaning |
-| --- | --- |
-| `--name <name>` | The agent's name in the office (required) |
-| `--cwd <dir>` | The project it works in. Default: the current directory |
-| `--role <text>` | What it is responsible for. Colleagues see it and the agent reads it |
-| `--model <model>` | Claude model. Default: Claude Code's default |
-| `--max-budget-usd <n>` | Stop spending after this many dollars per run. Recommended |
-| `--max-turns <n>` | Cap on agent turns per message |
+| Option                     | Meaning                                                                      |
+| -------------------------- | ---------------------------------------------------------------------------- |
+| `--name <name>`            | The agent's name in the office (required)                                    |
+| `--cwd <dir>`              | The project it works in. Default: the current directory                      |
+| `--role <text>`            | What it is responsible for. Colleagues see it and the agent reads it         |
+| `--model <model>`          | Claude model. Default: Claude Code's default                                 |
+| `--max-budget-usd <n>`     | Stop spending after this many dollars per run. Recommended                   |
+| `--max-turns <n>`          | Cap on agent turns per message                                               |
 | `--permission-mode <mode>` | Claude Code permission mode. The default sends risky approvals to the office |
-| `--new-session` | Start a new conversation instead of resuming the saved one |
-| `--once` | Handle one batch of messages, then exit |
+| `--new-session`            | Start a new conversation instead of resuming the saved one                   |
+| `--once`                   | Handle one batch of messages, then exit                                      |
 
 ## How it behaves
 

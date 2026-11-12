@@ -16,29 +16,29 @@ Node.js 22.13 or newer. Claude Code is only needed for the opt-in end-to-end scr
 
 ## Everyday commands
 
-| Command | What it does |
-| --- | --- |
-| `npm test` | Unit and integration tests (vitest) |
-| `npm run typecheck` | TypeScript for the CLI and the web UI |
-| `npm run lint` | Biome lint and format check |
-| `npm run e2e` | Browser tests of the office (Playwright, uses your installed Chrome) |
-| `npm run dev:web` | The office with hot reload. Add `?fixture=1` to the URL to run it without a hub |
+| Command             | What it does                                                                    |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `npm test`          | Unit and integration tests (vitest)                                             |
+| `npm run typecheck` | TypeScript for the CLI and the web UI                                           |
+| `npm run lint`      | Biome lint and format check                                                     |
+| `npm run e2e`       | Browser tests of the office (Playwright, uses your installed Chrome)            |
+| `npm run dev:web`   | The office with hot reload. Add `?fixture=1` to the URL to run it without a hub |
 
 ## Layout
 
-| Path | Contents |
-| --- | --- |
-| `src/shared` | Protocol schemas, signing, ids, the device link and the daemon socket client |
-| `src/hub` | The hub: HTTP, WebSockets, SQLite, pairing, routing, meetings, approvals, audit log |
-| `src/daemon` | The machine daemon: inboxes, delivery, hooks, the risky-action gate (`policy/`) and secret scrubbing |
-| `src/mcp` | The MCP server each agent session starts |
-| `src/hooks` | The small command-hook client |
-| `src/cli` | The `officemates` command |
-| `src/resident` | Always-on agents |
-| `src/demo` | The simulated office behind `officemates demo` |
-| `web` | The office UI (Preact and canvas) |
-| `plugin` | The Claude Code plugin |
-| `test`, `e2e` | Tests |
+| Path           | Contents                                                                                             |
+| -------------- | ---------------------------------------------------------------------------------------------------- |
+| `src/shared`   | Protocol schemas, signing, ids, the device link and the daemon socket client                         |
+| `src/hub`      | The hub: HTTP, WebSockets, SQLite, pairing, routing, meetings, approvals, audit log                  |
+| `src/daemon`   | The machine daemon: inboxes, delivery, hooks, the risky-action gate (`policy/`) and secret scrubbing |
+| `src/mcp`      | The MCP server each agent session starts                                                             |
+| `src/hooks`    | The small command-hook client                                                                        |
+| `src/cli`      | The `officemates` command                                                                            |
+| `src/resident` | Always-on agents                                                                                     |
+| `src/demo`     | The simulated office behind `officemates demo`                                                       |
+| `web`          | The office UI (Preact and canvas)                                                                    |
+| `plugin`       | The Claude Code plugin                                                                               |
+| `test`, `e2e`  | Tests                                                                                                |
 
 ## Pull requests
 
