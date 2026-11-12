@@ -1,6 +1,6 @@
 .dev/
 node_modules/
-dist/
+/dist/
 coverage/
 *.log
 .DS_Store
@@ -10,3 +10,5 @@ web/dist/
 e2e/output/
 playwright-report/
 test-results/
+# The Claude Code plugin is installed straight from git, so its bundle is committed.
+!plugin/dist/

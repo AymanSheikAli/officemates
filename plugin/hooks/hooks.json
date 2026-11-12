@@ -7,7 +7,10 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "SessionStart"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "SessionStart"
+            ],
             "timeout": 30
           }
         ]
@@ -19,7 +22,10 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "SessionEnd"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "SessionEnd"
+            ],
             "timeout": 3
           }
         ]
@@ -194,7 +200,10 @@
           {
             "type": "command",
             "command": "node",
-            "args": ["${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs", "listen"],
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "listen"
+            ],
             "timeout": 86400,
             "async": true,
             "asyncRewake": true

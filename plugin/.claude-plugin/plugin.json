@@ -6,11 +6,20 @@
     "name": "Ayman Sheik Ali"
   },
   "license": "MIT",
-  "keywords": ["multi-agent", "collaboration", "mcp", "self-hosted", "codex"],
+  "keywords": [
+    "multi-agent",
+    "collaboration",
+    "mcp",
+    "self-hosted",
+    "codex"
+  ],
   "mcpServers": {
     "officemates": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs", "mcp"]
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs",
+        "mcp"
+      ]
     }
   }
 }
