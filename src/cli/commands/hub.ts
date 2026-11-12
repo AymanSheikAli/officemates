@@ -7,6 +7,7 @@ import { CliError, err, out, style, tildify, UsageError } from '../ui'
 
 const HELP = `Usage: officemates hub [options]
        officemates hub token --rotate [--data-dir <dir>] [--url <hub-url>]
+       officemates hub audit [--data-dir <dir>]
 
 Runs the hub: the shared office server. Machines join it, agents talk through it and you watch
 the office in your browser. The first run prints a private login link.
@@ -19,7 +20,9 @@ Options:
   --data-dir <dir>    where the hub keeps its data (default ~/.officemates-hub)
   --name <name>       a display name for this hub
 
-  hub token --rotate  issue a new login link; the old one stops working and operators are signed out`
+  hub token --rotate  issue a new login link; the old one stops working and operators are signed out
+  hub audit           verify the audit log and print its newest row (keep that line somewhere else:
+                      a log whose newest rows were deleted no longer reaches it)`
 
 function dataDirOf(raw: string | undefined): string {
   return resolve(raw ?? hubDataDir())
@@ -49,8 +52,38 @@ async function token(argv: string[]): Promise<number> {
   return 0
 }
 
+async function audit(argv: string[]): Promise<number> {
+  const { values, help } = parseCommandArgs(
+    'hub audit',
+    argv,
+    { 'data-dir': { type: 'string' } },
+    { maxPositionals: 0 },
+  )
+  if (help) {
+    out('Usage: officemates hub audit [--data-dir <dir>]')
+    out('Verifies the hash chain of the audit log and prints its newest row (seq and hash).')
+    return 0
+  }
+  const dataDir = dataDirOf(values['data-dir'])
+  if (!hubDataExists(dataDir)) {
+    throw new CliError(`no hub data in ${tildify(dataDir)}`, 1, 'Start a hub first: officemates hub')
+  }
+  const { auditSummaryInDataDir } = await import('../../hub/index')
+  const summary = auditSummaryInDataDir(dataDir)
+  if (summary.ok) out(`${style.green('Audit log intact')}: ${summary.verified} rows verified.`)
+  else out(style.red(`Audit log broken at row ${summary.brokenAt ?? '?'} (${summary.verified} rows verify).`))
+  if (summary.head) out(`Newest row: seq ${summary.head.seq}  hash ${summary.head.hash}`)
+  out(
+    style.dim(
+      'Compare with a line you kept earlier: a smaller seq, or another hash at that seq, means rows went.',
+    ),
+  )
+  return summary.ok ? 0 : 1
+}
+
 export async function run(argv: string[]): Promise<number> {
   if (argv[0] === 'token') return token(argv.slice(1))
+  if (argv[0] === 'audit') return audit(argv.slice(1))
   const { values, help } = parseCommandArgs(
     'hub',
     argv,

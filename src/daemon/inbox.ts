@@ -306,11 +306,28 @@ export class InboxStore {
     const stored = inbox.insert(item)
     if (FINAL_STATES.has(stored.state)) {
       if (stored.state === 'dropped' && stored.dropReason) this.noteDrop(agentId, [stored], stored.dropReason)
-      this.maybeAck([stored.envelope.id])
+      this.settleOpen(stored.envelope.id, agentId)
     } else {
       this.markOpen(stored.envelope.id, agentId)
     }
     return stored
+  }
+
+  /**
+   * Announces the local agents a message is about to be stored for. Until each copy is final the hub is
+   * not acked, even when the first copy is final the moment it is stored.
+   */
+  expect(id: string, agentIds: readonly string[]): void {
+    for (const agentId of agentIds) this.markOpen(id, agentId)
+  }
+
+  /** This agent's copy is final: ack once no other local copy is open. */
+  private settleOpen(id: string, agentId: string): void {
+    const set = this.open.get(id)
+    set?.delete(agentId)
+    if (set && set.size > 0) return
+    this.open.delete(id)
+    this.opts.onAck([id])
   }
 
   /** Marks items inflight for a delivery path. Callers then commit or roll back. */
@@ -388,11 +405,6 @@ export class InboxStore {
       this.open.set(id, set)
     }
     set.add(agentId)
-  }
-
-  private maybeAck(ids: string[]): void {
-    const ready = ids.filter((id) => !this.open.has(id))
-    if (ready.length > 0) this.opts.onAck(ready)
   }
 
   private noteDrop(

@@ -43,7 +43,13 @@ describe('/proc parsing (Linux)', () => {
   it('splits at the last paren so odd comm names work', () => {
     const stat = '4242 (we ird) (x)) S 4100 4242 4100 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 200'
     const info = parseProcStat(4242, stat, 'claude\0--resume\0abc\0')
-    expect(info).toEqual({ pid: 4242, ppid: 4100, args: 'claude --resume abc', start: '987654' })
+    expect(info).toEqual({
+      pid: 4242,
+      ppid: 4100,
+      args: 'claude --resume abc',
+      argv: ['claude', '--resume', 'abc'],
+      start: '987654',
+    })
   })
   it('falls back to comm when cmdline is empty and rejects garbage', () => {
     expect(parseProcStat(7, '7 (kworker/0:1) I 2 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55 0 0', '')?.args).toBe(

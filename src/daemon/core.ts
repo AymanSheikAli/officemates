@@ -1,6 +1,6 @@
 import type { KeyObject } from 'node:crypto'
 import { homedir, hostname, platform } from 'node:os'
-import type { MachineConfig } from '../shared/config'
+import { loadMachineConfig, type MachineConfig, saveMachineConfig } from '../shared/config'
 import { signObject } from '../shared/crypto'
 import { DeviceLink } from '../shared/device-link'
 import { OfficematesError } from '../shared/errors'
@@ -17,12 +17,14 @@ import type {
   Envelope,
   HubToDeviceFrame,
   Level,
+  MachineInfo,
   Meeting,
   MessageType,
   Target,
   UnsignedEnvelope,
   Vendor,
 } from '../shared/protocol'
+import { cleanLine, cleanMultiline } from '../shared/text'
 import { VERSION } from '../shared/version'
 import { findRuntime, isPrintMode, type ProcessSource, pidAlive, runtimeVendor } from './ancestry'
 import { ApprovalManager } from './approvals'
@@ -120,10 +122,11 @@ const OPERATOR_LABEL = 'operator (hub)'
 const NEW_MACHINE_MS = 24 * 60 * 60_000
 const SYSTEM_LABEL = 'officemates (hub)'
 
+/** Trimmed single-line text within `max` (the hub refuses control characters), or undefined when empty. */
 function clampStr(s: string | undefined, max: number): string | undefined {
   if (s === undefined) return undefined
-  const t = s.trim()
-  return t ? t.slice(0, max) : undefined
+  const t = cleanLine(s, Number.MAX_SAFE_INTEGER).trim()
+  return t ? cleanLine(t, max) : undefined
 }
 
 export class DaemonCore {
@@ -290,6 +293,7 @@ export class DaemonCore {
       return
     }
     this.peers.observeMachines(w.peers)
+    this.adoptMachineName(w.peers)
     // An agent id is pinned to the machine it was first seen on; the hub cannot move it to another key.
     this.mirror.applyWelcome({
       ...w,
@@ -312,6 +316,7 @@ export class DaemonCore {
         case 'peers':
           this.mirror.applyPeers(f.peers)
           this.peers.observeMachines(f.peers)
+          this.adoptMachineName(f.peers)
           return
         case 'agent.update':
           this.onAgentUpdate(f.agent)
@@ -345,6 +350,25 @@ export class DaemonCore {
         error: e instanceof Error ? e.message : String(e),
       })
     }
+  }
+
+  /**
+   * The hub decides machine names (it makes them unique: a second 'mac' becomes 'mac-2', and the operator
+   * may rename one). Handles this machine gives its agents must be the ones colleagues use to reach them.
+   */
+  private adoptMachineName(peers: readonly MachineInfo[]): void {
+    const me = peers.find((p) => p.deviceId === this.identity.deviceId)
+    if (!me || me.name === this.config.name) return
+    const from = this.config.name
+    this.identity.config = { ...this.config, name: me.name }
+    try {
+      const onDisk = loadMachineConfig(this.paths.config)
+      if (onDisk.deviceId === this.identity.deviceId)
+        saveMachineConfig(this.paths.config, { ...onDisk, name: me.name })
+    } catch (e) {
+      this.log.warn('could not save the machine name', { error: e instanceof Error ? e.message : String(e) })
+    }
+    this.log.info('using the machine name the hub gave this machine', { from, to: me.name })
   }
 
   private onAgentUpdate(info: AgentInfo): void {
@@ -397,13 +421,16 @@ export class DaemonCore {
       return
     }
     this.seenIds.add(env.id, env.ts)
-    const recipients = this.recipientsOf(env)
+    const recipients = this.recipientsOf(env, f.recipients)
     if (recipients.length === 0) {
       this.log.warn('message has no local recipient; dropping it', { id: env.id, to: env.to.kind })
       this.dropMessage(env.id)
       return
     }
     const { label, vendor, note } = this.senderLabel(env, f.ui.fromLabel)
+    // Every local copy counts before any is stored: one that is final at once (an answer the asker's tool
+    // consumed) must not ack the hub while another recipient's copy still waits.
+    this.inbox.expect(env.id, recipients)
     for (const agentId of recipients) {
       const claim = env.type === 'answer' && env.replyTo ? this.askClaims.get(env.replyTo) : undefined
       const base = {
@@ -455,13 +482,18 @@ export class DaemonCore {
     return this.registry.isLocalId(id) || this.mirror.agents.get(id)?.deviceId === this.identity.deviceId
   }
 
-  private recipientsOf(env: Envelope): string[] {
+  private recipientsOf(env: Envelope, fromHub: readonly string[] | undefined): string[] {
     if (env.to.kind === 'agent') return this.isLocalAgentId(env.to.agentId) ? [env.to.agentId] : []
+    const sender = env.from.kind === 'agent' ? env.from.agentId : undefined
+    if (fromHub) {
+      // The hub's delivery records name this machine's recipients: no copy of the meeting is needed (it may
+      // have started and ended while this machine was away).
+      return [...new Set(fromHub)].filter((id) => id !== sender && this.isLocalAgentId(id))
+    }
     const local = new Set<string>()
     for (const a of this.registry.all()) local.add(a.agentId)
     for (const a of this.mirror.agents.values())
       if (a.deviceId === this.identity.deviceId) local.add(a.agentId)
-    const sender = env.from.kind === 'agent' ? env.from.agentId : undefined
     const redelivery = env.ts < this.connectedAt - 2_000
     const ids = this.mirror.roomRecipients(env.to.roomId, local, sender, env.ts, redelivery)
     if (!ids) this.log.warn('message for an unknown meeting', { id: env.id, meetingId: env.to.roomId })
@@ -729,7 +761,11 @@ export class DaemonCore {
 
   /** The agent's runtime is an unattended `claude -p` run. */
   printMode(agent: LocalAgent): boolean {
-    return agent.runtimePid !== undefined && isPrintMode(this.deps.processSource.info(agent.runtimePid))
+    return this.isPrintRuntime(agent.runtimePid)
+  }
+
+  isPrintRuntime(pid: number | undefined): boolean {
+    return pid !== undefined && pid > 1 && isPrintMode(this.deps.processSource.info(pid))
   }
 
   async register(params: AgentRegisterParams, conn: IpcConn): Promise<AgentRegisterResult> {
@@ -863,9 +899,16 @@ export class DaemonCore {
         'this project has no .officemates.json and autoJoin is "marked"',
       )
     }
+    // The folder's remembered id (unless a live session holds it) and the name the hub gave it last time.
+    const claim = this.registry.claimStable(
+      o.vendor,
+      named.dir,
+      named.name,
+      (id) => this.registry.get(id)?.online === true,
+    )
     const taken = this.registry.liveNames()
-    const name = uniqueAgentName(named.name, (n) => taken.has(n))
-    const agentId = this.registry.stableId(o.vendor, named.dir, name)
+    const name = uniqueAgentName(claim.name, (n) => taken.has(n))
+    const agentId = claim.agentId
     const existing = this.registry.get(agentId)
     const agent =
       existing ??
@@ -898,6 +941,7 @@ export class DaemonCore {
     agent.busy = false
     agent.fused = false
     agent.supportsBatch = false
+    agent.runningTools.clear()
     delete agent.nestedUnder
     this.registry.add(agent)
     if (o.runtimePid !== undefined) this.registry.bindRuntime(agent, o.runtimePid, o.runtimeStart)
@@ -1097,9 +1141,9 @@ export class DaemonCore {
     const prev = agent.status
     const status: AgentStatus = { state, since: prev.state === state ? prev.since : now }
     const act = activity === undefined ? prev.activity : activity === null ? undefined : activity
-    if (act) status.activity = act
+    if (act) status.activity = { ...act, label: cleanLine(act.label, LIMITS.ACTIVITY_LABEL_MAX) }
     const note = agent.transientNote ?? agent.note
-    if (note) status.note = note.slice(0, LIMITS.STATUS_NOTE_MAX)
+    if (note) status.note = cleanLine(note, LIMITS.STATUS_NOTE_MAX)
     agent.status = status
     this.scheduleStatus(agent)
   }
@@ -1185,10 +1229,12 @@ export class DaemonCore {
     agent: LocalAgent,
     to: Target,
     type: MessageType,
-    text: string,
+    rawText: string,
     extra: { id?: string; replyTo?: string; artifact?: Envelope['artifact']; redactions?: ScrubResult } = {},
   ): Promise<{ id: string; deliveredTo: number; queued: number; meeting?: Meeting }> {
     this.requireHub()
+    // The hub refuses control characters (CRLF from pasted files becomes LF).
+    const text = cleanMultiline(rawText, Number.MAX_SAFE_INTEGER)
     if (text.length > LIMITS.TEXT_MAX) {
       throw new OfficematesError(
         'too_large',

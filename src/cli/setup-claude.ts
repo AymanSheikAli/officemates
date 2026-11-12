@@ -48,6 +48,11 @@ export interface ClaudeManifest {
   hooks: Record<string, HookGroup[]>
   /** Event keys the setup created (removed again when empty). */
   createdEvents: string[]
+  /**
+   * Containers the setup created ('hooks', 'permissions', 'permissions.allow', 'permissions.deny'), removed
+   * again when empty. Containers the user had stay, empty or not. Absent in manifests of older versions.
+   */
+  createdContainers?: string[]
   allow: string[]
   deny: string[]
   mcp: { registered: boolean; scope: 'user'; command: string; args: string[]; env: Record<string, string> }
@@ -203,13 +208,45 @@ export function runClaudeWith(bin: string, env: NodeJS.ProcessEnv = process.env)
     })
 }
 
-/** Removes the given groups (or, without a manifest, every Officemates handler) from settings JSON. */
+const CONTAINERS = ['hooks', 'permissions', 'permissions.allow', 'permissions.deny'] as const
+
+/** Which of CONTAINERS `json` lacks: the ones a setup on top of it creates. */
+function missingContainers(json: Record<string, unknown>): string[] {
+  const perms = isRecord(json.permissions) ? json.permissions : undefined
+  return CONTAINERS.filter((c) => {
+    if (c === 'hooks') return !isRecord(json.hooks)
+    if (c === 'permissions') return !perms
+    return !Array.isArray(perms?.[c === 'permissions.allow' ? 'allow' : 'deny'])
+  })
+}
+
+/**
+ * Containers a manifest's setup created. Older manifests did not record them: they are the ones the
+ * original text lacked (all of them when there was no settings file).
+ */
+function createdContainersOf(m: ClaudeManifest): string[] | undefined {
+  if (m.createdContainers) return m.createdContainers
+  if (m.originalText === undefined) return [...CONTAINERS]
+  try {
+    const original: unknown = JSON.parse(m.originalText || '{}')
+    return isRecord(original) ? missingContainers(original) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Removes the given groups (or, without a manifest, every Officemates handler) from settings JSON. Emptied
+ * containers go only when the setup created them (`created`; without that record, all emptied ones go).
+ */
 function stripOurs(
   json: Record<string, unknown>,
   groups: Record<string, HookGroup[]> | undefined,
   rules: { allow: string[]; deny: string[] },
   createdEvents: string[],
+  created?: readonly string[],
 ): Record<string, unknown> {
+  const removable = (c: string) => created === undefined || created.includes(c)
   const out = structuredClone(json)
   if (isRecord(out.hooks)) {
     const hooks = out.hooks
@@ -226,17 +263,17 @@ function stripOurs(
       if (kept.length === 0 && (createdEvents.includes(event) || !groups)) delete hooks[event]
       else hooks[event] = kept
     }
-    if (Object.keys(hooks).length === 0) delete out.hooks
+    if (Object.keys(hooks).length === 0 && removable('hooks')) delete out.hooks
   }
   if (isRecord(out.permissions)) {
     const perms = out.permissions
     for (const key of ['allow', 'deny'] as const) {
       if (!Array.isArray(perms[key])) continue
       const list = (perms[key] as unknown[]).filter((r) => !rules[key].includes(r as string))
-      if (list.length === 0) delete perms[key]
+      if (list.length === 0 && removable(`permissions.${key}`)) delete perms[key]
       else perms[key] = list
     }
-    if (Object.keys(perms).length === 0) delete out.permissions
+    if (Object.keys(perms).length === 0 && removable('permissions')) delete out.permissions
   }
   return out
 }
@@ -291,8 +328,9 @@ export async function applyClaudeSetup(
   const { text, json } = readSettings(p.settingsPath)
   const prev = p.previous
   // Re-running setup replaces what the previous run added (paths may have moved after an upgrade).
-  const base = prev ? stripOurs(json, prev.hooks, prev, prev.createdEvents) : json
+  const base = prev ? stripOurs(json, prev.hooks, prev, prev.createdEvents, createdContainersOf(prev)) : json
   const createdEvents = prev ? [...prev.createdEvents] : []
+  const missingBefore = missingContainers(base)
   const next = structuredClone(base)
   const hooks: Record<string, unknown> = isRecord(next.hooks) ? next.hooks : {}
   for (const [event, groups] of Object.entries(p.hooks)) {
@@ -319,6 +357,8 @@ export async function applyClaudeSetup(
     if (list.length > 0) perms[key] = list
   }
   next.permissions = perms
+  const missingAfter = missingContainers(next)
+  const createdContainers = missingBefore.filter((c) => !missingAfter.includes(c))
 
   const unchanged = same(next, json)
   let backupPath = prev?.backupPath
@@ -361,6 +401,7 @@ export async function applyClaudeSetup(
     ...(backupPath ? { backupPath } : {}),
     hooks: p.hooks,
     createdEvents,
+    createdContainers,
     allow: addedRules.allow,
     deny: addedRules.deny,
     mcp: {
@@ -418,7 +459,13 @@ export async function uninstallClaude(
     const rules = manifest
       ? { allow: manifest.allow, deny: manifest.deny }
       : { allow: [ALLOW_RULE], deny: [DENY_HOOK_RULE] }
-    const cleaned = stripOurs(json, manifest?.hooks, rules, manifest?.createdEvents ?? [])
+    const cleaned = stripOurs(
+      json,
+      manifest?.hooks,
+      rules,
+      manifest?.createdEvents ?? [],
+      manifest ? createdContainersOf(manifest) : undefined,
+    )
     let original: unknown
     try {
       original = manifest?.originalText !== undefined ? JSON.parse(manifest.originalText || '{}') : undefined

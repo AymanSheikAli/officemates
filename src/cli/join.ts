@@ -1,6 +1,7 @@
 import type { KeyObject } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname as osHostname, platform } from 'node:os'
+import { join } from 'node:path'
 import { hubIdFor } from '../hub/identity'
 import { type MachineConfig, saveMachineConfig } from '../shared/config'
 import {
@@ -74,6 +75,8 @@ export interface JoinResult {
   hubFingerprint: string
   deviceFingerprint: string
   key: KeyObject
+  /** The config this join replaced (--force): a daemon may still run with it. */
+  replaced?: { deviceId: string; hubId: string }
 }
 
 function loadOrCreateKey(path: string, fresh: boolean): KeyObject {
@@ -138,6 +141,14 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
       'To join again (for example another hub), run the same command with --force.',
     )
   }
+  let replaced: JoinResult['replaced']
+  if (existsSync(paths.config)) {
+    try {
+      const old = JSON.parse(readFileSync(paths.config, 'utf8')) as { deviceId?: unknown; hubId?: unknown }
+      if (typeof old.deviceId === 'string' && typeof old.hubId === 'string')
+        replaced = { deviceId: old.deviceId, hubId: old.hubId }
+    } catch {}
+  }
   mkdirSync(req.home, { recursive: true, mode: 0o700 })
   const key = loadOrCreateKey(paths.key, req.force === true)
   const publicKey = publicKeyFromPrivate(key)
@@ -169,7 +180,8 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
     hubName: res.hub.name,
     hubPublicKey: res.hub.publicKey,
     deviceId: res.deviceId,
-    name,
+    // The hub makes machine names unique (a second 'mac' becomes 'mac-2'): keep the name it gave.
+    name: res.name ?? name,
     pairedAt: Date.now(),
     policy: { maxLevel: 'collaborate' },
     shareActivity: 'full',
@@ -184,6 +196,24 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
     hubFingerprint: fingerprint(res.hub.publicKey),
     deviceFingerprint: fingerprint(publicKey),
     key,
+    ...(replaced ? { replaced } : {}),
+  }
+}
+
+/**
+ * What a daemon learned from a hub this machine no longer belongs to: its machines and meetings. Call it
+ * once no daemon runs (a running one writes these files when it stops).
+ */
+export function forgetHubState(home: string): void {
+  const paths = homePaths(home)
+  for (const file of [
+    paths.peers,
+    join(paths.stateDir, 'meetings.json'),
+    join(paths.stateDir, 'seen-ids.json'),
+  ]) {
+    try {
+      rmSync(file, { force: true })
+    } catch {}
   }
 }
 

@@ -59,6 +59,8 @@ export class HubMirror {
     peers: MachineInfo[]
     agents: AgentInfo[]
     meetings: Meeting[]
+    /** Every open meeting, when part of them follows the welcome in meeting.update frames. */
+    openMeetings?: string[] | undefined
     policy: PolicyBundle
   }): void {
     this.hub = w.hub
@@ -67,7 +69,7 @@ export class HubMirror {
     for (const m of w.peers) this.machines.set(m.deviceId, m)
     this.agents.clear()
     for (const a of w.agents) this.agents.set(a.agentId, a)
-    const open = new Set(w.meetings.map((m) => m.meetingId))
+    const open = new Set(w.openMeetings ?? w.meetings.map((m) => m.meetingId))
     for (const m of w.meetings) this.meetings.set(m.meetingId, m)
     // Meetings we knew as open but the hub no longer lists ended while we were away.
     for (const [id, m] of this.meetings) {

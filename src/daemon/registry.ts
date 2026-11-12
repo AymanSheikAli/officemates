@@ -2,13 +2,15 @@ import { existsSync } from 'node:fs'
 import { readJsonFile, writeJsonAtomic } from '../shared/config'
 import { ID_PATTERNS, newAgentId } from '../shared/ids'
 import type { Logger } from '../shared/log'
-import type { AgentStatus, Level, Vendor } from '../shared/protocol'
+import type { Activity, AgentStatus, Level, Vendor } from '../shared/protocol'
 import type { IpcConn } from './ipc-server'
 import { TurnTracker } from './turns'
 
 // Local agents. An agent is one agent runtime (a claude process), keyed by its pid plus process start
 // time; session_id is a mutable attribute that /clear and resume change. Agent ids are stable across
 // sessions: agents.json maps vendor|realpath(dir)|name to an id, so a desk and an inbox survive restarts.
+// The name in the key is the one resolved from the folder; the hub may show the agent under another one
+// (api-2 when a different folder already is 'api'), which is kept beside it and never changes the key.
 
 export interface LocalAgent {
   agentId: string
@@ -42,6 +44,8 @@ export interface LocalAgent {
   busy: boolean
   /** PostToolBatch hooks reach us for this session; PostToolUse then stops injecting. */
   supportsBatch: boolean
+  /** Activity of tool calls between their PreToolUse and PostToolUse, by tool_use_id, newest last. */
+  runningTools: Map<string, Activity | null>
   turns: TurnTracker
   lastHookAt: number
   /** The idle fuse tripped: no more automatic wakes until the user prompts again. */
@@ -55,11 +59,19 @@ export interface LocalAgent {
 
 interface StableEntry {
   agentId: string
+  /** The name the hub last gave the agent. */
   name: string
+  /** The name resolved from the folder (before any -N suffix): what sessions look the entry up by. */
+  base?: string
   vendor: Vendor
   dir: string
   lastSeenAt: number
   mode?: 'interactive' | 'resident'
+}
+
+/** api-2 -> api: how entries written before `base` existed are matched. */
+function withoutSuffix(name: string): string {
+  return name.replace(/-\d+$/, '')
 }
 
 interface AgentsFile {
@@ -129,19 +141,47 @@ export class AgentRegistry {
     return Object.values(this.stable).find((e) => e.agentId === agentId)
   }
 
+  /**
+   * The id and last name for a session of `vendor` in `dir` whose folder resolves to `base`: the remembered
+   * entry when no live agent holds it (the most recently used first), else a new entry. A second live
+   * session in the same folder gets its own entry, kept for the next time two run at once.
+   */
+  claimStable(
+    vendor: Vendor,
+    dir: string,
+    base: string,
+    isLive: (agentId: string) => boolean,
+  ): { agentId: string; name: string } {
+    const primary = stableKey(vendor, dir, base)
+    const matches = Object.entries(this.stable)
+      .filter(
+        ([, e]) =>
+          e.vendor === vendor &&
+          e.dir === dir &&
+          (e.base !== undefined ? e.base === base : e.name === base || withoutSuffix(e.name) === base),
+      )
+      .sort(
+        ([ka, a], [kb, b]) => Number(kb === primary) - Number(ka === primary) || b.lastSeenAt - a.lastSeenAt,
+      )
+    const now = this.now()
+    for (const [, e] of matches) {
+      if (isLive(e.agentId)) continue
+      e.lastSeenAt = now
+      e.base = base
+      this.save()
+      return { agentId: e.agentId, name: e.name }
+    }
+    let key = primary
+    for (let i = 2; this.stable[key]; i++) key = `${primary}#${i}`
+    const agentId = newAgentId()
+    this.stable[key] = { agentId, name: base, base, vendor, dir, lastSeenAt: now }
+    this.save()
+    return { agentId, name: base }
+  }
+
   /** The id for vendor|dir|name, created on first use. */
   stableId(vendor: Vendor, dir: string, name: string): string {
-    const key = stableKey(vendor, dir, name)
-    const hit = this.stable[key]
-    if (hit) {
-      hit.lastSeenAt = this.now()
-      this.save()
-      return hit.agentId
-    }
-    const agentId = newAgentId()
-    this.stable[key] = { agentId, name, vendor, dir, lastSeenAt: this.now() }
-    this.save()
-    return agentId
+    return this.claimStable(vendor, dir, name, () => false).agentId
   }
 
   /** Remembers whether an id belongs to a resident, so a daemon restart re-adopts it as one. */
@@ -153,12 +193,15 @@ export class AgentRegistry {
     }
   }
 
-  /** Re-keys a stable entry when the hub renamed the agent (a clash with an older id on the hub). */
+  /**
+   * The hub named the agent differently (a clash with another agent of this machine). The entry keeps its
+   * key, so the next session in the folder finds the same id, and remembers the name to ask for again.
+   */
   renameStable(agentId: string, name: string): void {
-    for (const [key, e] of Object.entries(this.stable)) {
+    for (const e of Object.values(this.stable)) {
       if (e.agentId !== agentId || e.name === name) continue
-      delete this.stable[key]
-      this.stable[stableKey(e.vendor, e.dir, name)] = { ...e, name }
+      e.base ??= withoutSuffix(e.name)
+      e.name = name
       this.save()
       return
     }
@@ -264,6 +307,7 @@ export function newLocalAgent(
     status: { state: 'idle', since: now() },
     busy: false,
     supportsBatch: false,
+    runningTools: new Map(),
     turns: new TurnTracker(now),
     lastHookAt: 0,
     fused: false,

@@ -1,9 +1,9 @@
 import { homePaths, officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
 import { PLUGIN_NAME } from '../claude-hooks'
-import { isJoined, startDaemonDetached } from '../daemon-control'
+import { isJoined, startDaemonDetached, stopDaemon } from '../daemon-control'
 import { claudeBin, codexBin, versionOf } from '../detect'
-import { joinHub, waitForApproval } from '../join'
+import { forgetHubState, joinHub, waitForApproval } from '../join'
 import { readManifest } from '../setup-claude'
 import { CliError, confirm, err, isInteractive, out, style, tildify, UsageError } from '../ui'
 import { setupClaude } from './setup'
@@ -66,10 +66,38 @@ export async function run(argv: string[]): Promise<number> {
   out(`  Settings:              ${tildify(homePaths(home).config)}`)
   if (config.insecure) out(style.yellow('  Plain http to a public address: traffic is not encrypted.'))
 
+  // A daemon started for the replaced config still holds the old identity in memory.
+  let stopped: Awaited<ReturnType<typeof stopDaemon>> = 'not-running'
+  if (result.replaced) {
+    try {
+      stopped = await stopDaemon(home)
+    } catch (e) {
+      err(style.yellow(`Could not stop the running daemon: ${e instanceof Error ? e.message : String(e)}`))
+      stopped = 'still-running'
+    }
+    if (stopped === 'still-running') {
+      err(
+        style.yellow(
+          'The running daemon did not stop and still uses the old identity. Run: officemates daemon stop, then officemates daemon start',
+        ),
+      )
+    } else if (result.replaced.hubId !== config.hubId) {
+      forgetHubState(home)
+    }
+  }
+
   if (values['no-daemon'] !== true && isJoined(home)) {
     try {
       const started = await startDaemonDetached(home)
-      out(`  Daemon:                ${started.status === 'started' ? 'started' : 'running'}`)
+      const status =
+        stopped === 'stopped'
+          ? 'restarted with the new identity'
+          : started.status === 'started'
+            ? 'started'
+            : 'running'
+      out(`  Daemon:                ${status}`)
+      if (stopped === 'stopped')
+        out(style.dim('  Agent sessions that were connected reconnect on their own.'))
     } catch (e) {
       err(style.yellow(`The daemon did not start: ${e instanceof Error ? e.message : String(e)}`))
       err(style.yellow('Agents start it when they need it; `officemates doctor` shows what is wrong.'))

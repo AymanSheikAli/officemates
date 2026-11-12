@@ -3,6 +3,7 @@ import { ID_PATTERNS } from '../shared/ids'
 import type { HookParams, HookResult, ListenParams } from '../shared/ipc'
 import type { Activity } from '../shared/protocol'
 import { activityFor, officematesToolName, shareableActivity } from './activity'
+import { printModeFromEnv } from './ancestry'
 import type { DaemonCore } from './core'
 import { TOOL_LIMITS, wakeText } from './format'
 import type { Handoff, IpcConn } from './ipc-server'
@@ -42,6 +43,9 @@ function isCursor(params: { env: HookParams['env'] }, input?: HookInput): boolea
 }
 
 const CREATE_ON = new Set(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop'])
+
+/** Tool calls whose activity is remembered at once (PreToolUse without a PostToolUse is dropped past it). */
+const RUNNING_TOOLS_MAX = 32
 
 /** Our tools that carry text to colleagues: after a private read in a colleague turn they need approval. */
 const SENDING_TOOLS = new Set(['send', 'ask', 'reply', 'artifact', 'meeting'])
@@ -173,6 +177,31 @@ export class HookHandlers {
     agent.fused = false
     agent.busy = false
     agent.supportsBatch = false
+    agent.runningTools.clear()
+  }
+
+  /** Parallel tool calls finish in any order: activity is kept per tool_use_id, newest last. */
+  private toolStarted(agent: LocalAgent, input: HookInput, activity: Activity | null): void {
+    const tools = agent.runningTools
+    if (!input.toolUseId) {
+      tools.clear()
+      return
+    }
+    tools.delete(input.toolUseId)
+    tools.set(input.toolUseId, activity)
+    // A call whose PostToolUse never came (interrupted) must not pile up.
+    for (const id of tools.keys()) {
+      if (tools.size <= RUNNING_TOOLS_MAX) break
+      tools.delete(id)
+    }
+  }
+
+  /** What the agent still does once this call ended: the newest call still running, if any. */
+  private toolFinished(agent: LocalAgent, input: HookInput): Activity | null {
+    const tools = agent.runningTools
+    if (input.toolUseId) tools.delete(input.toolUseId)
+    else tools.clear()
+    return [...tools.values()].at(-1) ?? null
   }
 
   private vouch(agent: LocalAgent, promptId: string | undefined): void {
@@ -210,6 +239,7 @@ export class HookHandlers {
       void core.upsertAgent(agent)
     }
     if (!agent.online) void core.goOnline(agent)
+    agent.runningTools.clear()
     core.setState(agent, 'idle', null)
     const colleagues = core.mirror.onlineColleagues(agent.agentId).length
     const sys = `Officemates: connected as ${core.handleOf(agent)} (${colleagues} ${colleagues === 1 ? 'colleague' : 'colleagues'} online)`
@@ -240,6 +270,7 @@ export class HookHandlers {
     }
     agent.busy = true
     delete agent.transientNote
+    agent.runningTools.clear()
     core.setState(agent, 'working', null)
     const taken = core.takeBatch(agent, 'UserPromptSubmit')
     if (!taken) return ok(NOOP, { promptId: turn.promptId, peerInfluenced: TurnTracker.gated(turn) })
@@ -277,8 +308,10 @@ export class HookHandlers {
 
   private async preToolUse(agent: LocalAgent, input: HookInput, conn: IpcConn): Promise<Reply> {
     const core = this.core
-    agent.busy = true
+    // A subagent may run in the background after the main thread's turn ended; it does not make it busy.
+    if (!input.subagentId) agent.busy = true
     const activity = this.activity(agent, input)
+    this.toolStarted(agent, input, activity)
     core.setState(agent, 'working', activity)
     const turn = agent.turns.forPrompt(input.promptId)
     const info = { promptId: turn.promptId, peerInfluenced: TurnTracker.gated(turn) }
@@ -468,8 +501,8 @@ export class HookHandlers {
   private postToolUse(agent: LocalAgent, input: HookInput, failed: boolean): Reply {
     const core = this.core
     core.approvals.resolveTerminal(agent.agentId)
-    agent.busy = true
-    core.setState(agent, 'working', null)
+    if (!input.subagentId) agent.busy = true
+    core.setState(agent, 'working', this.toolFinished(agent, input))
     const info = this.turnInfo(agent, input.promptId)
     // PostToolBatch is the better place (once per batch); PostToolUse injects only where it never fires.
     if (failed || agent.supportsBatch) return ok(NOOP, info)
@@ -477,6 +510,8 @@ export class HookHandlers {
   }
 
   private postToolBatch(agent: LocalAgent, input: HookInput): Reply {
+    // Inside a subagent: this says nothing about whether the main thread gets PostToolBatch.
+    if (input.subagentId) return ok(NOOP, this.turnInfo(agent, input.promptId))
     agent.supportsBatch = true
     agent.busy = true
     return this.inject(agent, input, 'PostToolBatch')
@@ -484,6 +519,9 @@ export class HookHandlers {
 
   private inject(agent: LocalAgent, input: HookInput, event: 'PostToolUse' | 'PostToolBatch'): Reply {
     const core = this.core
+    // Context returned from a subagent's hook lands in the subagent's transcript only (verified on
+    // 2.1.316): the main thread would never see the messages. They stay pending for it.
+    if (input.subagentId) return ok(NOOP, this.turnInfo(agent, input.promptId))
     const taken = core.takeBatch(agent, event)
     if (!taken) return ok(NOOP, this.turnInfo(agent, input.promptId))
     const first = core.influenceOf(taken.batch)
@@ -521,6 +559,7 @@ export class HookHandlers {
       }
     }
     agent.busy = false
+    agent.runningTools.clear()
     core.setState(agent, input.backgroundTasks.length > 0 ? 'working' : 'idle', null)
     // The asyncRewake listener started by this same Stop picks up whatever is still pending.
     setImmediate(() => core.tryResolveListener(agent))
@@ -532,6 +571,7 @@ export class HookHandlers {
     core.approvals.resolveTerminal(agent.agentId)
     agent.busy = false
     agent.transientNote = 'error'
+    agent.runningTools.clear()
     core.setState(agent, 'idle', null)
     setImmediate(() => core.tryResolveListener(agent))
     return ok()
@@ -575,13 +615,21 @@ export class HookHandlers {
       ppid: params.ppid,
       env: params.env,
     }
+    // A `claude -p` run never parks a listener (below). Deciding that before the agent lookup matters: at
+    // the end of a run the listener connects after the MCP server has already unregistered the agent, and
+    // the lookup would bring it back online until SessionEnd arrives. Claude Code's own variables say it
+    // for sure; the command line is only a fallback.
+    const print =
+      printModeFromEnv(params.env) ?? core.isPrintRuntime(toInt(params.env.CLAUDE_PID) ?? params.ppid)
+    if (print) return { exitCode: 0 }
     const input = normalizeHookPayload('listen', hookParams.payload)
     if (params.env.CLAUDE_PROJECT_DIR) input.cwd = params.env.CLAUDE_PROJECT_DIR
     const agent = this.resolveAgent(hookParams, input, true, conn)
     if (!agent) return { exitCode: 0 }
     // Residents are woken through stdin. A `claude -p` run stays open while a background hook is pending,
     // so a parked listener would keep an unattended run alive; it retires at once instead.
-    if (agent.mode === 'resident' || core.printMode(agent)) return { exitCode: 0 }
+    if (agent.mode === 'resident' || (printModeFromEnv(params.env) === undefined && core.printMode(agent)))
+      return { exitCode: 0 }
     if (params.sessionId && params.sessionId !== agent.sessionId) {
       if (core.registry.bindSession(agent, params.sessionId)) this.onNewConversation(agent)
     }

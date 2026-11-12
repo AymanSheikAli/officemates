@@ -15,6 +15,7 @@ import {
   MimeSchema,
   type Target,
 } from '../shared/protocol'
+import { cleanLine, cleanMultiline } from '../shared/text'
 import type { DaemonCore } from './core'
 import { escapeAttr, escapeBody, formatBatch, isoSeconds, TOOL_LIMITS } from './format'
 import type { Handoff, IpcConn } from './ipc-server'
@@ -551,10 +552,10 @@ export class ToolHandlers {
         const frame: Parameters<DaemonCore['hubRequest']>[0] = {
           t: 'meeting.start',
           by: agent.agentId,
-          topic: topic.text.slice(0, LIMITS.TOPIC_MAX),
+          topic: cleanLine(topic.text, LIMITS.TOPIC_MAX),
           invite: invite.slice(0, LIMITS.MEETING_INVITE_MAX),
         }
-        if (agenda) (frame as { agenda?: string }).agenda = agenda.text.slice(0, LIMITS.AGENDA_MAX)
+        if (agenda) (frame as { agenda?: string }).agenda = cleanMultiline(agenda.text, LIMITS.AGENDA_MAX)
         const res = await core.hubRequest<{ meeting: Meeting }>(frame)
         core.mirror.applyMeeting(res.meeting)
         const m = res.meeting
@@ -599,7 +600,8 @@ export class ToolHandlers {
           meetingId: m.meetingId,
           by: agent.agentId,
         }
-        if (summary) (frame as { summary?: string }).summary = summary.text.slice(0, LIMITS.SUMMARY_MAX)
+        if (summary)
+          (frame as { summary?: string }).summary = cleanMultiline(summary.text, LIMITS.SUMMARY_MAX)
         const res = await core.hubRequest<{ meeting: Meeting }>(frame)
         core.mirror.applyMeeting(res.meeting)
         return text(
@@ -683,7 +685,7 @@ export class ToolHandlers {
       meeting = r.meeting
     }
     const note = a.note?.trim() ? this.scrub(a.note.trim()) : undefined
-    const noteText = note?.text.slice(0, 500)
+    const noteText = note ? cleanLine(note.text, 500) : undefined
     const sha256 = sha256Hex(content.text)
     const by = { kind: 'agent' as const, agentId: agent.agentId, deviceId: core.identity.deviceId }
     const sig = core.signArtifact(
@@ -829,7 +831,7 @@ export class ToolHandlers {
       return text('Status note cleared.')
     }
     const s = this.scrub(raw)
-    const note = s.text.replace(/\s+/g, ' ').slice(0, LIMITS.STATUS_NOTE_MAX)
+    const note = cleanLine(s.text.replace(/\s+/g, ' '), LIMITS.STATUS_NOTE_MAX)
     agent.note = note
     core.setState(agent, agent.status.state === 'offline' ? 'idle' : agent.status.state, undefined)
     const cut =

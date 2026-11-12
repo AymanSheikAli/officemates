@@ -135,6 +135,22 @@ describe('idle listener (asyncRewake)', () => {
     expect(await settle(r.hooks.listen(listenParams(), r.conn))).toEqual({ exitCode: 0 })
   })
 
+  it('a listener that starts while a claude -p run shuts down does not bring its agent back online', async () => {
+    // Real order at the end of a -p run: Stop spawns the async listener, claude closes its MCP server
+    // (the agent goes offline), the listener connects ~100 ms later, then SessionEnd arrives.
+    const u = unitCore({
+      deps: { processSource: tableProcessSource([{ pid: 4242, ppid: 1, args: 'claude -p do the thing' }]) },
+    })
+    const a = await unitAgent(u)
+    u.core.unregister(a.agentId, u.conn)
+    expect(a.online).toBe(false)
+    const params = listenParams()
+    params.env.CLAUDE_PROJECT_DIR = u.home
+    expect(await settle(u.hooks.listen(params, u.conn))).toEqual({ exitCode: 0 })
+    expect(u.core.registry.all().filter((x) => x.online)).toEqual([])
+    expect(u.log.text().match(/agent registered/g)?.length).toBe(1)
+  })
+
   it('a closed listener connection retires it', async () => {
     const u = unitCore()
     const a = await unitAgent(u)

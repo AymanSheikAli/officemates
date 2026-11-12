@@ -12,6 +12,8 @@ export interface ProcInfo {
   ppid: number
   /** Command line (argv joined by spaces). */
   args: string
+  /** The exact argv, where the platform gives it (Linux /proc/<pid>/cmdline); `ps` only joins it. */
+  argv?: string[]
   /** Opaque, stable for the life of the process: `ps lstart` on macOS, /proc starttime ticks on Linux. */
   start?: string
 }
@@ -51,8 +53,9 @@ export function parseProcStat(pid: number, stat: string, cmdline: string): ProcI
     .split(/\s+/)
   const ppid = Number(rest[1])
   if (!Number.isInteger(ppid)) return undefined
-  const args = cmdline.split('\0').filter(Boolean).join(' ')
-  const info: ProcInfo = { pid, ppid, args: args || comm }
+  const argv = cmdline.split('\0').filter(Boolean)
+  const info: ProcInfo = { pid, ppid, args: argv.join(' ') || comm }
+  if (argv.length > 0) info.argv = argv
   const start = rest[19]
   if (start && /^\d+$/.test(start)) info.start = start
   return info
@@ -126,17 +129,97 @@ export function runtimeVendor(info: Pick<ProcInfo, 'args'>): Vendor | undefined 
   return undefined
 }
 
+const PRINT_FLAGS = new Set(['-p', '--print'])
+/** Claude Code options that take a value (the value may not start with '-'). */
+const VALUE_OPTIONS = new Set([
+  '--model',
+  '--fallback-model',
+  '--settings',
+  '--setting-sources',
+  '--mcp-config',
+  '--session-id',
+  '--resume',
+  '-r',
+  '--append-system-prompt',
+  '--system-prompt',
+  '--output-format',
+  '--input-format',
+  '--permission-mode',
+  '--permission-prompt-tool',
+  '--allowedTools',
+  '--allowed-tools',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--tools',
+  '--add-dir',
+  '--agents',
+  '--agent',
+  '--plugin-dir',
+  '--max-turns',
+  '--max-budget-usd',
+  '--json-schema',
+  '--betas',
+  '--debug-file',
+])
+/** Options known to take no value. */
+const FLAG_OPTIONS = new Set([
+  '-c',
+  '--continue',
+  '--verbose',
+  '--debug',
+  '-d',
+  '--dangerously-skip-permissions',
+  '--allow-dangerously-skip-permissions',
+  '--strict-mcp-config',
+  '--include-partial-messages',
+  '--include-hook-events',
+  '--replay-user-messages',
+  '--ide',
+  '--bare',
+  '--fork-session',
+  '--chrome',
+  '--no-chrome',
+])
+
 /**
  * `claude -p` / `--print`: an unattended run. Claude Code keeps such a run open while background hooks
- * are pending, so the idle listener must not park in one.
+ * are pending, so the idle listener must not park in one. With the exact argv (Linux) the flag must be an
+ * argument of its own. `ps` joins argv with spaces, so an initial prompt such as "add mkdir -p to it"
+ * looks like flags: there only leading options count, up to the first word that is neither an option nor
+ * an option's value. Hooks prefer printModeFromEnv, which does not guess.
  */
-export function isPrintMode(info: Pick<ProcInfo, 'args'> | undefined): boolean {
+export function isPrintMode(info: Pick<ProcInfo, 'args' | 'argv'> | undefined): boolean {
   if (!info) return false
-  return info.args
-    .trim()
-    .split(/\s+/)
-    .slice(1)
-    .some((t) => t === '-p' || t === '--print')
+  if (info.argv) return info.argv.slice(1).some((t) => PRINT_FLAGS.has(t))
+  const tokens = info.args.trim().split(/\s+/).slice(1)
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i] as string
+    if (PRINT_FLAGS.has(t)) return true
+    if (!t.startsWith('-')) return false
+    if (t.includes('=') || FLAG_OPTIONS.has(t)) continue
+    const next = tokens[i + 1]
+    // A value-taking option (known, or unknown and followed by a word) uses up the next token.
+    if (next !== undefined && !next.startsWith('-') && (VALUE_OPTIONS.has(t) || !FLAG_OPTIONS.has(t))) i++
+  }
+  return false
+}
+
+/**
+ * Print mode as Claude Code tells its hooks: CLAUDE_CODE_SESSION_ATTENDED=0 and CLAUDE_CODE_ENTRYPOINT=sdk-*
+ * in `claude -p` runs (seen on 2.1.316), `cli` interactively. Undefined when neither is set.
+ */
+export function printModeFromEnv(env: {
+  CLAUDE_CODE_ENTRYPOINT?: string | undefined
+  CLAUDE_CODE_SESSION_ATTENDED?: string | undefined
+}): boolean | undefined {
+  const attended = env.CLAUDE_CODE_SESSION_ATTENDED
+  if (attended === '0') return true
+  if (attended === '1') return false
+  const entry = env.CLAUDE_CODE_ENTRYPOINT
+  if (!entry) return undefined
+  if (entry.startsWith('sdk')) return true
+  if (entry === 'cli') return false
+  return undefined
 }
 
 export interface RuntimeHit {

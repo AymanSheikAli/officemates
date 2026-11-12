@@ -15,13 +15,16 @@ const LISTEN_MAX_MS = 12 * 60 * 60 * 1000
 const LISTEN_NEVER_CONNECTED_MS = 8_000
 /** After losing a daemon it was talking to (restart, upgrade), a listener keeps trying this long. */
 const LISTEN_RECONNECT_MS = 120_000
-const ENV_KEYS = [
-  'OFFICEMATES_AGENT_ID',
-  'CLAUDE_PID',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_PROJECT_DIR',
-  'CURSOR_VERSION',
-] as const
+/** Variables passed to the daemon, with the longest value its schema takes (longer ones are left out). */
+const ENV_KEYS = {
+  OFFICEMATES_AGENT_ID: 40,
+  CLAUDE_PID: 20,
+  CLAUDE_CODE_SESSION_ID: 100,
+  CLAUDE_PROJECT_DIR: 4096,
+  CLAUDE_CODE_ENTRYPOINT: 40,
+  CLAUDE_CODE_SESSION_ATTENDED: 8,
+  CURSOR_VERSION: 40,
+} as const
 
 function readStdin(timeoutMs: number): Promise<string> {
   return new Promise((resolve) => {
@@ -49,9 +52,9 @@ function readStdin(timeoutMs: number): Promise<string> {
 
 function pickEnv(): Record<string, string> {
   const env: Record<string, string> = {}
-  for (const k of ENV_KEYS) {
+  for (const [k, max] of Object.entries(ENV_KEYS)) {
     const v = process.env[k]
-    if (v) env[k] = v
+    if (v && v.length <= max) env[k] = v
   }
   return env
 }
