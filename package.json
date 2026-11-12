@@ -43,6 +43,14 @@
   ],
   "author": "Ayman Sheik Ali",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Buddycoo/officemates.git"
+  },
+  "homepage": "https://github.com/Buddycoo/officemates#readme",
+  "bugs": {
+    "url": "https://github.com/Buddycoo/officemates/issues"
+  },
   "devDependencies": {
     "@biomejs/biome": "^2.6.6",
     "@modelcontextprotocol/client": "^2.4.0",

@@ -9,7 +9,7 @@ import { CliError, confirm, err, isInteractive, out, style, tildify, UsageError 
 import { setupClaude } from './setup'
 
 /** Where the plugin marketplace lives (`/plugin marketplace add <repo>`). */
-export const MARKETPLACE_REPO = 'officemates/officemates'
+export const MARKETPLACE_REPO = 'Buddycoo/officemates'
 
 const HELP = `Usage: officemates join <hub-url> <invite-code> [options]
 
