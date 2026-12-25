@@ -5,7 +5,7 @@ import { isOfficematesError } from '../shared/errors'
 import { type HubToUiFrame, ReqIdSchema, UI_PROTOCOL, UiToHubFrameSchema } from '../shared/protocol'
 import { CLOSE, type HubCore, type UiConn } from './core'
 import { describeZodError, rawToString } from './device-ws'
-import { TokenBucket } from './ratelimit'
+import { FrameBudget, TokenBucket } from './ratelimit'
 
 const UI_FRAME_MAX = 256 * 1024
 const PING_EVERY_MS = 30_000
@@ -13,8 +13,6 @@ const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 /** Frames per operator socket: a burst, then a steady rate. Every frame counts, control frames too. */
 const FRAME_BURST = 60
 const FRAME_PER_SECOND = 20
-/** Frames past the budget (unanswered) before the socket is closed. */
-const OVER_BUDGET_MAX = FRAME_BURST
 /** Malformed frames answered with a toast: a burst, then 1 per 6 s; past that the socket is closed. */
 const PROTOCOL_ERROR_BURST = 10
 const PROTOCOL_ERRORS_PER_SECOND = 1 / 6
@@ -68,9 +66,8 @@ export class UiSockets {
 class UiSession implements UiConn {
   private alive = true
   private closed = false
-  private readonly bucket: TokenBucket
+  private readonly frames: FrameBudget
   private readonly errorBudget: TokenBucket
-  private overBudget = 0
 
   constructor(
     private readonly ws: WebSocket,
@@ -79,11 +76,11 @@ class UiSession implements UiConn {
     private readonly onGone: () => void,
   ) {
     const now = core.now()
-    this.bucket = new TokenBucket(FRAME_BURST, FRAME_PER_SECOND, now)
+    this.frames = new FrameBudget(FRAME_BURST, FRAME_PER_SECOND, now)
     this.errorBudget = new TokenBucket(PROTOCOL_ERROR_BURST, PROTOCOL_ERRORS_PER_SECOND, now)
     ws.on('message', (data, isBinary) => this.onMessage(data, isBinary))
     ws.on('ping', () => {
-      if (this.closed || !this.admit(this.core.now())) return
+      if (this.closed || this.judge(this.core.now()) !== 'ok') return
       try {
         this.ws.pong()
       } catch {
@@ -151,34 +148,31 @@ class UiSession implements UiConn {
   }
 
   /** Every frame is counted before anything else is done with it. */
-  private admit(now: number): boolean {
-    if (this.bucket.take(now)) {
-      this.overBudget = 0
-      return true
-    }
-    if (++this.overBudget > OVER_BUDGET_MAX) this.abuse('Too many actions. Reload the page to reconnect.')
-    return false
+  private judge(now: number): ReturnType<FrameBudget['judge']> {
+    const verdict = this.frames.judge(now)
+    if (verdict === 'close') this.abuse('Too many actions. Reload the page to reconnect.')
+    return verdict
   }
 
   private onMessage(data: RawData, isBinary: boolean): void {
     if (this.closed) return
     const now = this.core.now()
-    const admitted = this.admit(now)
-    if (this.closed) return
+    const verdict = this.judge(now)
+    if (verdict === 'close') return
     if (isBinary) {
       this.abuse('Binary frames are not supported. Reload the page to reconnect.')
       return
     }
     const raw = parseJson(data)
     const reqId = reqIdOf(raw)
-    const outcome = admitted ? this.handle(raw) : { error: 'Too many actions; slow down.' }
+    const outcome = verdict === 'ok' ? this.handle(raw) : { error: 'Too many actions; slow down.' }
     if (outcome.protocol && !this.errorBudget.take(now)) {
       this.abuse('Too many invalid requests. Reload the page to reconnect.')
       return
     }
     if (reqId !== undefined) this.answer(reqId, outcome)
-    // Past the budget only the first frame of a burst gets a toast.
-    else if (outcome.error !== undefined && (admitted || this.overBudget === 1)) {
+    // Past the budget only the first frame of a flood gets a toast.
+    else if (outcome.error !== undefined && verdict !== 'drop') {
       this.send({ t: 'toast', level: 'error', text: outcome.error.slice(0, 500) })
     }
   }

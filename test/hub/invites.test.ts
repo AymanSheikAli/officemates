@@ -7,7 +7,7 @@ import {
   inviteLookupHash,
   newInvite,
 } from '../../src/hub/invites'
-import { SlidingWindowLimiter, TokenBucket } from '../../src/hub/ratelimit'
+import { FLOOD_PAUSE_MS, FrameBudget, SlidingWindowLimiter, TokenBucket } from '../../src/hub/ratelimit'
 import { sha256Hex } from '../../src/shared/crypto'
 import { LIMITS } from '../../src/shared/limits'
 
@@ -113,5 +113,28 @@ describe('TokenBucket', () => {
     expect([b.take(0), b.take(0), b.take(0), b.take(0)]).toEqual([true, true, true, false])
     expect(b.take(999)).toBe(false)
     expect(b.take(2000)).toBe(true)
+  })
+})
+
+describe('FrameBudget', () => {
+  it('answers the first frame past the budget, and cuts off whoever goes on', () => {
+    const b = new FrameBudget(3, 1, 0)
+    const verdicts = Array.from({ length: 7 }, () => b.judge(0))
+    expect(verdicts).toEqual(['ok', 'ok', 'ok', 'warn', 'drop', 'drop', 'close'])
+  })
+
+  it('does the same to a flood that is slow enough for single frames to fit in', () => {
+    const b = new FrameBudget(200, 50, 0)
+    const verdicts = Array.from({ length: 600 }, (_, ms) => b.judge(ms))
+    expect(verdicts.filter((v) => v === 'warn')).toHaveLength(1)
+    expect(verdicts.indexOf('ok', verdicts.indexOf('warn'))).toBeGreaterThan(0)
+    expect(verdicts).toContain('close')
+  })
+
+  it('starts anew for a client that paused', () => {
+    const b = new FrameBudget(3, 1, 0)
+    const flood = (at: number) => Array.from({ length: 6 }, () => b.judge(at))
+    expect(flood(0)).toEqual(['ok', 'ok', 'ok', 'warn', 'drop', 'drop'])
+    expect(flood(FLOOD_PAUSE_MS)).toEqual(['ok', 'warn', 'drop', 'drop', 'close', 'close'])
   })
 })

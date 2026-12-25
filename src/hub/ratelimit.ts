@@ -120,6 +120,37 @@ export class TokenBucket {
   }
 }
 
+/** How long a client that sent too many frames has to keep still before it counts as honest again. */
+export const FLOOD_PAUSE_MS = 1000
+
+/**
+ * The frames one socket may send: a burst, then a steady rate. Those past it are dropped. Only the first
+ * one is worth an answer ('warn'). A client that has as many dropped as the burst allows, without a pause,
+ * is cut off ('close'). Single frames that fit in between do not make a flood honest.
+ */
+export class FrameBudget {
+  private readonly bucket: TokenBucket
+  private dropped = 0
+  private droppedAt = 0
+
+  constructor(
+    private readonly burst: number,
+    perSecond: number,
+    now: number,
+  ) {
+    this.bucket = new TokenBucket(burst, perSecond, now)
+  }
+
+  judge(now: number): 'ok' | 'warn' | 'drop' | 'close' {
+    if (this.bucket.take(now)) return 'ok'
+    if (now - this.droppedAt >= FLOOD_PAUSE_MS) this.dropped = 0
+    this.droppedAt = now
+    this.dropped++
+    if (this.dropped > this.burst) return 'close'
+    return this.dropped === 1 ? 'warn' : 'drop'
+  }
+}
+
 /** Sliding-window budget of an amount (bytes) per key. At most `maxKeys` keys are remembered. */
 export class AmountWindow {
   private readonly entries = new Map<string, { at: number; amount: number }[]>()

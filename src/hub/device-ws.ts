@@ -13,7 +13,7 @@ import { LIMITS } from '../shared/limits'
 import { type DeviceToHubFrame, DeviceToHubFrameSchema, type HubToDeviceFrame } from '../shared/protocol'
 import { CLOSE, type DeviceConnInfo, type HubCore, type PendingConn } from './core'
 import { addressKey, isLoopbackAddress } from './http'
-import { RecentKeys, SlidingWindowLimiter, TokenBucket } from './ratelimit'
+import { FLOOD_PAUSE_MS, FrameBudget, RecentKeys, SlidingWindowLimiter, TokenBucket } from './ratelimit'
 
 // The pre-auth limits (challenge slots, attempts per address and hub-wide) are in HubCore.limits. When
 // the challenge slots are all taken, the oldest socket gives way to a new connection: an honest machine
@@ -33,8 +33,6 @@ const MAX_BUFFERED_BYTES = 16 * 1024 * 1024
 /** Frames per socket: a burst, then a steady rate. Every frame counts, binary and control frames too. */
 const FRAME_BURST = 200
 const FRAME_PER_SECOND = 50
-/** Frames a socket may send past its budget, unanswered, before the hub closes it. */
-const OVER_BUDGET_MAX = FRAME_BURST
 /** Malformed frames an authenticated socket may send (each answered with an error): a burst, then 1 per 6 s. */
 const PROTOCOL_ERROR_BURST = 10
 const PROTOCOL_ERRORS_PER_SECOND = 1 / 6
@@ -295,10 +293,8 @@ class DeviceSession implements PendingConn {
   /** Closed for breaking the protocol: nothing it sends afterwards is looked at. */
   private abusive = false
   private readonly nonce = randomToken(24)
-  private readonly bucket: TokenBucket
+  private readonly frames: FrameBudget
   private readonly errorBudget: TokenBucket
-  /** Frames dropped since the socket last had budget. */
-  private overBudget = 0
   private preAuthFrames = 0
   private timer: NodeJS.Timeout | undefined
   private stopCounting: (() => void) | undefined
@@ -313,7 +309,7 @@ class DeviceSession implements PendingConn {
     const now = core.now()
     this.lastFrameAt = now
     this.addressKey = addressKey(remoteAddress)
-    this.bucket = new TokenBucket(FRAME_BURST, FRAME_PER_SECOND, now)
+    this.frames = new FrameBudget(FRAME_BURST, FRAME_PER_SECOND, now)
     this.errorBudget = new TokenBucket(PROTOCOL_ERROR_BURST, PROTOCOL_ERRORS_PER_SECOND, now)
   }
 
@@ -488,16 +484,14 @@ class DeviceSession implements PendingConn {
       this.abuse('only the auth frame is accepted before authenticating')
       return false
     }
-    if (this.bucket.take(now)) {
-      this.overBudget = 0
-      return true
-    }
-    if (++this.overBudget === 1) {
-      this.reply(undefined, new OfficematesError('rate_limited', 'too many frames', { retryAfterMs: 1000 }))
-    } else if (this.overBudget > OVER_BUDGET_MAX) {
+    const verdict = this.frames.judge(now)
+    if (verdict === 'warn') {
+      const details = { retryAfterMs: FLOOD_PAUSE_MS }
+      this.reply(undefined, new OfficematesError('rate_limited', 'too many frames', details))
+    } else if (verdict === 'close') {
       this.abuse('too many frames')
     }
-    return false
+    return verdict === 'ok'
   }
 
   /** A malformed frame: answered while the socket's error budget lasts, then the socket is closed. */

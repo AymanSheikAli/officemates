@@ -27481,7 +27481,7 @@ function evictOldest(map2, max) {
     if (map2.size <= max) return;
   }
 }
-var LIMITER_MAX_KEYS, SlidingWindowLimiter, TokenBucket, AmountWindow, RecentKeys;
+var LIMITER_MAX_KEYS, SlidingWindowLimiter, TokenBucket, FLOOD_PAUSE_MS, FrameBudget, AmountWindow, RecentKeys;
 var init_ratelimit = __esm({
   "src/hub/ratelimit.ts"() {
     "use strict";
@@ -27561,6 +27561,25 @@ var init_ratelimit = __esm({
         if (this.tokens < count) return false;
         this.tokens -= count;
         return true;
+      }
+    };
+    FLOOD_PAUSE_MS = 1e3;
+    FrameBudget = class {
+      constructor(burst, perSecond, now) {
+        this.burst = burst;
+        this.bucket = new TokenBucket(burst, perSecond, now);
+      }
+      burst;
+      bucket;
+      dropped = 0;
+      droppedAt = 0;
+      judge(now) {
+        if (this.bucket.take(now)) return "ok";
+        if (now - this.droppedAt >= FLOOD_PAUSE_MS) this.dropped = 0;
+        this.droppedAt = now;
+        this.dropped++;
+        if (this.dropped > this.burst) return "close";
+        return this.dropped === 1 ? "warn" : "drop";
       }
     };
     AmountWindow = class {
@@ -35153,7 +35172,7 @@ function describeZodError(error62) {
   if (!issue3) return "invalid frame";
   return issue3.path.length ? `${issue3.path.map(String).join(".")}: ${issue3.message}` : issue3.message;
 }
-var KNOWN_ADDRESS_TTL_MS, KNOWN_ADDRESSES_MAX, PRE_AUTH_MAX_BYTES, MAX_BUFFERED_BYTES, FRAME_BURST, FRAME_PER_SECOND, OVER_BUDGET_MAX, PROTOCOL_ERROR_BURST, PROTOCOL_ERRORS_PER_SECOND, CLOSE_GRACE_MS, ABUSE_CLOSE_GRACE_MS, PRESSURE_AUDIT_EVERY_MS, PRESSURE_TIMEOUTS_MIN, noPressure, DeviceSockets, DeviceSession;
+var KNOWN_ADDRESS_TTL_MS, KNOWN_ADDRESSES_MAX, PRE_AUTH_MAX_BYTES, MAX_BUFFERED_BYTES, FRAME_BURST, FRAME_PER_SECOND, PROTOCOL_ERROR_BURST, PROTOCOL_ERRORS_PER_SECOND, CLOSE_GRACE_MS, ABUSE_CLOSE_GRACE_MS, PRESSURE_AUDIT_EVERY_MS, PRESSURE_TIMEOUTS_MIN, noPressure, DeviceSockets, DeviceSession;
 var init_device_ws = __esm({
   "src/hub/device-ws.ts"() {
     "use strict";
@@ -35171,7 +35190,6 @@ var init_device_ws = __esm({
     MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
     FRAME_BURST = 200;
     FRAME_PER_SECOND = 50;
-    OVER_BUDGET_MAX = FRAME_BURST;
     PROTOCOL_ERROR_BURST = 10;
     PROTOCOL_ERRORS_PER_SECOND = 1 / 6;
     CLOSE_GRACE_MS = 2e3;
@@ -35366,7 +35384,7 @@ var init_device_ws = __esm({
         const now = core.now();
         this.lastFrameAt = now;
         this.addressKey = addressKey(remoteAddress);
-        this.bucket = new TokenBucket(FRAME_BURST, FRAME_PER_SECOND, now);
+        this.frames = new FrameBudget(FRAME_BURST, FRAME_PER_SECOND, now);
         this.errorBudget = new TokenBucket(PROTOCOL_ERROR_BURST, PROTOCOL_ERRORS_PER_SECOND, now);
       }
       ws;
@@ -35384,10 +35402,8 @@ var init_device_ws = __esm({
       /** Closed for breaking the protocol: nothing it sends afterwards is looked at. */
       abusive = false;
       nonce = randomToken(24);
-      bucket;
+      frames;
       errorBudget;
-      /** Frames dropped since the socket last had budget. */
-      overBudget = 0;
       preAuthFrames = 0;
       timer;
       stopCounting;
@@ -35545,16 +35561,14 @@ var init_device_ws = __esm({
           this.abuse("only the auth frame is accepted before authenticating");
           return false;
         }
-        if (this.bucket.take(now)) {
-          this.overBudget = 0;
-          return true;
-        }
-        if (++this.overBudget === 1) {
-          this.reply(void 0, new OfficematesError("rate_limited", "too many frames", { retryAfterMs: 1e3 }));
-        } else if (this.overBudget > OVER_BUDGET_MAX) {
+        const verdict2 = this.frames.judge(now);
+        if (verdict2 === "warn") {
+          const details = { retryAfterMs: FLOOD_PAUSE_MS };
+          this.reply(void 0, new OfficematesError("rate_limited", "too many frames", details));
+        } else if (verdict2 === "close") {
           this.abuse("too many frames");
         }
-        return false;
+        return verdict2 === "ok";
       }
       /** A malformed frame: answered while the socket's error budget lasts, then the socket is closed. */
       protocolError(message, reqId, now) {
@@ -55514,7 +55528,7 @@ function reqIdOf(raw) {
   const parsed = ReqIdSchema.safeParse(raw.reqId);
   return parsed.success ? parsed.data : void 0;
 }
-var UI_FRAME_MAX, PING_EVERY_MS, MAX_BUFFERED_BYTES2, FRAME_BURST2, FRAME_PER_SECOND2, OVER_BUDGET_MAX2, PROTOCOL_ERROR_BURST2, PROTOCOL_ERRORS_PER_SECOND2, UiSockets, UiSession;
+var UI_FRAME_MAX, PING_EVERY_MS, MAX_BUFFERED_BYTES2, FRAME_BURST2, FRAME_PER_SECOND2, PROTOCOL_ERROR_BURST2, PROTOCOL_ERRORS_PER_SECOND2, UiSockets, UiSession;
 var init_ui_ws = __esm({
   "src/hub/ui-ws.ts"() {
     "use strict";
@@ -55529,7 +55543,6 @@ var init_ui_ws = __esm({
     MAX_BUFFERED_BYTES2 = 32 * 1024 * 1024;
     FRAME_BURST2 = 60;
     FRAME_PER_SECOND2 = 20;
-    OVER_BUDGET_MAX2 = FRAME_BURST2;
     PROTOCOL_ERROR_BURST2 = 10;
     PROTOCOL_ERRORS_PER_SECOND2 = 1 / 6;
     UiSockets = class {
@@ -55580,11 +55593,11 @@ var init_ui_ws = __esm({
         this.sessionHash = sessionHash;
         this.onGone = onGone;
         const now = core.now();
-        this.bucket = new TokenBucket(FRAME_BURST2, FRAME_PER_SECOND2, now);
+        this.frames = new FrameBudget(FRAME_BURST2, FRAME_PER_SECOND2, now);
         this.errorBudget = new TokenBucket(PROTOCOL_ERROR_BURST2, PROTOCOL_ERRORS_PER_SECOND2, now);
         ws.on("message", (data, isBinary) => this.onMessage(data, isBinary));
         ws.on("ping", () => {
-          if (this.closed || !this.admit(this.core.now())) return;
+          if (this.closed || this.judge(this.core.now()) !== "ok") return;
           try {
             this.ws.pong();
           } catch {
@@ -55602,9 +55615,8 @@ var init_ui_ws = __esm({
       onGone;
       alive = true;
       closed = false;
-      bucket;
+      frames;
       errorBudget;
-      overBudget = 0;
       send(frame) {
         if (this.ws.readyState !== wrapper_default.OPEN) return;
         if (this.ws.bufferedAmount > MAX_BUFFERED_BYTES2) {
@@ -55652,32 +55664,29 @@ var init_ui_ws = __esm({
         }
       }
       /** Every frame is counted before anything else is done with it. */
-      admit(now) {
-        if (this.bucket.take(now)) {
-          this.overBudget = 0;
-          return true;
-        }
-        if (++this.overBudget > OVER_BUDGET_MAX2) this.abuse("Too many actions. Reload the page to reconnect.");
-        return false;
+      judge(now) {
+        const verdict2 = this.frames.judge(now);
+        if (verdict2 === "close") this.abuse("Too many actions. Reload the page to reconnect.");
+        return verdict2;
       }
       onMessage(data, isBinary) {
         if (this.closed) return;
         const now = this.core.now();
-        const admitted = this.admit(now);
-        if (this.closed) return;
+        const verdict2 = this.judge(now);
+        if (verdict2 === "close") return;
         if (isBinary) {
           this.abuse("Binary frames are not supported. Reload the page to reconnect.");
           return;
         }
         const raw = parseJson(data);
         const reqId = reqIdOf(raw);
-        const outcome = admitted ? this.handle(raw) : { error: "Too many actions; slow down." };
+        const outcome = verdict2 === "ok" ? this.handle(raw) : { error: "Too many actions; slow down." };
         if (outcome.protocol && !this.errorBudget.take(now)) {
           this.abuse("Too many invalid requests. Reload the page to reconnect.");
           return;
         }
         if (reqId !== void 0) this.answer(reqId, outcome);
-        else if (outcome.error !== void 0 && (admitted || this.overBudget === 1)) {
+        else if (outcome.error !== void 0 && verdict2 !== "drop") {
           this.send({ t: "toast", level: "error", text: outcome.error.slice(0, 500) });
         }
       }
