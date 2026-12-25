@@ -1,5 +1,11 @@
 # What changed
 
+## 0.2.1 (2026-12-25)
+
+- A resident starts again after a power cut. It could refuse with "already running" when another program had the number of its old process by then.
+- After a crash, two programs that start at the same moment can no longer end up with two daemons.
+- Sessions on a Mac stay in the office when its time zone changes.
+
 ## 0.2.0 (2026-12-25)
 
 The first public version.

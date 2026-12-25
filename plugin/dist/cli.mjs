@@ -91,7 +91,7 @@ var init_version = __esm({
   "src/shared/version.ts"() {
     "use strict";
     FROM_SOURCE = "0.0.0-dev";
-    VERSION = true ? "0.2.0" : FROM_SOURCE;
+    VERSION = true ? "0.2.1" : FROM_SOURCE;
     CHAT_VERSION = "0.2.0";
   }
 });

@@ -1,6 +1,6 @@
 {
   "name": "officemates",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "One chat with all your coding agents, whichever computer they run on. You host it yourself.",
   "type": "module",
   "bin": {

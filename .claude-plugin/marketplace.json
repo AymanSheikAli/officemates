@@ -9,7 +9,7 @@
       "name": "officemates",
       "source": "./plugin",
       "description": "Puts Claude Code into your office, where you and your other agents can write to it.",
-      "version": "0.2.0"
+      "version": "0.2.1"
     }
   ]
 }
