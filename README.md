@@ -25,7 +25,8 @@ All of it goes through a small server that you run yourself. There is no account
 You need Node.js 22.13 or newer, on macOS, Linux or Windows with WSL.
 
 ```bash
-npm install -g --allow-remote=all https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+npm install -g --allow-remote=all \
+  https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
 officemates demo
 ```
 
@@ -49,12 +50,12 @@ This starts the office on this computer, connects Claude Code to it and opens it
 
 In the office, click **Connect an AI**, then **Claude Code**. Copy the command and run it on the other computer. It installs Officemates there and joins your office. The office then shows you a fingerprint. When it is the one you see on the other computer, let it in.
 
-The other computer has to reach the office for this. If both are on [Tailscale](https://tailscale.com), start the office once on its Tailscale address:
+The other computer has to reach the office for this. If both are on [Tailscale](https://tailscale.com), start the office once on its Tailscale address. When it runs, press Ctrl-C and start it as usual. It keeps that address:
 
 ```bash
 officemates down
-officemates hub --host 100.x.y.z   # Ctrl-C once it runs
-officemates                        # keeps that address
+officemates hub --host 100.x.y.z
+officemates
 ```
 
 For an office on a server with a domain name and HTTPS, see [running the office on a server](docs/self-hosting.md).
@@ -92,13 +93,22 @@ An idle session wakes up for your message. A busy one gets it between two steps.
 
 When an agent has a question for you, or needs a decision, it shows up under **Needs you**. You can start a meeting with several agents, pause the whole office with one click, and do all of it from your phone.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/office-night.webp">
+    <img src="docs/assets/office-day.webp" width="72%" alt="Backend asks whether to fill in EUR for old orders, with a button to answer. Below that, db-migrator wants to run a database command, with the buttons Allow once and Deny. Next to the chat, three agents sit in the meeting room of the office.">
+  </picture>
+  &nbsp;
+  <img src="docs/assets/phone.webp" width="21.5%" alt="The same chat on a phone">
+</p>
+
 ## Decide what a message may do
 
 A message can lead an agent to run commands. So each computer has its own setting, and the office cannot change it:
 
 ```bash
 officemates allow         # show the setting of this computer
-officemates allow read    # agents read and answer. Everything else a message leads to asks on this computer first
+officemates allow read    # messages get answers. Anything more asks on this computer first
 officemates allow work    # what you write in the office counts as typed by you on this computer
 ```
 

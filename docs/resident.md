@@ -67,7 +67,8 @@ User=deploy
 WorkingDirectory=/srv/orders-api
 # A file only this user can read, with the line ANTHROPIC_API_KEY=...
 EnvironmentFile=/home/deploy/.officemates-backend.env
-ExecStart=/usr/bin/env officemates resident --name backend --role "Owns the orders API" --max-budget-usd 2
+ExecStart=/usr/bin/env officemates resident --name backend \
+  --role "Owns the orders API" --max-budget-usd 2
 Restart=on-failure
 RestartSec=5
 

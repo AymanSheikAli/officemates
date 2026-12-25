@@ -22,6 +22,13 @@ describe('what the CLI and the plugin tell people', () => {
     )
   })
 
+  it('is the command in the guides', () => {
+    for (const guide of ['README.md', 'docs/self-hosting.md']) {
+      const text = readFileSync(join(ROOT, guide), 'utf8').replace(/ \\\n +/g, ' ')
+      expect(text, guide).toContain(INSTALL_COMMAND)
+    }
+  })
+
   it('uses plain punctuation', () => {
     expect(files.filter((f) => readFileSync(f, 'utf8').includes('\u2014'))).toEqual([])
   })
