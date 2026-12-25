@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,6 +10,7 @@ import { applyClaudeSetup, planClaudeSetup, uninstallClaude } from '../../src/cl
 import { type HubHandle, startHub } from '../../src/hub'
 import { loadMachineConfig } from '../../src/shared/config'
 import { silentLogger } from '../../src/shared/log'
+import { fixtureDaemons, killFixtureDaemons } from '../mcp/fake-daemon'
 import { cleanEnv, ROOT, runCli } from './helpers'
 
 // Regression tests for the correctness review of the CLI: join --force, hub-assigned machine names and the
@@ -41,24 +42,12 @@ async function hub(): Promise<HubHandle> {
 
 const FIXTURE = join(ROOT, 'test/mcp/fixtures/fake-officemates.mjs')
 
-function runs(log: string): { pid: number; kind: string }[] {
-  if (!existsSync(log)) return []
-  return readFileSync(log, 'utf8')
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as { pid: number; kind: string })
-    .filter((r) => r.kind === 'run')
-}
-
 describe('finding: join --force keeps the old daemon', () => {
   it('restarts the daemon so it runs with the new identity', async () => {
     const h = await hub()
     const home = temp('om-home-')
     const log = join(home, 'fake.log')
-    cleanups.push(() => {
-      for (const r of runs(log)) if (pidAlive(r.pid)) process.kill(r.pid, 'SIGTERM')
-    })
+    cleanups.push(() => killFixtureDaemons(log))
     const env = cleanEnv({
       OFFICEMATES_HOME: home,
       OFFICEMATES_SELF: JSON.stringify([process.execPath, FIXTURE]),
@@ -72,7 +61,7 @@ describe('finding: join --force keeps the old daemon', () => {
     )
     expect(first.code, first.stderr).toBe(0)
     expect(first.stdout).toMatch(/Connection\s+connected/)
-    const before = runs(log)
+    const before = fixtureDaemons(log)
     expect(before).toHaveLength(1)
     const oldDevice = loadMachineConfig(join(home, 'config.json')).deviceId
     const again = await runCli(
@@ -81,10 +70,10 @@ describe('finding: join --force keeps the old daemon', () => {
     )
     expect(again.code, again.stderr).toBe(0)
     expect(loadMachineConfig(join(home, 'config.json')).deviceId).not.toBe(oldDevice)
-    const after = runs(log)
+    const after = fixtureDaemons(log)
     expect(after).toHaveLength(2)
-    expect(pidAlive(before[0]?.pid ?? -1)).toBe(false)
-    expect(pidAlive(after[1]?.pid ?? -1)).toBe(true)
+    expect(pidAlive(before[0] ?? -1)).toBe(false)
+    expect(pidAlive(after[1] ?? -1)).toBe(true)
   })
 })
 

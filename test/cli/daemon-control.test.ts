@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { probeDaemon, startDaemonDetached, stopDaemon } from '../../src/cli/daemon-control'
-import { acquireLock, lockOwner, pidAlive, tryAcquireLock } from '../../src/cli/lock'
+import { acquireLock, lockOwner, tryAcquireLock } from '../../src/cli/lock'
 import { homePaths } from '../../src/shared/paths'
-import { writeDummyConfig } from '../mcp/fake-daemon'
+import { fixtureDaemons, killFixtureDaemons, writeDummyConfig } from '../mcp/fake-daemon'
 import { cleanEnv, ROOT } from './helpers'
 
 const FIXTURE = join(ROOT, 'test/mcp/fixtures/fake-officemates.mjs')
@@ -18,14 +18,6 @@ function temp(prefix = 'om-dc-'): string {
   const d = mkdtempSync(join(tmpdir(), prefix))
   cleanups.push(() => rmSync(d, { recursive: true, force: true }))
   return d
-}
-
-function killFixtureDaemons(log: string): void {
-  if (!existsSync(log)) return
-  for (const line of readFileSync(log, 'utf8').trim().split('\n')) {
-    const rec = JSON.parse(line) as { pid: number; kind: string }
-    if (rec.kind === 'run' && pidAlive(rec.pid)) process.kill(rec.pid, 'SIGTERM')
-  }
 }
 
 describe('lock files', () => {
@@ -77,11 +69,7 @@ describe('daemon auto-start', () => {
     )
     expect(results.filter((r) => r.status === 'started')).toHaveLength(1)
     expect(results.every((r) => r.hello.machine === 'fakebox')).toBe(true)
-    const runs = readFileSync(log, 'utf8')
-      .trim()
-      .split('\n')
-      .filter((l) => (JSON.parse(l) as { kind: string }).kind === 'run')
-    expect(runs).toHaveLength(1)
+    expect(fixtureDaemons(log)).toHaveLength(1)
     expect(existsSync(join(homePaths(home).runDir, 'daemon-start.lock'))).toBe(false)
     expect(await stopDaemon(home)).toBe('stopped')
     expect(await probeDaemon(home)).toBeUndefined()

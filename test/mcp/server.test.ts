@@ -1,7 +1,14 @@
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FAKE_AGENT_ID, removeHome, sleep, tempHome, writeDummyConfig } from './fake-daemon'
+import { jsonLines } from '../json-lines'
+import {
+  FAKE_AGENT_ID,
+  killFixtureDaemons,
+  removeHome,
+  sleep,
+  tempHome,
+  writeDummyConfig,
+} from './fake-daemon'
 import { cleanups, FIXTURE, open, startServer, stopServers, text, withDaemon } from './stdio-server'
 
 afterEach(stopServers)
@@ -317,27 +324,14 @@ describe('officemates mcp (stdio) against a fake daemon', () => {
     writeDummyConfig(home)
     const log = join(home, 'fake-om.log')
     cleanups.push(() => removeHome(home))
-    cleanups.push(async () => {
-      for (const line of readFileSync(log, 'utf8').trim().split('\n')) {
-        const rec = JSON.parse(line) as { pid: number; kind: string }
-        if (rec.kind === 'run') {
-          try {
-            process.kill(rec.pid, 'SIGTERM')
-          } catch {}
-        }
-      }
-    })
+    cleanups.push(() => killFixtureDaemons(log))
     const { client } = await startServer(home, {
       OFFICEMATES_SELF: JSON.stringify([process.execPath, FIXTURE]),
       FAKE_OM_LOG: log,
     })
     const res = await client.callTool({ name: 'whoami', arguments: {} })
     expect(text(res)).toBe('fake daemon ran whoami')
-    const kinds = readFileSync(log, 'utf8')
-      .trim()
-      .split('\n')
-      .map((l) => (JSON.parse(l) as { kind: string }).kind)
-    expect(kinds).toEqual(['start', 'run'])
+    expect(jsonLines<{ kind: string }>(log).map((r) => r.kind)).toEqual(['start', 'run'])
     expect(client.getInstructions()).toContain('auto@fakebox')
   })
 })

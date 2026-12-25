@@ -32,6 +32,7 @@ import {
   stripCodexBlock,
   uninstallCodex,
 } from '../../src/cli/setup-codex'
+import { jsonLines } from '../json-lines'
 import { cleanEnv, runCli, writeFakeClaude } from './helpers'
 
 const dirs: string[] = []
@@ -372,10 +373,7 @@ describe('setup claude / uninstall claude', () => {
     const un = await runCli(['uninstall', 'claude'], { env: e })
     expect(un.code).toBe(0)
     expect(existsSync(join(fakeHome, '.claude', 'settings.json'))).toBe(false)
-    const calls = readFileSync(log, 'utf8')
-      .trim()
-      .split('\n')
-      .map((l) => (JSON.parse(l) as { args: string[] }).args.slice(0, 2).join(' '))
+    const calls = jsonLines<{ args: string[] }>(log).map(({ args }) => args.slice(0, 2).join(' '))
     expect(calls).toEqual(['mcp add', 'mcp remove'])
   })
 })

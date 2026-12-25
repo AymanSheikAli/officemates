@@ -1,4 +1,3 @@
-import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { installPlan } from '../../src/cli/self'
@@ -15,6 +14,7 @@ import {
   waitFor,
 } from '../daemon/helpers'
 import { TeamChat } from '../daemon/team-chat'
+import { readClaudeLog } from './claude-log'
 
 // A resident whose claude dies while it works for the operator: hub, daemon and runner are the real ones. claude
 // is a script that speaks its stream; the test runs the hooks for it.
@@ -59,21 +59,14 @@ async function resident() {
     await running
   })
 
-  const records = () =>
-    existsSync(log)
-      ? readFileSync(log, 'utf8')
-          .trim()
-          .split('\n')
-          .map((l) => JSON.parse(l))
-      : []
   /** The prompt a claude process got that is not `old`, and its hooks. */
   async function atWork(old?: Start) {
     const line = await waitFor(
-      () => records().find((r) => r.pid !== old?.pid && r.kind === 'line' && r.msg.type === 'user'),
+      () => readClaudeLog(log).find((r) => r.pid !== old?.pid && r.msg?.type === 'user'),
       10_000,
       'claude to get the message',
     )
-    const args: string[] = records().find((r) => r.kind === 'start' && r.pid === line.pid).args
+    const args = readClaudeLog(log).find((r) => r.kind === 'start' && r.pid === line.pid)?.args ?? []
     const flag = args.includes('--resume') ? '--resume' : '--session-id'
     const start: Start = { pid: line.pid, sessionId: args[args.indexOf(flag) + 1] ?? '' }
     const agent = daemon.core.registry.live()[0]
@@ -83,7 +76,7 @@ async function resident() {
       agentId: agent?.agentId ?? '',
     })
     cleanups.push(() => mcp.close())
-    return { start, flag, prompt: line.msg.message.content as string, mcp }
+    return { start, flag, prompt: line.msg?.message?.content ?? '', mcp }
   }
   const agent = await waitFor(() => daemon.core.registry.live()[0], 10_000, 'the resident')
   await waitFor(() => agent.upserted, 10_000, 'the resident at the hub')

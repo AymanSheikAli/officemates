@@ -1,10 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { autostartDaemon, probeDaemon } from '../../src/cli/daemon-control'
-import { pidAlive } from '../../src/cli/lock'
-import { writeDummyConfig } from '../mcp/fake-daemon'
+import { killFixtureDaemons, writeDummyConfig } from '../mcp/fake-daemon'
 import { CLI, cleanEnv, ROOT, runCli } from './helpers'
 
 // Machine-local safety: `daemon stop` is a brake the agents cannot release.
@@ -19,14 +18,6 @@ function temp(prefix: string): string {
   const d = mkdtempSync(join(tmpdir(), prefix))
   cleanups.push(() => rmSync(d, { recursive: true, force: true }))
   return d
-}
-
-function killFixtureDaemons(log: string): void {
-  if (!existsSync(log)) return
-  for (const line of readFileSync(log, 'utf8').trim().split('\n')) {
-    const rec = JSON.parse(line) as { pid: number; kind: string }
-    if (rec.kind === 'run' && pidAlive(rec.pid)) process.kill(rec.pid, 'SIGTERM')
-  }
 }
 
 /** A joined home whose daemon is the fake-officemates fixture (a tiny NDJSON daemon). */

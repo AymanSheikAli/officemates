@@ -8,6 +8,7 @@ import { ResidentRunner } from '../../src/resident/runner'
 import { readResidentState, residentDir } from '../../src/resident/state'
 import { silentLogger } from '../../src/shared/log'
 import { FakeDaemon, removeHome, sleep, tempHome, writeDummyConfig } from '../mcp/fake-daemon'
+import { readClaudeLog } from './claude-log'
 
 const FAKE_CLAUDE = resolve(__dirname, 'fixtures/fake-claude.mjs')
 const RESIDENT_ID = 'a_rrrrrrrrrrrrrrrr'
@@ -22,35 +23,10 @@ const plan: InstallPlan = {
   hook: (event) => ({ command: '/opt/node/bin/node', args: ['/opt/om/dist/hook.mjs', event] }),
 }
 
-interface LogRec {
-  pid: number
-  kind: 'start' | 'line' | 'end'
-  args?: string[]
-  env?: Record<string, string | null>
-  envKeys?: string[]
-  msg?: {
-    type: string
-    uuid?: string
-    isSynthetic?: boolean
-    client_composed?: boolean
-    message?: { content: string }
-    request?: { subtype: string }
-  }
-}
-
 const cleanups: Array<() => Promise<void> | void> = []
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c()
 })
-
-function readLog(path: string): LogRec[] {
-  if (!existsSync(path)) return []
-  return readFileSync(path, 'utf8')
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((l) => JSON.parse(l) as LogRec)
-}
 
 async function until<T>(fn: () => T | undefined | false, timeoutMs = 8000, what = 'condition'): Promise<T> {
   const start = Date.now()
@@ -167,7 +143,7 @@ describe('resident runner (fake claude)', () => {
     })
     expect(reg?.params.agentId).toBeUndefined()
 
-    const recs = readLog(s.log)
+    const recs = readClaudeLog(s.log)
     const start = recs.find((r) => r.kind === 'start')
     const args = start?.args ?? []
     for (const flag of ['-p', '--verbose', '--include-hook-events', '--replay-user-messages'])
@@ -232,7 +208,7 @@ describe('resident runner (fake claude)', () => {
     await s.runner({ once: true }).run()
     s.queue.push(batch('second'))
     await s.runner({ once: true, permissionMode: 'plan' }).run()
-    const starts = readLog(s.log).filter((r) => r.kind === 'start')
+    const starts = readClaudeLog(s.log).filter((r) => r.kind === 'start')
     expect(starts).toHaveLength(2)
     const first = starts[0]?.args ?? []
     const second = starts[1]?.args ?? []
@@ -256,7 +232,7 @@ describe('resident runner (fake claude)', () => {
       ],
     })
     await s.runner({ once: true }).run()
-    const content = readLog(s.log).find((r) => r.msg?.type === 'user')?.msg?.message?.content ?? ''
+    const content = readClaudeLog(s.log).find((r) => r.msg?.type === 'user')?.msg?.message?.content ?? ''
     expect(content).toContain(
       '<officemates-message id="m_01jabcdefghjkmnpqrstvwxyz0" from="frontend@mac" vendor="claude-code" type="ask" sent="2026-11-12T00:00:00Z">',
     )
@@ -270,18 +246,18 @@ describe('resident runner (fake claude)', () => {
     await expect(s.runner({ once: true, permissionMode }).run()).rejects.toThrow(
       /permission checks off.*--allow-bypass-permissions/,
     )
-    expect(readLog(s.log)).toEqual([])
+    expect(readClaudeLog(s.log)).toEqual([])
 
     s.queue.push(batch('hello'))
     await s.runner({ once: true, permissionMode, allowBypassPermissions: true }).run()
-    expect(readLog(s.log)[0]?.args).toContain('--permission-mode=bypassPermissions')
+    expect(readClaudeLog(s.log)[0]?.args).toContain('--permission-mode=bypassPermissions')
   })
 
   it('allows one writer per resident', async () => {
     const s = await setup()
     const first = s.runner()
     const running = first.run()
-    await until(() => readLog(s.log).some((r) => r.kind === 'start'), 8000, 'first claude')
+    await until(() => readClaudeLog(s.log).some((r) => r.kind === 'start'), 8000, 'first claude')
     await expect(s.runner().run()).rejects.toThrow(/already running \(pid \d+\)/)
     await first.stop('test')
     await running
@@ -292,7 +268,7 @@ describe('resident runner (fake claude)', () => {
     s.queue.push(batch('please CRASH while doing this'))
     const r = s.runner({ once: true })
     await r.run()
-    const recs = readLog(s.log)
+    const recs = readClaudeLog(s.log)
     const starts = recs.filter((x) => x.kind === 'start')
     // crash -> `--session-id` refused (transcript exists) -> `--resume` works
     expect(starts.length).toBeGreaterThanOrEqual(3)
@@ -312,7 +288,7 @@ describe('resident runner (fake claude)', () => {
       env: { ...process.env, FAKE_CLAUDE_LOG: s.log, FAKE_CLAUDE_FAIL_START: '1' },
     })
     await expect(r.run()).rejects.toThrow(/keeps exiting right after start: Not logged in/)
-    expect(readLog(s.log).filter((x) => x.kind === 'start').length).toBe(5)
+    expect(readClaudeLog(s.log).filter((x) => x.kind === 'start').length).toBe(5)
   })
 
   it('interrupts a running turn on stop, then closes stdin', async () => {
@@ -320,12 +296,12 @@ describe('resident runner (fake claude)', () => {
     s.queue.push(batch('a SLOW task'))
     const r = s.runner()
     const running = r.run()
-    await until(() => readLog(s.log).some((x) => x.msg?.type === 'user'), 8000, 'delivery')
+    await until(() => readClaudeLog(s.log).some((x) => x.msg?.type === 'user'), 8000, 'delivery')
     const t0 = Date.now()
     await r.stop('test')
     await running
     expect(Date.now() - t0).toBeLessThan(2500)
-    const recs = readLog(s.log)
+    const recs = readClaudeLog(s.log)
     expect(
       recs.some((x) => x.msg?.type === 'control_request' && x.msg.request?.subtype === 'interrupt'),
     ).toBe(true)

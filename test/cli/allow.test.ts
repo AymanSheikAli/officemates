@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -18,7 +18,7 @@ import {
   loadMachineConfig,
   saveMachineConfig,
 } from '../../src/shared/config'
-import { writeDummyConfig } from '../mcp/fake-daemon'
+import { fixtureDaemons, killFixtureDaemons, writeDummyConfig } from '../mcp/fake-daemon'
 import { cleanEnv, ROOT, runCli } from './helpers'
 
 const FIXTURE = join(ROOT, 'test/mcp/fixtures/fake-officemates.mjs')
@@ -90,20 +90,13 @@ describe('officemates allow', () => {
       OFFICEMATES_SELF: JSON.stringify([process.execPath, FIXTURE]),
       FAKE_OM_LOG: log,
     })
-    const daemons = () =>
-      readFileSync(log, 'utf8')
-        .trim()
-        .split('\n')
-        .map((l) => JSON.parse(l) as { pid: number })
-    cleanups.push(() => {
-      for (const d of daemons()) if (pidAlive(d.pid)) process.kill(d.pid)
-    })
+    cleanups.push(() => killFixtureDaemons(log))
     await runCli(['daemon', 'start'], { env })
     const res = await runCli(['allow', 'work'], { env })
     expect(res.code, res.stderr).toBe(0)
-    expect(daemons().map((d) => pidAlive(d.pid))).toEqual([false, true])
+    expect(fixtureDaemons(log).map(pidAlive)).toEqual([false, true])
     await runCli(['config', 'set', 'policy.remoteApprovals', 'off'], { env })
-    expect(daemons().map((d) => pidAlive(d.pid))).toEqual([false, false, true])
+    expect(fixtureDaemons(log).map(pidAlive)).toEqual([false, false, true])
   })
 })
 

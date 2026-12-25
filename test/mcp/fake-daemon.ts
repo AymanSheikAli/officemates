@@ -2,7 +2,9 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } 
 import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pidAlive } from '../../src/cli/lock'
 import { homePaths } from '../../src/shared/paths'
+import { jsonLines } from '../json-lines'
 
 // An in-process stand-in for the daemon's NDJSON IPC socket. Tests script answers per method and
 // inspect every request.
@@ -193,6 +195,16 @@ export function removeHome(home: string): void {
     rmSync(homePaths(home).socket, { force: true })
   } catch {}
   rmSync(home, { recursive: true, force: true })
+}
+
+/** The daemons that ran from fixtures/fake-officemates.mjs, in the order in which it wrote them down. */
+export function fixtureDaemons(log: string): number[] {
+  const records = jsonLines<{ pid: number; kind: string }>(log)
+  return records.filter((r) => r.kind === 'run').map((r) => r.pid)
+}
+
+export function killFixtureDaemons(log: string): void {
+  for (const pid of fixtureDaemons(log)) if (pidAlive(pid)) process.kill(pid, 'SIGTERM')
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
