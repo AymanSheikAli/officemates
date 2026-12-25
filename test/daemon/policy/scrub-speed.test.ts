@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { RULES, scrub } from '../../../src/daemon/policy/scrub'
 import type { Rule } from '../../../src/daemon/policy/scrub-rule'
+import { cpuMs } from '../../cpu-time'
 
 // The hub scrubs what linked apps write, and does nothing else meanwhile. So no text may take more time than
 // its length explains: each rule is timed here on the worst text we could think of for it. A rule that is
@@ -8,7 +9,7 @@ import type { Rule } from '../../../src/daemon/policy/scrub-rule'
 
 const KB = 1024
 const SIZES = [16 * KB, 128 * KB, 1024 * KB]
-/** Generous, for a busy computer: a linear rule needs about a tenth of it. */
+/** Generous, for a slow computer: a linear rule needs about a tenth of it. */
 const msFor = (size: number) => 100 + size / 500
 
 const PEM = '-----BEGIN PRIVATE KEY-----'
@@ -109,20 +110,14 @@ function worstFor(rule: Rule): [string, string][] {
 const fill = ([before, piece]: [string, string], size: number) =>
   (before + piece.repeat(Math.ceil(size / piece.length))).slice(0, size)
 
-function ms(run: () => void): number {
-  const start = performance.now()
-  run()
-  return performance.now() - start
-}
-
 /** Every size in turn, and none after one that took too long. */
 function expectLinear(texts: [string, string][], run: (text: string) => void): void {
   for (const parts of texts) {
     for (const size of SIZES) {
       const text = fill(parts, size)
-      let took = ms(() => run(text))
-      // Once more, so that a pause of the computer does not count.
-      if (took >= msFor(size)) took = ms(() => run(text))
+      let took = cpuMs(() => run(text))
+      // Once more, so that work Node.js did on the side does not count, such as clearing memory.
+      if (took >= msFor(size)) took = cpuMs(() => run(text))
       expect(took, `${size / KB} KB of ${JSON.stringify(parts).slice(0, 80)}`).toBeLessThan(msFor(size))
     }
   }

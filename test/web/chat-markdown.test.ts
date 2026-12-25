@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { LIMITS } from '../../src/shared/limits'
 import { type Block, inline, parseMarkdown, plainText, safeHref } from '../../web/src/chat/markdown'
+import { cpuMs } from '../cpu-time'
 
 const types = (src: string) => parseMarkdown(src).map((b) => b.t)
 
@@ -174,9 +175,10 @@ describe('hostile input', () => {
       '1. '.repeat(n / 3),
     ]
     for (const src of inputs) {
-      const t = performance.now()
-      parseMarkdown(src)
-      expect(performance.now() - t, src.slice(0, 12)).toBeLessThan(250)
+      expect(
+        cpuMs(() => parseMarkdown(src)),
+        src.slice(0, 12),
+      ).toBeLessThan(250)
     }
   })
 
@@ -186,9 +188,7 @@ describe('hostile input', () => {
     const check = (start: string, sign: string, end: string) => {
       for (const n of [1_000, LIMITS.TEXT_MAX]) {
         const src = start + sign.repeat(n / sign.length) + end
-        const t = performance.now()
-        parseMarkdown(src)
-        if (performance.now() - t < 250) continue
+        if (cpuMs(() => parseMarkdown(src)) < 250) continue
         slow.push(JSON.stringify([start, sign, end, n]))
         return
       }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { scrub } from '../../../src/daemon/policy/scrub'
 import { shannonEntropy } from '../../../src/daemon/policy/secret-shapes'
+import { cpuMs } from '../../cpu-time'
 
 // Fake credentials are assembled at run time from split prefixes and a seeded generator, so no
 // realistic token literal lives in the repository (secret scanners and push protection stay quiet).
@@ -547,8 +548,6 @@ describe('scrub: mechanics', () => {
 
   it('stays fast on adversarial input (long identifier runs and many separators)', () => {
     const text = `${'a'.repeat(60_000)}=${';x'.repeat(10_000)}${'password'.repeat(2_000)}`
-    const t0 = performance.now()
-    scrub(text)
-    expect(performance.now() - t0).toBeLessThan(200)
+    expect(cpuMs(() => scrub(text))).toBeLessThan(200)
   })
 })

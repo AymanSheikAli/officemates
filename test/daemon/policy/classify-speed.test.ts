@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { cpuMs } from '../../cpu-time'
 import { bash } from './classify-cases'
 
 // The classifier runs before every tool call, so it has to stay fast, also on text made to slow it down.
@@ -17,10 +18,10 @@ describe('performance', () => {
     ]
     for (let i = 0; i < 200; i++) for (const c of commands) bash(c)
     const n = 2000
-    const t0 = performance.now()
-    for (let i = 0; i < n; i++) bash(commands[i % commands.length] as string)
-    const avg = (performance.now() - t0) / n
-    expect(avg).toBeLessThan(1)
+    const total = cpuMs(() => {
+      for (let i = 0; i < n; i++) bash(commands[i % commands.length] as string)
+    })
+    expect(total / n).toBeLessThan(1)
   })
 })
 
@@ -34,9 +35,7 @@ describe('classifier speed on hostile input', () => {
     ['patch', `git apply <<'E'\n${'--- a/x '.repeat(6000)}\nE`],
     ['script name', `npm run ${'migrate-'.repeat(6000)}`],
   ])('%s', (_name, command) => {
-    const t0 = performance.now()
-    bash(command)
-    expect(performance.now() - t0).toBeLessThan(500)
+    expect(cpuMs(() => bash(command))).toBeLessThan(500)
   })
 })
 
@@ -85,9 +84,10 @@ describe('64 KB of one repeated fragment', () => {
   it.each(PLACES)('as %s', (_name, place) => {
     for (const fragment of FRAGMENTS) {
       const command = place(fragment.repeat(KB64 / fragment.length))
-      const t0 = performance.now()
-      bash(command)
-      expect(performance.now() - t0, JSON.stringify(fragment)).toBeLessThan(2000)
+      expect(
+        cpuMs(() => bash(command)),
+        JSON.stringify(fragment),
+      ).toBeLessThan(2000)
     }
   })
 })
