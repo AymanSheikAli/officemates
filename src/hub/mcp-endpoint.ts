@@ -21,6 +21,11 @@ export const BATCH_MAX = 10
  * shows that they are alive. One that is still open after this belongs to a computer that is asleep or gone.
  */
 const ANSWER_IDLE_MS = 3 * 60_000
+/**
+ * An app that hangs up this soon after an answer may have given up before the answer reached it. This is longer
+ * than any round trip, and shorter than the time apps keep an unused connection.
+ */
+const HANG_UP_MS = 2000
 
 const PLAIN_HTTP =
   'MCP connections over plain http work only from the computer the office runs on, or over Tailscale. Anywhere ' +
@@ -65,6 +70,14 @@ const requestIdOf = (message: unknown): unknown =>
 
 const messagesIn = (body: unknown): unknown[] => (Array.isArray(body) ? body : [body])
 
+/** The last answer on a connection. */
+interface Answer {
+  session: LinkSession
+  call: LinkCall
+  at: number
+  withMessages: boolean
+}
+
 /** The request a `notifications/cancelled` message names. */
 const cancelledIdOf = (message: unknown): unknown =>
   methodOf(message) === 'notifications/cancelled' ? field(field(message, 'params'), 'requestId') : undefined
@@ -77,8 +90,9 @@ export class McpEndpoint {
   private readonly failures = new SlidingWindowLimiter(FAILURE_WINDOWS)
   /** The request the SDK hands back when it asks for a server, and who sent it. */
   private readonly contexts = new WeakMap<Request, LinkContext>()
-  /** For each connection that carried messages: what to do when it breaks before the app calls again. */
-  private readonly onBroken = new WeakMap<Socket, () => void>()
+  /** The last answer on each connection, until the app sends its next request there. */
+  private readonly answers = new WeakMap<Socket, Answer>()
+  private readonly watched = new WeakSet<Socket>()
   private readonly handler = createMcpHandler(
     ({ requestInfo }) => {
       const ctx = requestInfo && this.contexts.get(requestInfo)
@@ -119,8 +133,11 @@ export class McpEndpoint {
     try {
       const session = this.core.links.session(link)
       const call = session.open(`${ip} ${req.headers['user-agent'] ?? ''}`)
+      // Whoever goes on using a connection has read the answer before.
+      if (this.answers.delete(req.socket)) session.hangsUp = false
       res.once('finish', () => {
-        if (session.close(call, res.statusCode === 200)) this.watch(req.socket, () => session.lose(call))
+        const withMessages = session.close(call, res.statusCode === 200)
+        this.watch(req.socket, { session, call, at: this.core.now(), withMessages })
       })
       res.once('close', () => session.close(call, false))
       const message = await this.message(req)
@@ -149,22 +166,42 @@ export class McpEndpoint {
       throw new OfficematesError('bad_request', `a batch may hold at most ${BATCH_MAX} requests`)
     }
     session.chargeBatch(messages.length - 1)
-    if (messages.some((m) => methodOf(m) === 'tools/call')) session.settleAnswered()
+    if (messages.some((m) => methodOf(m) === 'tools/call')) session.settleAnswered(call)
   }
 
   /**
-   * An answer with messages was written, which only means that the operating system took it. When the
-   * connection breaks before the app calls again, the app may never have seen it.
+   * An answer was written, which only means that the operating system took it. How the connection ends before
+   * the app calls again says whether the app may have missed it.
    */
-  private watch(socket: Socket, broken: () => void): void {
-    if (!this.onBroken.has(socket)) {
-      const report = () => this.onBroken.get(socket)?.()
-      socket.once('error', report)
-      socket.on('timeout', report)
-    }
-    this.onBroken.set(socket, broken)
+  private watch(socket: Socket, answer: Answer): void {
+    this.answers.set(socket, answer)
     // Node would close it after a few seconds, long before a broken connection shows.
-    socket.setTimeout(ANSWER_IDLE_MS)
+    if (answer.withMessages) socket.setTimeout(ANSWER_IDLE_MS)
+    if (socket.readableEnded) this.ended(socket, false)
+    if (this.watched.has(socket)) return
+    this.watched.add(socket)
+    socket.once('end', () => this.ended(socket, false))
+    socket.once('error', () => this.ended(socket, true))
+    socket.on('timeout', () => this.ended(socket, true))
+  }
+
+  /**
+   * The app hung up, or the connection broke. A quick goodbye looks the same from an app that has read the
+   * answer and from one that gave up a moment before it came. Only an app that always closes its connection
+   * after an answer is taken to have read it.
+   */
+  private ended(socket: Socket, broken: boolean): void {
+    const answer = this.answers.get(socket)
+    if (!answer) return
+    this.answers.delete(socket)
+    const { session, call, at, withMessages } = answer
+    const soon = this.core.now() - at < HANG_UP_MS
+    if (!withMessages) {
+      session.hangsUp = soon
+      return
+    }
+    const missed = soon ? !session.hangsUp : broken
+    if (missed) session.lose(call)
   }
 
   /** The call was ended before there was an answer. */

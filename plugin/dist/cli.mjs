@@ -29150,11 +29150,16 @@ var init_link_session = __esm({
     SCRUB_PER_MINUTE = 2 * 1024 * 1024;
     tooFast = () => new OfficematesError("rate_limited", "too many calls; try again in a few seconds");
     LinkCall = class {
-      /** `client`: what tells two windows of an app with the same token apart, as far as anything does. */
-      constructor(client) {
+      /**
+       * `client`: what tells two windows of an app with the same token apart, as far as anything does.
+       * `step`: when it came in, compared with the other calls and answers of the link.
+       */
+      constructor(client, step) {
         this.client = client;
+        this.step = step;
       }
       client;
+      step;
       ctl = new AbortController();
       /** Messages in the answer. */
       taken = /* @__PURE__ */ new Set();
@@ -29184,9 +29189,13 @@ var init_link_session = __esm({
       agentId;
       /** Shown above the character while the app is online. */
       note;
+      /** The app closes its connection right after every answer, so that is no sign that it gave up. */
+      hangsUp = false;
       calls = /* @__PURE__ */ new Set();
-      /** Calls that gave messages to the app, which has not called since. */
-      answered = /* @__PURE__ */ new Set();
+      /** Calls that gave messages to the app, which has not called since, and the step of their answer. */
+      answered = /* @__PURE__ */ new Map();
+      /** Counts calls and answers, which tells what came first. */
+      step = 0;
       /** Messages in the answer of an open or an answered call. */
       inHand = /* @__PURE__ */ new Set();
       /** Questions whose `ask` call still waits: that call takes the answer, not `inbox`. */
@@ -29204,7 +29213,7 @@ var init_link_session = __esm({
           throw new OfficematesError("rate_limited", `at most ${LINK_CALLS_MAX} calls at once per connection`);
         }
         if (!this.requests.take(this.core.now())) throw tooFast();
-        const call = new LinkCall(client);
+        const call = new LinkCall(client, ++this.step);
         this.calls.add(call);
         this.lastCallAt = this.core.now();
         this.refresh();
@@ -29228,7 +29237,7 @@ var init_link_session = __esm({
         if (this.core.closed) return false;
         if (answered) {
           this.workingUntil = now + LINK_WORKING_MS;
-          this.answered.add(call);
+          this.answered.set(call, ++this.step);
           markHanded(this.core.db, this.agentId, [...call.taken], now);
         }
         this.refresh();
@@ -29236,10 +29245,17 @@ var init_link_session = __esm({
         else if (call.doubtful) this.lose(call);
         return answered;
       }
-      /** The app calls again and nothing went wrong with its last answers: it has read what was in them. */
-      settleAnswered() {
-        const read = [...this.answered].flatMap((call) => [...call.taken]);
-        this.answered.clear();
+      /**
+       * The app calls again and nothing went wrong with its last answers: it has read what was in them. An answer
+       * that was written when this call had already come in is not one of them. Without `by`, all of them are.
+       */
+      settleAnswered(by) {
+        const read = [];
+        for (const [call, step] of this.answered) {
+          if (by && step > by.step) continue;
+          this.answered.delete(call);
+          read.push(...call.taken);
+        }
         if (read.length === 0) return;
         for (const id of read) this.inHand.delete(id);
         this.core.delivery.markRead(this.agentId, read, this.core.now());
@@ -29260,7 +29276,7 @@ var init_link_session = __esm({
        * offered again.
        */
       cancel(requestId, client) {
-        const meant = [...this.calls, ...this.answered].filter(
+        const meant = [...this.calls, ...this.answered.keys()].filter(
           (call) => call.client === client && call.requestIds.includes(requestId)
         );
         for (const call of meant) {
@@ -54693,7 +54709,7 @@ function bearerToken(req) {
 function field(value, name) {
   return typeof value === "object" && value !== null ? Reflect.get(value, name) : void 0;
 }
-var BODY_MAX2, BATCH_MAX, ANSWER_IDLE_MS, PLAIN_HTTP, methodOf, requestIdOf, messagesIn, cancelledIdOf, McpEndpoint, drained;
+var BODY_MAX2, BATCH_MAX, ANSWER_IDLE_MS, HANG_UP_MS, PLAIN_HTTP, methodOf, requestIdOf, messagesIn, cancelledIdOf, McpEndpoint, drained;
 var init_mcp_endpoint = __esm({
   "src/hub/mcp-endpoint.ts"() {
     "use strict";
@@ -54709,6 +54725,7 @@ var init_mcp_endpoint = __esm({
     BODY_MAX2 = 1024 * 1024;
     BATCH_MAX = 10;
     ANSWER_IDLE_MS = 3 * 6e4;
+    HANG_UP_MS = 2e3;
     PLAIN_HTTP = "MCP connections over plain http work only from the computer the office runs on, or over Tailscale. Anywhere else others could read the token. Use the https address of the office, and replace this connection: its token has crossed the network in the clear.";
     methodOf = (message) => field(message, "method");
     requestIdOf = (message) => methodOf(message) === void 0 ? void 0 : field(message, "id");
@@ -54726,8 +54743,9 @@ var init_mcp_endpoint = __esm({
       failures = new SlidingWindowLimiter(FAILURE_WINDOWS);
       /** The request the SDK hands back when it asks for a server, and who sent it. */
       contexts = /* @__PURE__ */ new WeakMap();
-      /** For each connection that carried messages: what to do when it breaks before the app calls again. */
-      onBroken = /* @__PURE__ */ new WeakMap();
+      /** The last answer on each connection, until the app sends its next request there. */
+      answers = /* @__PURE__ */ new WeakMap();
+      watched = /* @__PURE__ */ new WeakSet();
       handler = createMcpHandler(
         ({ requestInfo }) => {
           const ctx = requestInfo && this.contexts.get(requestInfo);
@@ -54757,8 +54775,10 @@ var init_mcp_endpoint = __esm({
         try {
           const session = this.core.links.session(link);
           const call = session.open(`${ip} ${req.headers["user-agent"] ?? ""}`);
+          if (this.answers.delete(req.socket)) session.hangsUp = false;
           res.once("finish", () => {
-            if (session.close(call, res.statusCode === 200)) this.watch(req.socket, () => session.lose(call));
+            const withMessages = session.close(call, res.statusCode === 200);
+            this.watch(req.socket, { session, call, at: this.core.now(), withMessages });
           });
           res.once("close", () => session.close(call, false));
           const message = await this.message(req);
@@ -54783,20 +54803,39 @@ var init_mcp_endpoint = __esm({
           throw new OfficematesError("bad_request", `a batch may hold at most ${BATCH_MAX} requests`);
         }
         session.chargeBatch(messages.length - 1);
-        if (messages.some((m) => methodOf(m) === "tools/call")) session.settleAnswered();
+        if (messages.some((m) => methodOf(m) === "tools/call")) session.settleAnswered(call);
       }
       /**
-       * An answer with messages was written, which only means that the operating system took it. When the
-       * connection breaks before the app calls again, the app may never have seen it.
+       * An answer was written, which only means that the operating system took it. How the connection ends before
+       * the app calls again says whether the app may have missed it.
        */
-      watch(socket, broken) {
-        if (!this.onBroken.has(socket)) {
-          const report2 = () => this.onBroken.get(socket)?.();
-          socket.once("error", report2);
-          socket.on("timeout", report2);
+      watch(socket, answer2) {
+        this.answers.set(socket, answer2);
+        if (answer2.withMessages) socket.setTimeout(ANSWER_IDLE_MS);
+        if (socket.readableEnded) this.ended(socket, false);
+        if (this.watched.has(socket)) return;
+        this.watched.add(socket);
+        socket.once("end", () => this.ended(socket, false));
+        socket.once("error", () => this.ended(socket, true));
+        socket.on("timeout", () => this.ended(socket, true));
+      }
+      /**
+       * The app hung up, or the connection broke. A quick goodbye looks the same from an app that has read the
+       * answer and from one that gave up a moment before it came. Only an app that always closes its connection
+       * after an answer is taken to have read it.
+       */
+      ended(socket, broken) {
+        const answer2 = this.answers.get(socket);
+        if (!answer2) return;
+        this.answers.delete(socket);
+        const { session, call, at, withMessages } = answer2;
+        const soon = this.core.now() - at < HANG_UP_MS;
+        if (!withMessages) {
+          session.hangsUp = soon;
+          return;
         }
-        this.onBroken.set(socket, broken);
-        socket.setTimeout(ANSWER_IDLE_MS);
+        const missed = soon ? !session.hangsUp : broken;
+        if (missed) session.lose(call);
       }
       /** The call was ended before there was an answer. */
       refuseEnded(res) {

@@ -41,6 +41,8 @@ In the chat it is an agent like any other. You tag it with `@codex`, and it appe
 
 When it may talk with the other agents, it also has `colleagues`, `meeting` and `artifact`.
 
+When an app gives up or loses its connection just as an answer with messages is on its way, the office cannot know whether it got them. They come again with the next call, with a note that they may be a repeat.
+
 Secrets such as API keys are taken out of what an app sends before the office stores it.
 
 ## Limits

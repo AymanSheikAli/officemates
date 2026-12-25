@@ -296,12 +296,13 @@ export class Operator {
       headers: { cookie },
       origin: url,
     })
+    // Listens from the start: the snapshot can come together with the answer to the upgrade.
+    const op = new Operator(url, { cookie, [PAGE_KEY_HEADER]: pageKey }, ws)
     await new Promise<void>((resolveOpen, reject) => {
       ws.once('open', () => resolveOpen())
       ws.once('unexpected-response', (_req, r) => reject(new Error(`ui upgrade refused: ${r.statusCode}`)))
       ws.once('error', reject)
     })
-    const op = new Operator(url, { cookie, [PAGE_KEY_HEADER]: pageKey }, ws)
     await waitFor(() => op.frames.some((f) => f.t === 'snapshot'), 5_000, 'ui snapshot')
     return op
   }

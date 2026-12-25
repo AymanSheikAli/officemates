@@ -130,11 +130,11 @@ describe('what the office shows', () => {
     await waiting
     await waitFor(() => state() === 'working', 3000, 'working')
     expect(await app.call('status', { text: 'building' })).toBe('Status note set: "building".')
+    const lastCall = Date.now()
     await waitFor(() => agentRow(link.agentId)?.status.note === 'building', 3000, 'the note')
 
-    const start = Date.now()
     const at = (ms: number) => {
-      hub.core.now = () => start + ms
+      hub.core.now = () => lastCall + ms
       hub.core.links.tick()
     }
     at(LINK_WORKING_MS + 1000)
@@ -434,6 +434,22 @@ describe('messages', () => {
     expect(session.unread(10)).toEqual([])
     expect(operator.deliveryState(id)).toBe('delivered')
     session.settleAnswered()
+    expect(operator.deliveryState(id)).toBe('acked')
+  })
+
+  it('count as read by the next call, but not by one that was on its way when they were handed over', () => {
+    const { link } = hub.core.links.create({ name: 'cursor', peerTalk: false })
+    const row = getLink(hub.core.db, link.linkId)
+    if (!row) throw new Error('no link')
+    const session = hub.core.links.session(row)
+    const id = operator.say('Which one?', link.agentId)
+    const first = session.open('app')
+    const meanwhile = session.open('app')
+    session.take(first, [id])
+    session.close(first, true)
+    session.settleAnswered(meanwhile)
+    expect(operator.deliveryState(id)).toBe('delivered')
+    session.settleAnswered(session.open('app'))
     expect(operator.deliveryState(id)).toBe('acked')
   })
 

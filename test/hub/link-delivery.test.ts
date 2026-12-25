@@ -47,6 +47,19 @@ async function deafCall(body: unknown): Promise<Socket> {
   return socket
 }
 
+/** Like curl: a connection for one call, closed as soon as the answer is there. */
+async function oneShot(name: string, args: Record<string, unknown> = {}): Promise<string> {
+  const socket = await deafCall(toolCall(name, args))
+  let answer = ''
+  socket.on('data', (chunk) => {
+    answer += chunk
+  })
+  socket.resume()
+  await waitFor(() => answer.endsWith('\r\n0\r\n\r\n'), 3000, 'the whole answer')
+  socket.end()
+  return answer
+}
+
 /** The hub's end of a connection. Both ends live in this process. */
 function hubEnd(socket: Socket): Socket {
   const { localPort } = socket
@@ -91,6 +104,40 @@ it('offers a message again, and says so, when the connection broke after the ans
   expect(inbox).toContain(`Message ${id} ${REPEAT}`)
   expect(await call('inbox')).toContain('No new messages')
   expect(operator.deliveryState(id)).toBe('acked')
+})
+
+it('offers a message again when the app hung up just as it was answered', async () => {
+  const laptop = await deafCall(toolCall('inbox', { wait_seconds: 45 }))
+  await waitsForMail(hub, linked.link.agentId)
+  const id = operator.say('One more thing', linked.link.agentId)
+  await answered(id)
+  // A goodbye without an error. This is all that shows on Linux when an app gave up a moment too early.
+  laptop.end()
+  const inbox = await call('inbox')
+  expect(inbox).toContain('One more thing')
+  expect(inbox).toContain(REPEAT)
+  laptop.destroy()
+})
+
+it('counts a message as read when the app closes the connection some time after the answer', async () => {
+  const laptop = await deafCall(toolCall('inbox', { wait_seconds: 45 }))
+  await waitsForMail(hub, linked.link.agentId)
+  const id = operator.say('No hurry', linked.link.agentId)
+  await answered(id)
+  hub.core.now = () => Date.now() + 5000
+  laptop.end()
+  expect(await call('inbox')).toContain('No new messages')
+  expect(operator.deliveryState(id)).toBe('acked')
+  laptop.destroy()
+})
+
+it('repeats nothing to an app that hangs up after every answer', async () => {
+  await oneShot('status', { text: 'here' })
+  for (const text of ['First', 'Second']) {
+    operator.say(text, linked.link.agentId)
+    expect(await oneShot('inbox')).toContain(text)
+    expect(await oneShot('inbox')).toContain('No new messages')
+  }
 })
 
 it('offers a message again when nothing was heard from the app and its connection was given up', async () => {

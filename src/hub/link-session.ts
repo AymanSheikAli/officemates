@@ -35,8 +35,14 @@ export class LinkCall {
   /** Characters of it searched for secrets so far. */
   scrubbed = 0
 
-  /** `client`: what tells two windows of an app with the same token apart, as far as anything does. */
-  constructor(readonly client: string) {}
+  /**
+   * `client`: what tells two windows of an app with the same token apart, as far as anything does.
+   * `step`: when it came in, compared with the other calls and answers of the link.
+   */
+  constructor(
+    readonly client: string,
+    readonly step: number,
+  ) {}
 
   /** Aborted when nobody will read the answer: the app went away or cancelled it, or the link was removed. */
   get signal(): AbortSignal {
@@ -52,9 +58,13 @@ export class LinkCall {
 export class LinkSession {
   /** Shown above the character while the app is online. */
   note: string | undefined
+  /** The app closes its connection right after every answer, so that is no sign that it gave up. */
+  hangsUp = false
   private readonly calls = new Set<LinkCall>()
-  /** Calls that gave messages to the app, which has not called since. */
-  private readonly answered = new Set<LinkCall>()
+  /** Calls that gave messages to the app, which has not called since, and the step of their answer. */
+  private readonly answered = new Map<LinkCall, number>()
+  /** Counts calls and answers, which tells what came first. */
+  private step = 0
   /** Messages in the answer of an open or an answered call. */
   private readonly inHand = new Set<string>()
   /** Questions whose `ask` call still waits: that call takes the answer, not `inbox`. */
@@ -81,7 +91,7 @@ export class LinkSession {
       throw new OfficematesError('rate_limited', `at most ${LINK_CALLS_MAX} calls at once per connection`)
     }
     if (!this.requests.take(this.core.now())) throw tooFast()
-    const call = new LinkCall(client)
+    const call = new LinkCall(client, ++this.step)
     this.calls.add(call)
     this.lastCallAt = this.core.now()
     this.refresh()
@@ -107,7 +117,7 @@ export class LinkSession {
     if (this.core.closed) return false
     if (answered) {
       this.workingUntil = now + LINK_WORKING_MS
-      this.answered.add(call)
+      this.answered.set(call, ++this.step)
       markHanded(this.core.db, this.agentId, [...call.taken], now)
     }
     this.refresh()
@@ -116,10 +126,17 @@ export class LinkSession {
     return answered
   }
 
-  /** The app calls again and nothing went wrong with its last answers: it has read what was in them. */
-  settleAnswered(): void {
-    const read = [...this.answered].flatMap((call) => [...call.taken])
-    this.answered.clear()
+  /**
+   * The app calls again and nothing went wrong with its last answers: it has read what was in them. An answer
+   * that was written when this call had already come in is not one of them. Without `by`, all of them are.
+   */
+  settleAnswered(by?: LinkCall): void {
+    const read: string[] = []
+    for (const [call, step] of this.answered) {
+      if (by && step > by.step) continue
+      this.answered.delete(call)
+      read.push(...call.taken)
+    }
     if (read.length === 0) return
     for (const id of read) this.inHand.delete(id)
     this.core.delivery.markRead(this.agentId, read, this.core.now())
@@ -143,7 +160,7 @@ export class LinkSession {
    * offered again.
    */
   cancel(requestId: unknown, client: string): void {
-    const meant = [...this.calls, ...this.answered].filter(
+    const meant = [...this.calls, ...this.answered.keys()].filter(
       (call) => call.client === client && call.requestIds.includes(requestId),
     )
     for (const call of meant) {
