@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { InstallPlan } from '../../src/cli/self'
 import { residentSystemPrompt } from '../../src/resident/prompt'
 import { ResidentRunner } from '../../src/resident/runner'
-import { readResidentState, residentDir } from '../../src/resident/state'
+import { readResidentState, residentDir, residentFiles } from '../../src/resident/state'
 import { silentLogger } from '../../src/shared/log'
 import { FakeDaemon, removeHome, sleep, tempHome, writeDummyConfig } from '../mcp/fake-daemon'
 import { readClaudeLog } from './claude-log'
@@ -261,6 +261,17 @@ describe('resident runner (fake claude)', () => {
     await expect(s.runner().run()).rejects.toThrow(/already running \(pid \d+\)/)
     await first.stop('test')
     await running
+  })
+
+  it('starts after a power cut, when another program has the number of the old process', async () => {
+    const s = await setup()
+    const { lock } = residentFiles(residentDir(s.home, 'backend'))
+    mkdirSync(dirname(lock), { recursive: true })
+    writeFileSync(lock, JSON.stringify({ pid: process.ppid, start: 'before the power cut', ts: Date.now() }))
+    s.queue.push(batch('hello'))
+    await s.runner({ once: true }).run()
+    expect(readClaudeLog(s.log).some((r) => r.msg?.type === 'user')).toBe(true)
+    expect(existsSync(lock)).toBe(false)
   })
 
   it('restarts a crashed claude with backoff, resumes the session and redelivers the message', async () => {

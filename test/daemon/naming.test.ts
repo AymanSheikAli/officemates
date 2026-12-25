@@ -1,7 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { tableProcessSource } from '../../src/daemon/ancestry'
 import {
   type FsProbe,
   findGitRoot,
@@ -9,6 +8,7 @@ import {
   resolveAgentName,
   uniqueAgentName,
 } from '../../src/daemon/naming'
+import { tableProcessSource } from '../../src/shared/process'
 import { tempDir } from './helpers'
 import { unitCore } from './unit-core'
 

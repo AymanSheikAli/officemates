@@ -1,15 +1,15 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { listResidentStates, type ResidentState } from '../../resident/state'
+import { listResidentStates, type ResidentState, residentDir, residentFiles } from '../../resident/state'
 import { allowModeOf, loadMachineConfig, type MachineConfig, samePolicy } from '../../shared/config'
 import { errorMessage } from '../../shared/errors'
+import { lockOwner } from '../../shared/lock'
 import { homePaths, hubDataDir, officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
 import { type AgentReport, cannotBeWoken, type DaemonView, linkState, readDaemon } from '../daemon-status'
 import { type LiveHub, probeHub, startHint } from '../hub-control'
 import { type HubRunState, hubDataExists, hubLoginBase, readHubState } from '../hub-state'
 import { describeAllow, OFFICE_STRICTER, officeIsStricter, RESTART_TO_APPLY } from '../local-policy'
-import { pidAlive } from '../lock'
 import { readStopMarker, type StopMarker } from '../stop-marker'
 import { ago, out, style, table } from '../ui'
 
@@ -176,11 +176,11 @@ function printAgents(agents: AgentReport[]): void {
   }
 }
 
-function residentLine(r: ResidentState): string[] {
-  const live = r.pid !== undefined && pidAlive(r.pid)
+function residentLine(home: string, r: ResidentState): string[] {
+  const running = lockOwner(residentFiles(residentDir(home, r.name)).lock)
   return [
-    r.name,
-    live ? style.green(`running (pid ${r.pid})`) : style.dim('stopped'),
+    `  ${r.name}`,
+    running ? style.green(`running (pid ${running.pid})`) : style.dim('stopped'),
     `${r.turns} turns, $${r.costUsd.toFixed(2)}`,
     `auth: ${describeAuth(r.apiKeySource)}`,
     r.lastResultAt ? `last turn ${ago(r.lastResultAt)}` : '',
@@ -221,7 +221,7 @@ export async function run(argv: string[]): Promise<number> {
   if (s.residents.length > 0) {
     out()
     out('Residents:')
-    out(table(s.residents.map((r) => [`  ${r.name}`, ...residentLine(r).slice(1)])))
+    out(table(s.residents.map((r) => residentLine(s.home, r))))
   }
   return 0
 }

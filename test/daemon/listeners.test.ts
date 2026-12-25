@@ -1,9 +1,9 @@
 import { Socket } from 'node:net'
 import { describe, expect, it } from 'vitest'
-import { type ProcInfo, tableProcessSource } from '../../src/daemon/ancestry'
 import { createDispatch } from '../../src/daemon/dispatch'
 import { Handoff, IpcConn } from '../../src/daemon/ipc-server'
 import type { AgentRegisterParams, HookResult, ListenParams } from '../../src/shared/ipc'
+import { type ProcInfo, tableProcessSource } from '../../src/shared/process'
 import { sleep, tempDir, waitFor } from './helpers'
 import { inject, type UnitCore, unitCore } from './unit-core'
 

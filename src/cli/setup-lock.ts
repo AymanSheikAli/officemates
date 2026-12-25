@@ -1,7 +1,7 @@
 import { join } from 'node:path'
+import { acquireLock, lockOwner, tryAcquireLock } from '../shared/lock'
 import { homePaths } from '../shared/paths'
 import { waitFor } from './background'
-import { acquireLock, lockOwner, tryAcquireLock } from './lock'
 import { CliError, out, style } from './ui'
 
 // `up`, `join`, `setup` and `uninstall` look at what is there, decide, and then write several files that

@@ -5,9 +5,9 @@ import { errorMessage } from '../shared/errors'
 import type { HelloParams, HelloResult } from '../shared/ipc'
 import { IpcClient } from '../shared/ipc-client'
 import { homePaths } from '../shared/paths'
+import { pidAlive } from '../shared/process'
 import { VERSION } from '../shared/version'
 import { commandLineOf, sleep, startInBackground } from './background'
-import { pidAlive } from './lock'
 import { type LaunchSpec, selfLaunch } from './self'
 
 export type IpcClientKind = HelloParams['client']

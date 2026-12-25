@@ -1,6 +1,5 @@
 import { Socket } from 'node:net'
 import { describe, expect, it } from 'vitest'
-import { tableProcessSource } from '../../src/daemon/ancestry'
 import { exactInput } from '../../src/daemon/approval-fields'
 import {
   type ApprovalInput,
@@ -20,6 +19,7 @@ import type {
   HookResult,
   ToolResult,
 } from '../../src/shared/ipc'
+import { tableProcessSource } from '../../src/shared/process'
 import type { ApprovalRequest, PolicyBundle } from '../../src/shared/protocol'
 import { MemoryLogger, waitFor } from './helpers'
 import { inject, type UnitCore, unitAgent, unitCore } from './unit-core'

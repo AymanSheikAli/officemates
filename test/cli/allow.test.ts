@@ -10,7 +10,6 @@ import {
   OFFICE_STRICTER,
   reachableOfficeNote,
 } from '../../src/cli/local-policy'
-import { pidAlive } from '../../src/cli/lock'
 import {
   ALLOW_POLICIES,
   allowModeOf,
@@ -18,6 +17,7 @@ import {
   loadMachineConfig,
   saveMachineConfig,
 } from '../../src/shared/config'
+import { pidAlive } from '../../src/shared/process'
 import { fixtureDaemons, killFixtureDaemons, writeDummyConfig } from '../mcp/fake-daemon'
 import { cleanEnv, ROOT, runCli } from './helpers'
 

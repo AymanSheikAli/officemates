@@ -1,15 +1,4 @@
-import {
-  chmodSync,
-  closeSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
-  writeSync,
-} from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { dirname } from 'node:path'
 import { ZodError } from 'zod'
@@ -17,8 +6,8 @@ import { isOfficematesError, OfficematesError } from '../shared/errors'
 import type { HelloParams, IpcResponse } from '../shared/ipc'
 import { IpcRequestSchema } from '../shared/ipc'
 import { LIMITS } from '../shared/limits'
+import { type LockHandle, lockOwner, tryAcquireLock } from '../shared/lock'
 import type { Logger } from '../shared/log'
-import { pidAlive } from './ancestry'
 
 // NDJSON over a Unix socket: one JSON request per line, answered out of order by id. The socket lives in
 // a 0700 directory and is created 0600. One daemon per home: a lock file guards start-up and a live
@@ -117,14 +106,14 @@ function errorBody(e: unknown): { code: string; message: string } {
   return { code: 'internal', message: 'internal daemon error' }
 }
 
-/** Locks held by this process (tests run several daemons in one process, one per home). */
-const heldLocks = new Set<string>()
+/** A daemon listens long before that, so one that holds the lock for this long without listening hangs. */
+const STARTING_MS = 15_000
 
 export class IpcServer {
   private server: Server | undefined
   private readonly conns = new Set<IpcConn>()
   private seq = 0
-  private lockHeld = false
+  private lock: LockHandle | undefined
 
   constructor(private readonly opts: IpcServerOptions) {}
 
@@ -274,47 +263,20 @@ export class IpcServer {
   }
 
   private async acquireLock(): Promise<void> {
-    const file = this.opts.lockFile
-    if (heldLocks.has(file))
-      throw new OfficematesError('conflict', 'an Officemates daemon is already running')
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const fd = openSync(file, 'wx', 0o600)
-        writeSync(fd, `${process.pid}\n`)
-        closeSync(fd)
-        this.lockHeld = true
-        heldLocks.add(file)
-        return
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-      }
-      let holder = 0
-      let ageMs = Number.POSITIVE_INFINITY
-      try {
-        holder = Number.parseInt(readFileSync(file, 'utf8').trim(), 10)
-        ageMs = Date.now() - statSync(file).mtimeMs
-      } catch {}
-      if (holder > 0 && holder !== process.pid && pidAlive(holder)) {
-        if ((await probeSocket(this.opts.socketPath)) === 'live') {
-          throw new OfficematesError('conflict', `an Officemates daemon is already running (pid ${holder})`)
-        }
-        // Another daemon may be between taking the lock and listening; a lock this old is stale (pid reuse).
-        if (ageMs < 15_000) throw new OfficematesError('conflict', 'another Officemates daemon is starting')
-      }
-      try {
-        unlinkSync(file)
-      } catch {}
+    const { lockFile, socketPath } = this.opts
+    this.lock = tryAcquireLock(lockFile)
+    if (this.lock) return
+    const owner = lockOwner(lockFile)
+    if ((await probeSocket(socketPath)) === 'live') {
+      const pid = owner ? ` (pid ${owner.pid})` : ''
+      throw new OfficematesError('conflict', `an Officemates daemon is already running${pid}`)
     }
-    throw new OfficematesError('conflict', 'could not take the daemon lock')
+    this.lock = tryAcquireLock(lockFile, STARTING_MS)
+    if (!this.lock) throw new OfficematesError('conflict', 'another Officemates daemon is starting')
   }
 
   private releaseLock(): void {
-    if (!this.lockHeld) return
-    this.lockHeld = false
-    heldLocks.delete(this.opts.lockFile)
-    try {
-      if (readFileSync(this.opts.lockFile, 'utf8').trim() === String(process.pid))
-        unlinkSync(this.opts.lockFile)
-    } catch {}
+    this.lock?.release()
+    this.lock = undefined
   }
 }

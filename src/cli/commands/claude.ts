@@ -4,6 +4,7 @@ import { constants } from 'node:os'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../../shared/config'
 import { homePaths, officematesHome } from '../../shared/paths'
+import { pidAlive } from '../../shared/process'
 import {
   buildClaudeSettings,
   buildMcpConfig,
@@ -14,7 +15,6 @@ import {
 } from '../claude-config'
 import { isJoined, startDaemonDetached } from '../daemon-control'
 import { claudeBin } from '../detect'
-import { pidAlive } from '../lock'
 import { installPlan } from '../self'
 import { CliError, err, errStyle, out } from '../ui'
 

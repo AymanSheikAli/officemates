@@ -2,8 +2,8 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } 
 import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { pidAlive } from '../../src/cli/lock'
 import { homePaths } from '../../src/shared/paths'
+import { pidAlive } from '../../src/shared/process'
 import { jsonLines } from '../json-lines'
 
 // An in-process stand-in for the daemon's NDJSON IPC socket. Tests script answers per method and

@@ -1,5 +1,4 @@
 import { Socket } from 'node:net'
-import { tableProcessSource } from '../../src/daemon/ancestry'
 import {
   DaemonCore,
   type DaemonDeps,
@@ -16,6 +15,7 @@ import type { MachineConfig } from '../../src/shared/config'
 import { deviceIdFor, generateKeyPair, loadPrivateKey } from '../../src/shared/crypto'
 import { newMessageId } from '../../src/shared/ids'
 import { homePaths } from '../../src/shared/paths'
+import { tableProcessSource } from '../../src/shared/process'
 import type { Envelope, Level } from '../../src/shared/protocol'
 import { MemoryLogger, tempDir } from './helpers'
 

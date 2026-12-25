@@ -148,8 +148,6 @@ var TIMEOUTS = {
 var LISTENER_TIMEOUT_SECONDS = 604800;
 
 // src/daemon/ancestry.ts
-var LSTART = String.raw`\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}`;
-var PS_LINE = new RegExp(String.raw`^\s*(\d+)\s+(\d+)\s+(${LSTART})\s+(.*)$`);
 function printModeFromEnv(env) {
   const attended = env.CLAUDE_CODE_SESSION_ATTENDED;
   if (attended === "0") return true;

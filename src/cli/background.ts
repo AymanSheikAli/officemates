@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { acquireLock } from './lock'
+import { acquireLock } from '../shared/lock'
 import { type LaunchSpec, selfLaunch, withoutSessionEnv } from './self'
 
 // Starts this CLI again as a process of its own that survives the terminal: the daemon and the background hub.

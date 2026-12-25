@@ -3,9 +3,9 @@ import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { DEFAULTS } from '../shared/limits'
+import { pidAlive } from '../shared/process'
 import { type BackgroundResult, commandLineOf, startInBackground, waitFor } from './background'
 import { type HubRunState, hubDataExists, readHubState } from './hub-state'
-import { pidAlive } from './lock'
 import { CliError, out, style, tildify } from './ui'
 
 // The hub of this computer as a background process: whether it answers, starting it and stopping it.

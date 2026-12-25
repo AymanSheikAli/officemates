@@ -6,8 +6,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { version as VERSION } from '../../package.json'
 import { probeDaemon, readDaemonPid } from '../../src/cli/daemon-control'
 import { writeHubState } from '../../src/cli/hub-state'
-import { pidAlive } from '../../src/cli/lock'
 import { ALLOW_POLICIES } from '../../src/shared/config'
+import { pidAlive } from '../../src/shared/process'
 import { realOffices } from './real-offices'
 
 // `officemates up` and `down` with real hub and daemon processes, each test on a computer of its own.

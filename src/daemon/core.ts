@@ -22,6 +22,7 @@ import { LIMITS } from '../shared/limits'
 import type { Logger } from '../shared/log'
 import { OPERATOR_LABEL } from '../shared/operator-name'
 import type { HomePaths } from '../shared/paths'
+import { isRunning, type ProcessSource, pidAlive } from '../shared/process'
 import {
   type Activity,
   type AgentInfo,
@@ -42,14 +43,7 @@ import {
 } from '../shared/protocol'
 import { cleanLine, cleanMultiline } from '../shared/text'
 import { CHAT_VERSION, isAtLeast, VERSION } from '../shared/version'
-import {
-  findRuntime,
-  isPrintMode,
-  type ProcessSource,
-  pidAlive,
-  runtimeBehindWrapper,
-  runtimeVendor,
-} from './ancestry'
+import { findRuntime, isPrintMode, runtimeBehindWrapper, runtimeVendor } from './ancestry'
 import { type Answer, AnswerOutbox } from './answers'
 import { exactInput } from './approval-fields'
 import { ApprovalManager } from './approvals'
@@ -1391,11 +1385,8 @@ export class DaemonCore {
     return this.now() - agent.lastHookAt >= limit
   }
 
-  /** The process runs and is still the same one: a pid may have been given to another process since. */
   private runtimeAlive(pid: number, start: string | undefined): boolean {
-    if (!this.deps.pidAlive(pid)) return false
-    const now = start === undefined ? undefined : this.startOf(pid)
-    return now === undefined || now === start
+    return isRunning({ pid, start }, this.deps)
   }
 
   // ---------- outbound ----------
