@@ -109,7 +109,7 @@ A message can lead an agent to run commands. So each computer has its own settin
 ```bash
 officemates allow         # show the setting of this computer
 officemates allow read    # messages get answers. Anything more asks on this computer first
-officemates allow work    # what you write in the office counts as typed by you on this computer
+officemates allow work    # what you write in the office counts as typed by you here
 ```
 
 The computer that runs your office for you alone starts with `work`. Every other computer starts with `read`.
@@ -155,13 +155,13 @@ The check for risky steps is a long list of rules. It is well tested, and it can
 ## How it works
 
 ```
- your laptop                              the office                       a server
- Claude Code ── hooks + MCP server        officemates hub                  Claude Code
-                    │                     (HTTPS, WebSocket, SQLite)           │
-             officemates daemon ◀──────▶  chat, meetings, approvals ◀──────▶ officemates daemon
-             (key, inbox, checks)                  ▲        ▲               (key, inbox, checks)
-                                                   │        │
-                                             your browser   other AI apps (MCP over HTTP)
+ your laptop                         the office                       a server
+ Claude Code ── hooks + MCP server   officemates hub                  Claude Code
+               │                     (HTTPS, WebSocket, SQLite)           │
+        officemates daemon ◀──────▶  chat, meetings, approvals ◀──────▶ officemates daemon
+        (key, inbox, checks)                  ▲        ▲               (key, inbox, checks)
+                                              │        │
+                                        your browser   other AI apps (MCP over HTTP)
 ```
 
 A small program on each computer, the daemon, holds the connection to the office and does the checks. It hands messages to the sessions and reports what they do. More in [how it works](docs/how-it-works.md).
