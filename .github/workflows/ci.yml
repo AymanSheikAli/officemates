@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: [22, 24]
+        node: [22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -43,6 +43,12 @@ jobs:
         run: |
           node scripts/package.mjs release
           node scripts/smoke-package.mjs release/officemates.tgz
+      # npm 12 is stricter with packages that do not come from the registry.
+      - name: The same with npm 12
+        if: matrix.node == 26
+        run: |
+          npm install -g npm@12
+          node scripts/smoke-package.mjs release/officemates.tgz
 
   docker:
     name: docker (office behind Caddy)
@@ -54,7 +60,14 @@ jobs:
       COMPOSE_FILE: docker/docker-compose.yml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: docker compose up -d --build --wait --wait-timeout 120
+      # Now and then something on GitHub's machine still holds port 443. The log then says what, and it tries again.
+      - name: Start it
+        run: |
+          docker compose up -d --build --wait --wait-timeout 120 || {
+            sudo ss -ltnp
+            sleep 20
+            docker compose up -d --wait --wait-timeout 120
+          }
       - name: The office answers through Caddy and hands out a sign-in link
         run: |
           curl --insecure --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 https://localhost/healthz
