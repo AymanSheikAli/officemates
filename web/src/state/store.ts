@@ -2,10 +2,13 @@
 // it and its scene time, so the office renderer can animate events (bubbles, envelopes, walks) while the
 // panels simply re-render from state.
 
-import type { HubToUiFrame } from '../../../src/shared/protocol'
+import type { HistoryPage, HubToUiFrame } from '../../../src/shared/protocol'
+import type { ChatView } from '../chat/views'
 import {
+  addOlder,
   applyFrame,
   dismissToast,
+  dropOlder,
   initialState,
   type OfficeState,
   pushToast,
@@ -26,6 +29,11 @@ export class Store {
   private state: OfficeState = initialState()
   private readonly listeners = new Set<Listener>()
   conn: ConnState = 'connecting'
+  /**
+   * Set when the page and the office are of different releases. The page is the older one after an update while
+   * it stayed open. The office is, when a new version was installed and it still has to be started again.
+   */
+  outdated: 'page' | 'office' | null = null
 
   get(): OfficeState {
     return this.state
@@ -42,11 +50,26 @@ export class Store {
     for (const fn of [...this.listeners]) fn(this.state, event)
   }
 
-  apply(frame: HubToUiFrame, at: number, wallNow: number): void {
-    const next = applyFrame(this.state, frame, wallNow)
+  private change(next: OfficeState): void {
     if (next === this.state) return
     this.state = next
+    this.emit(null)
+  }
+
+  apply(frame: HubToUiFrame, at: number, wallNow: number): void {
+    const next = applyFrame(this.state, frame, wallNow)
+    // A result changes nothing here, but whoever sent the request is waiting for it.
+    if (next === this.state && frame.t !== 'result') return
+    this.state = next
     this.emit({ frame, at })
+  }
+
+  addOlder(view: ChatView, before: string | undefined, page: HistoryPage): void {
+    this.change(addOlder(this.state, view, before, page))
+  }
+
+  dropOlder(view: ChatView): void {
+    this.change(dropOlder(this.state, view))
   }
 
   toast(level: ToastLevel, text: string, wallNow: number): void {
@@ -55,15 +78,23 @@ export class Store {
   }
 
   dismissToast(id: number): void {
-    const next = dismissToast(this.state, id)
-    if (next === this.state) return
-    this.state = next
-    this.emit(null)
+    this.change(dismissToast(this.state, id))
   }
 
   setConn(conn: ConnState): void {
     if (conn === this.conn) return
     this.conn = conn
+    this.touch()
+  }
+
+  setOutdated(outdated: Store['outdated']): void {
+    if (outdated === this.outdated) return
+    this.outdated = outdated
+    this.touch()
+  }
+
+  /** Something beside the state changed, which is seen by whoever reads the state. */
+  private touch(): void {
     this.state = { ...this.state, rev: this.state.rev + 1 }
     this.emit(null)
   }

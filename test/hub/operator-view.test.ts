@@ -1,33 +1,22 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import WebSocket from 'ws'
 import { approvalResolution } from '../../src/hub/db'
-import { STALL_MS } from '../../src/hub/messaging'
+import { STALL_MS } from '../../src/hub/delivery'
 import { newApprovalId } from '../../src/shared/ids'
-import {
-  type AgentInfo,
-  type Approval,
-  HubToUiFrameSchema,
-  type UiDeliveryFrame,
-  UiDeliveryFrameSchema,
-  type UiMessage,
-} from '../../src/shared/protocol'
-import { FrameLog, login, startTestHub, TestDevice, type TestHub, UiClient, waitFor } from './helpers'
+import type { AgentInfo, Approval, UiMessage } from '../../src/shared/protocol'
+import { login, startTestHub, TestDevice, type TestHub, UiClient, waitFor } from './helpers'
 
-// What the operator UI gets beyond the base protocol: delivery state per message (and live updates for
-// sockets that ask), stalled-delivery toasts, the room of agent-addressed notices, per-agent token
-// counters and how each approval ended. Everything here is optional on the wire.
+// What browsers are told about the office: the delivery state of each message, stalled-delivery toasts, the
+// room of agent-addressed notices, per-agent token counters and how each approval ended.
 
 let hub: TestHub
 const devices: TestDevice[] = []
 const uis: UiClient[] = []
-const sockets: WebSocket[] = []
 
 afterEach(async () => {
   for (const u of uis.splice(0)) {
     expect(u.invalid).toEqual([])
     u.close()
   }
-  for (const ws of sockets.splice(0)) ws.close()
   for (const d of devices.splice(0)) {
     expect(d.invalidFrames).toEqual([])
     await d.disconnect()
@@ -52,29 +41,6 @@ async function ui(): Promise<UiClient> {
   uis.push(client)
   await client.wait('snapshot')
   return client
-}
-
-/** An operator socket opened with ?delivery=1, validated against both frame schemas. */
-async function deliveryWatcher(): Promise<{ log: FrameLog<UiDeliveryFrame>; invalid: string[] }> {
-  const cookie = await login(hub)
-  const ws = new WebSocket(`${hub.url.replace(/^http/, 'ws')}/ws/ui?delivery=1`, {
-    headers: { cookie },
-    origin: hub.url,
-  })
-  sockets.push(ws)
-  const log = new FrameLog<UiDeliveryFrame>()
-  const invalid: string[] = []
-  ws.on('message', (data) => {
-    const raw = JSON.parse(data.toString())
-    const parsed = HubToUiFrameSchema.or(UiDeliveryFrameSchema).safeParse(raw)
-    if (!parsed.success) invalid.push(JSON.stringify(raw).slice(0, 200))
-    else if (parsed.data.t === 'message.delivery') log.push(parsed.data)
-  })
-  await new Promise((resolve, reject) => {
-    ws.once('open', resolve)
-    ws.once('error', reject)
-  })
-  return { log, invalid }
 }
 
 const to = (agent: AgentInfo) => ({ kind: 'agent' as const, agentId: agent.agentId })
@@ -107,7 +73,6 @@ describe('delivery status', () => {
     await a.sendEnvelope(queued)
     const q = await client.wait('message', (f) => f.message.id === queued.id)
     expect(q.message.delivery).toEqual({ state: 'queued', recipients: 1, delivered: 0, acked: 0 })
-    // Plain operator sockets never see the opt-in delta frame.
     await b.connect()
     await b.waitDeliver((f) => f.envelope.id === queued.id)
     expect(snapshotMessage(queued.id)?.delivery?.state).toBe('delivered')
@@ -135,18 +100,23 @@ describe('delivery status', () => {
     expect(snapshotMessage(msg.id)?.delivery?.state).toBe('queued')
   })
 
-  it('pushes live updates to sockets opened with ?delivery=1', async () => {
+  it('pushes live updates to every browser', async () => {
     const { a, b, fe, be } = await office()
-    const watcher = await deliveryWatcher()
+    const browsers = [await ui(), await ui()]
     await b.disconnect()
     const msg = a.envelope(fe.agentId, to(be), 'ping')
     await a.sendEnvelope(msg)
     await b.connect()
-    const pushed = await watcher.log.wait((f) => f.id === msg.id && f.delivery.state === 'delivered')
-    expect(pushed.delivery).toEqual({ state: 'delivered', recipients: 1, delivered: 1, acked: 0 })
+    for (const browser of browsers) {
+      const pushed = await browser.wait('message.delivery', (f) => f.id === msg.id)
+      expect(pushed.delivery).toEqual({ state: 'delivered', recipients: 1, delivered: 1, acked: 0 })
+      // Only the operator's own messages list who has them.
+      expect(pushed.recipients).toBeUndefined()
+    }
     b.ack([msg.id])
-    await watcher.log.wait((f) => f.id === msg.id && f.delivery.state === 'acked')
-    expect(watcher.invalid).toEqual([])
+    for (const browser of browsers) {
+      await browser.wait('message.delivery', (f) => f.id === msg.id && f.delivery.state === 'acked')
+    }
   })
 })
 
@@ -158,10 +128,10 @@ describe('stalled deliveries', () => {
     const msg = a.envelope(fe.agentId, to(be), 'are you there?')
     await a.sendEnvelope(msg)
 
-    hub.core.messaging.checkStalled(Date.now() + STALL_MS - 5_000)
+    hub.core.delivery.checkStalled(Date.now() + STALL_MS - 5_000)
     expect(client.frames.find((f) => f.t === 'toast' && f.text.includes('Undelivered'))).toBeUndefined()
 
-    hub.core.messaging.checkStalled(Date.now() + STALL_MS + 1_000)
+    hub.core.delivery.checkStalled(Date.now() + STALL_MS + 1_000)
     const toast = await client.wait('toast', (f) => f.text.includes('Undelivered'))
     expect(toast.level).toBe('warn')
     expect(toast.text).toBe(
@@ -170,7 +140,7 @@ describe('stalled deliveries', () => {
     expect(snapshotMessage(msg.id)?.delivery).toMatchObject({ state: 'queued', stalled: true })
 
     client.frames.clear()
-    hub.core.messaging.checkStalled(Date.now() + 2 * STALL_MS)
+    hub.core.delivery.checkStalled(Date.now() + 2 * STALL_MS)
     await new Promise((r) => setTimeout(r, 100))
     expect(client.frames.find((f) => f.t === 'toast')).toBeUndefined()
 
@@ -188,7 +158,7 @@ describe('stalled deliveries', () => {
     const msg = a.envelope(fe.agentId, to(be), 'please review')
     await a.sendEnvelope(msg)
     await b.waitDeliver((f) => f.envelope.id === msg.id)
-    hub.core.messaging.checkStalled(Date.now() + STALL_MS + 1_000)
+    hub.core.delivery.checkStalled(Date.now() + STALL_MS + 1_000)
     const toast = await client.wait('toast', (f) => f.text.includes('Undelivered'))
     expect(toast.text).toContain('1 message to backend@frankfurt-api (not picked up yet)')
   })
@@ -199,7 +169,7 @@ describe('stalled deliveries', () => {
     hub.core.policy.setPaused(true, Date.now())
     const msg = a.envelope(fe.agentId, to(be), 'held back')
     await a.sendEnvelope(msg)
-    hub.core.messaging.checkStalled(Date.now() + STALL_MS + 1_000)
+    hub.core.delivery.checkStalled(Date.now() + STALL_MS + 1_000)
     await new Promise((r) => setTimeout(r, 100))
     expect(client.frames.find((f) => f.t === 'toast' && f.text.includes('Undelivered'))).toBeUndefined()
     expect(snapshotMessage(msg.id)?.delivery?.stalled).toBeUndefined()
@@ -269,13 +239,17 @@ describe('per-agent usage', () => {
 })
 
 describe('approval resolutions', () => {
-  async function request(dev: TestDevice, agent: AgentInfo, kind: 'blocking' | 'terminal' = 'blocking') {
+  async function request(
+    dev: TestDevice,
+    agent: AgentInfo,
+    kind: 'blocking' | 'terminal' | 'in window' = 'blocking',
+  ) {
     const res = await dev.request<{ approval: Approval }>({
       t: 'approval.request',
       approval: {
         approvalId: newApprovalId(),
         agentId: agent.agentId,
-        kind,
+        ...(kind === 'in window' ? { kind: 'blocking', inWindow: true } : { kind }),
         tool: 'Bash',
         summary: 'rm -rf build',
         detail: 'rm -rf build',
@@ -305,6 +279,10 @@ describe('approval resolutions', () => {
     b.send({ t: 'approval.cancel', approvalId: terminal.approvalId })
     expect((await settled(terminal.approvalId)).approval.resolution).toBe('answered in terminal')
 
+    const inWindow = await request(b, be, 'in window')
+    b.send({ t: 'approval.cancel', approvalId: inWindow.approvalId })
+    expect((await settled(inWindow.approvalId)).approval.resolution).toBe('answered in terminal')
+
     const withdrawn = await request(b, be)
     b.send({ t: 'approval.cancel', approvalId: withdrawn.approvalId })
     expect((await settled(withdrawn.approvalId)).approval.resolution).toBe('withdrawn by agent')
@@ -323,9 +301,41 @@ describe('approval resolutions', () => {
       'allowed by operator',
       'denied by operator',
       'answered in terminal',
+      'answered in terminal',
       'withdrawn by agent',
       'expired',
       'machine revoked',
+    ])
+  })
+
+  it('takes the word of a machine that comes back for what still waits there', async () => {
+    const { a, b, fe, be } = await office()
+    const [kept, lost, elsewhere] = [
+      await request(b, be, 'in window'),
+      await request(b, be, 'in window'),
+      await request(a, fe),
+    ]
+    const status = (x: Approval) => hub.core.db.getApproval(x.approvalId)?.status
+    b.send({ t: 'approval.waiting', ids: [kept.approvalId, elsewhere.approvalId] })
+    await waitFor(() => status(lost) === 'cancelled', 4000, 'the lost one to end')
+    expect(hub.core.db.getApproval(lost.approvalId)?.resolution).toBe('withdrawn by agent')
+    expect(status(kept)).toBe('pending')
+    expect(status(elsewhere)).toBe('pending')
+  })
+
+  it('repeats a decision to a machine that was away for hours, if it still waits for it', async () => {
+    const { b, be } = await office()
+    const [waits, over] = [await request(b, be, 'in window'), await request(b, be, 'in window')]
+    await b.disconnect()
+    const hoursAgo = Date.now() - 5 * 60 * 60_000
+    for (const x of [waits, over]) hub.core.approvals.decide(x.approvalId, 'allow', hoursAgo)
+    const seen = b.frames.items.length
+    await b.connect()
+    b.send({ t: 'approval.waiting', ids: [waits.approvalId] })
+    await b.frames.wait((f) => f.t === 'approval.decision' && f.approvalId === waits.approvalId)
+    const decisions = b.frames.items.slice(seen).filter((f) => f.t === 'approval.decision')
+    expect(decisions).toEqual([
+      expect.objectContaining({ approvalId: waits.approvalId, decision: 'allow', by: expect.any(String) }),
     ])
   })
 

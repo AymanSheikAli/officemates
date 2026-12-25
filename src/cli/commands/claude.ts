@@ -16,7 +16,7 @@ import { isJoined, startDaemonDetached } from '../daemon-control'
 import { claudeBin } from '../detect'
 import { pidAlive } from '../lock'
 import { installPlan } from '../self'
-import { CliError, err, out, style } from '../ui'
+import { CliError, err, errStyle, out } from '../ui'
 
 const HELP = `Usage: officemates claude [claude arguments...]
 
@@ -63,17 +63,17 @@ export async function run(argv: string[]): Promise<number> {
 
   if (!isJoined(home)) {
     err(
-      style.yellow(
-        'This machine has not joined an Officemates hub yet, so there are no colleagues to talk to.\n' +
-          'Join with: officemates join <hub-url> <invite-code>',
+      errStyle.yellow(
+        'This computer has not joined an office yet, so there is nobody to talk to.\n' +
+          'Join with: officemates join <address> <code>',
       ),
     )
   } else {
     try {
       await startDaemonDetached(home, { timeoutMs: 10_000 })
     } catch (e) {
-      err(style.yellow(`Officemates daemon did not start: ${e instanceof Error ? e.message : String(e)}`))
-      err(style.yellow('Claude Code starts anyway; run `officemates doctor` to see what is wrong.'))
+      err(errStyle.yellow(`Officemates daemon did not start: ${e instanceof Error ? e.message : String(e)}`))
+      err(errStyle.yellow('Claude Code starts anyway; run `officemates doctor` to see what is wrong.'))
     }
   }
 

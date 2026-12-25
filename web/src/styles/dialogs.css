@@ -1,0 +1,423 @@
+.dialog {
+  width: min(560px, calc(100vw - 24px));
+  max-width: none;
+  max-height: min(860px, calc(100dvh - 24px));
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--bg);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+
+  &.wide {
+    width: min(860px, calc(100vw - 24px));
+  }
+
+  &[open] {
+    display: flex;
+    animation: rise 0.16s ease;
+  }
+
+  &::backdrop {
+    background: var(--scrim);
+  }
+
+  .dialog-box {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+
+    > header {
+      display: flex;
+      flex: none;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 14px 6px 24px;
+
+      h2 {
+        min-width: 0;
+        overflow: hidden;
+        font-size: 19px;
+        text-overflow: ellipsis;
+      }
+    }
+  }
+
+  .toasts {
+    flex: none;
+    padding: 6px 24px 0;
+  }
+
+  .dialog-body {
+    display: grid;
+    gap: 18px;
+    padding: 10px 24px 24px;
+    overflow-y: auto;
+  }
+}
+
+.form {
+  display: grid;
+  gap: 18px;
+
+  > .btn {
+    justify-self: start;
+  }
+}
+
+/* ---------- connecting ---------- */
+
+.ways {
+  display: grid;
+  gap: 10px;
+}
+
+.way {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+
+  &:hover {
+    border-color: var(--accent);
+  }
+
+  > span {
+    flex: 1;
+  }
+
+  b,
+  .help {
+    display: block;
+  }
+
+  b {
+    margin-bottom: 2px;
+    font-size: 16px;
+    font-weight: 650;
+  }
+
+  .icon:first-child {
+    width: 28px;
+    height: 28px;
+    color: var(--accent);
+  }
+
+  .icon:last-child {
+    color: var(--muted);
+  }
+}
+
+.other-way {
+  font-size: 14px;
+}
+
+.steps {
+  counter-reset: step;
+
+  > li {
+    position: relative;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 14px;
+    padding-bottom: 20px;
+    counter-increment: step;
+
+    &:last-child {
+      padding-bottom: 0;
+    }
+
+    &:not(:last-child)::before {
+      position: absolute;
+      top: 32px;
+      bottom: 4px;
+      left: 13px;
+      width: 2px;
+      border-radius: 1px;
+      background: var(--line);
+      content: "";
+    }
+
+    > div {
+      display: grid;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    > div > .btn {
+      justify-self: start;
+    }
+  }
+
+  h3 {
+    padding-top: 2px;
+    font-size: 16px;
+  }
+
+  .mark {
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: var(--hover);
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 650;
+
+    .icon {
+      width: 16px;
+      height: 16px;
+    }
+
+    &:empty::before {
+      content: counter(step);
+    }
+  }
+
+  .now .mark {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .done .mark {
+    background: var(--ok);
+    color: var(--on-ok);
+  }
+
+  :is(.later, .done) h3 {
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  form {
+    display: grid;
+    gap: 16px;
+
+    > .btn {
+      justify-self: start;
+    }
+  }
+}
+
+.listening {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.pulse {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin: 0 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.6s ease-out infinite;
+}
+
+@keyframes pulse {
+  from {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+
+  to {
+    box-shadow: 0 0 0 10px transparent;
+  }
+}
+
+.apps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+
+  label {
+    position: relative;
+    padding: 7px 14px;
+    border: 1px solid var(--edge);
+    border-radius: 18px;
+    background: var(--card);
+    font-size: 14px;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--hover);
+    }
+
+    &.on {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--on-accent);
+      font-weight: 600;
+    }
+
+    &:has(:focus-visible) {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  }
+
+  input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.let-in {
+  display: grid;
+  gap: 12px;
+}
+
+.fingerprint {
+  padding: 10px 14px;
+  border: 1px dashed var(--edge);
+  border-radius: 10px;
+  background: var(--code);
+  font-family: var(--mono);
+  font-size: 17px;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* ---------- one agent ---------- */
+
+.agent-card {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+}
+
+.facts {
+  display: grid;
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+
+  > div {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  dt {
+    color: var(--muted);
+  }
+
+  dd {
+    overflow-wrap: anywhere;
+  }
+}
+
+.rename {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 8px;
+  align-items: end;
+
+  > p {
+    grid-column: 1 / -1;
+  }
+
+  .btn {
+    min-height: 38px;
+  }
+}
+
+.confirm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+}
+
+/* ---------- a new meeting ---------- */
+
+.pick {
+  display: grid;
+  gap: 4px;
+  max-height: 264px;
+  overflow-y: auto;
+
+  label {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 40px;
+    padding: 4px 12px;
+    border-radius: 9px;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--hover);
+    }
+
+    &.on {
+      background: var(--accent-soft);
+    }
+  }
+
+  b {
+    font-weight: 600;
+  }
+
+  input[type="checkbox"] {
+    margin: 0;
+  }
+}
+
+/* ---------- a file ---------- */
+
+.file-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 13px;
+
+  p {
+    flex: 1;
+    min-width: 160px;
+  }
+
+  select {
+    width: auto;
+    min-height: 30px;
+    padding: 2px 8px;
+    font-size: 13px;
+  }
+}
+
+.file-text {
+  max-height: 62vh;
+  padding: 16px 18px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+pre.file-text {
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+  white-space: pre-wrap;
+}

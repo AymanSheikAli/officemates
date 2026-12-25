@@ -1,209 +1,137 @@
 /// <reference lib="dom" />
-import { join } from 'node:path'
 import { expect, type Page, test } from '@playwright/test'
-import { CROWD, CROWD_RESTORE } from '../web/src/dev/fixture'
-import { SHOTS, startUiHub, type UiHub, waitReady, watchConsole } from './hub'
+import { expectSmooth, openDemo, startUiHub, type UiHub, watchConsole } from './hub'
 
-// A busy hub (?fixture=crowd): 8 machines, 30 agents, 5 meetings for 4 rooms, three blocking approvals at
-// once (one a seven-line restore script), an agent waiting for input and a prompt in an agent's terminal.
+// A busy office: 8 computers, 30 agents, 5 meetings, days of messages, and three decisions at once. One of
+// them is a long script, and one was cut on its way.
 
 let hub: UiHub
-/** Cards on screen (a replaced card fades out for a moment and is not counted). */
-const LIVE_CARD = '.card-layer .ocard-pos:not(.ocard-leave) .ocard'
 
 test.beforeAll(async () => {
   hub = await startUiHub()
 })
-
 test.afterAll(async () => {
   await hub?.close()
 })
 
-interface Box {
-  x: number
-  y: number
-  w: number
-  h: number
-}
-
-const meets = (a: Box, b: Box) =>
-  a.x < b.x + b.w - 1 && b.x < a.x + a.w - 1 && a.y < b.y + b.h - 1 && b.y < a.y + a.h - 1
-
-async function cardBoxes(page: Page): Promise<(Box & { name: string; quiet: boolean })[]> {
-  return page.locator('.card-layer .ocard-pos:not(.ocard-leave) .ocard').evaluateAll((els) =>
-    els.map((el) => {
-      const r = el.getBoundingClientRect()
-      return {
-        x: r.x,
-        y: r.y,
-        w: r.width,
-        h: r.height,
-        name: el.querySelector('.ocard-name')?.textContent ?? '',
-        quiet: (el as HTMLElement).dataset.quiet !== undefined,
-      }
-    }),
-  )
-}
-
-/** Records the canvas position of every agent name drawn in a name tag. */
-async function hookNames(page: Page): Promise<void> {
+/** Where every name in the office is written: its box on the canvas in CSS pixels. */
+async function recordNames(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    const w = window as unknown as { __names: { s: string; x: number; y: number }[] }
+    const w = window as unknown as { __names: { s: string; x: number; y: number; w: number; a: number }[] }
     w.__names = []
-    const orig = CanvasRenderingContext2D.prototype.fillText
-    CanvasRenderingContext2D.prototype.fillText = function (s: string, x: number, y: number, mw?: number) {
-      if (this.font.startsWith('760')) {
+    const draw = CanvasRenderingContext2D.prototype.fillText
+    CanvasRenderingContext2D.prototype.fillText = function (s: string, x: number, y: number, max?: number) {
+      if (this.font.startsWith('650')) {
         const m = this.getTransform()
-        const d = window.devicePixelRatio || 1
-        w.__names.push({ s, x: (m.a * x + m.c * y + m.e) / d, y: (m.b * x + m.d * y + m.f) / d })
+        const d = devicePixelRatio
+        w.__names.push({
+          s,
+          x: (m.a * x + m.e) / d,
+          y: (m.d * y + m.f) / d,
+          w: (m.a * this.measureText(s).width) / d,
+          a: this.globalAlpha,
+        })
       }
-      return mw === undefined ? orig.call(this, s, x, y) : orig.call(this, s, x, y, mw)
+      return max === undefined ? draw.call(this, s, x, y) : draw.call(this, s, x, y, max)
     }
   })
 }
 
-test('crowd: approval cards never overlap, a long command must be expanded before Allow', async ({
-  page,
-}) => {
+/** The names of one frame, without those that are fading in or out. */
+const names = (page: Page, t: number): Promise<{ s: string; x: number; y: number; w: number }[]> =>
+  page.evaluate((to) => {
+    const w = window as unknown as { __names: { s: string; x: number; y: number; w: number; a: number }[] }
+    w.__names = []
+    window.__officemates?.setTime(to)
+    return w.__names.filter((n) => n.a > 0.99)
+  }, t)
+
+test('names in the office never cover each other, from far and from near', async ({ page }) => {
   const problems = watchConsole(page)
-  await hookNames(page)
-  await page.goto(`${hub.url}/?fixture=crowd&t=20&theme=day&paused=1&panel=0`)
-  await waitReady(page)
-  await page.waitForTimeout(600)
-  await page.screenshot({ path: join(SHOTS, 'crowd-approvals.png') })
-
-  // Three decisions plus a quiet terminal prompt: no card covers another (or its buttons).
-  const boxes = await cardBoxes(page)
-  expect(
-    boxes.filter((b) => !b.quiet).length + (await page.locator('.ocard-nav:visible').count()),
-  ).toBeGreaterThanOrEqual(1)
-  for (let i = 0; i < boxes.length; i++)
-    for (let j = i + 1; j < boxes.length; j++)
-      expect(meets(boxes[i] as Box, boxes[j] as Box), `${boxes[i]?.name} / ${boxes[j]?.name}`).toBe(false)
-
-  // A two-line command shows both lines (the old card showed only the first, next to a live Allow).
-  const two = page.locator(LIVE_CARD, {
-    has: page.locator('.ocard-name', { hasText: 'cache-warmer' }),
-  })
-  await expect(two.locator('.ocard-cmd .ln')).toHaveCount(2)
-  await expect(two.locator('.ocard-cmd')).toContainText('rm -rf /var/lib/postgresql/data/*')
-  await expect(two.getByRole('button', { name: /^Allow/ })).toBeEnabled()
-
-  // The seven-line script: every line is on the card, the band says how long it is, Allow waits.
-  const card = page.locator(LIVE_CARD, {
-    has: page.locator('.ocard-name', { hasText: 'db-migrator' }),
-  })
-  await expect(card).toBeVisible()
-  await expect(card.locator('.ocard-cmd .ln')).toHaveCount(7)
-  await expect(card.locator('.ocard-lines')).toHaveText('7 lines')
-  const allow = card.getByRole('button', { name: /^Allow/ })
-  const deny = card.getByRole('button', { name: /^Deny/ })
-  await expect(allow).toBeDisabled()
-  await expect(deny).toBeEnabled()
-  const more = card.getByRole('button', { name: /^\+\d+ more lines?$/ })
-  await expect(more).toBeVisible()
-  await more.click()
-  // (expanded, the tall card may no longer fit next to the others: then all three share one queue card)
-  await expect(allow).toBeEnabled()
-  await expect(card.locator('.ocard-lines')).toBeHidden()
-  for (const line of CROWD_RESTORE.split('\n'))
-    await expect(card.locator('.ocard-cmd')).toContainText(line.trim())
-  await page.screenshot({ path: join(SHOTS, 'crowd-approval-expanded.png') })
-
-  // Nothing to decide on a terminal prompt or a wait: quiet cards, below the others, no buttons.
-  const quiet = page.locator(`${LIVE_CARD}[data-quiet]`)
-  if ((await quiet.count()) > 0) {
-    await expect(quiet.first().locator('.ocard-actions')).toBeHidden()
-    const z = await quiet.first().evaluate((el) => getComputedStyle(el.parentElement as HTMLElement).zIndex)
-    expect(Number(z)).toBeLessThan(3)
+  await recordNames(page)
+  await openDemo(page, hub, { scenario: 'crowd', t: 20 })
+  const zoom = page.getByRole('button', { name: 'Zoom in' })
+  const counts: number[] = []
+  for (let step = 0; step < 4; step++) {
+    if (step > 0) await zoom.click()
+    await page.waitForTimeout(700)
+    const seen = await names(page, 20.1 + step * 2)
+    counts.push(seen.length)
+    for (const [i, a] of seen.entries())
+      for (const b of seen.slice(i + 1)) {
+        const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || Math.abs(a.y - b.y) >= 12
+        expect(apart, `"${a.s}" covers "${b.s}"`).toBe(true)
+      }
   }
+  // From far only what matters is named; coming closer names more of the agents in view.
+  expect(Math.max(...counts)).toBeGreaterThan(8)
+  await expectSmooth(page)
+  expect(problems).toEqual([])
+})
 
-  // Name tags never sit under the HUD, the toolbar, the legend or a toast (checked on a fresh frame).
-  const agentNames = new Set(CROWD.flatMap((m) => m.agents))
-  const names = (
-    await page.evaluate(() => {
-      const w = window as unknown as { __names: { s: string; x: number; y: number }[] }
-      w.__names = []
-      window.__officemates?.setTime(20.05)
-      return w.__names
+test('every meeting that fits gets its own room', async ({ page }) => {
+  await openDemo(page, hub, { scenario: 'crowd', t: 14 })
+  const layout = await page.evaluate(() => window.__officemates?.layout())
+  expect(layout?.pods).toHaveLength(8)
+  expect(layout?.rooms).toBe(4)
+  expect(layout?.meetingsInRooms).toBe(4)
+})
+
+test('all decisions stand in one list, and a command that was cut can only be denied', async ({ page }) => {
+  await openDemo(page, hub, { scenario: 'crowd', t: 20 })
+  await page.getByRole('link', { name: /^Needs you/ }).click()
+  const cards = page.getByRole('main').getByRole('region', { name: /^Approval needed/ })
+  await expect(cards).toHaveCount(4)
+  const cut = cards.filter({ hasText: 'cache-warmer' })
+  await expect(cut).toContainText('Only the first 52 of 18,052 characters are shown.')
+  await expect(cut.getByRole('button', { name: 'Deny' })).toBeEnabled()
+  await expect(cut.getByRole('button', { name: 'Allow once' })).toHaveCount(0)
+  const elsewhere = cards.filter({ hasText: 'prototype' })
+  await expect(elsewhere).toContainText('It asks in its own window on design-ipad. Answer it there.')
+  await expect(elsewhere.getByRole('button')).toHaveCount(0)
+  await cards.filter({ hasText: 'flaky-test-hunter' }).getByRole('button', { name: 'Deny' }).click()
+  await expect(cards).toHaveCount(3)
+})
+
+test.describe('on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+
+  test('a long command has to be read to its end before it can be allowed', async ({ page }) => {
+    await openDemo(page, hub, { scenario: 'crowd', t: 20 })
+    const card = page.locator('.pinned').getByRole('region', { name: /^Approval needed/ })
+    await expect(card).toContainText('db-migrator')
+    const allow = card.getByRole('button', { name: 'Allow once' })
+    await expect(card).toContainText('Scroll the text to its end to allow this.')
+    await expect(card.getByRole('button', { name: 'Deny' })).toBeEnabled()
+    await expect(allow).toBeDisabled()
+    await card.locator('.exact').evaluate((el) => el.scrollTo(0, el.scrollHeight))
+    await expect(allow).toBeEnabled()
+    await expect(card).not.toContainText('Scroll the text')
+    // Once read it stays read.
+    await card.locator('.exact').evaluate((el) => el.scrollTo(0, 0))
+    await expect(allow).toBeEnabled()
+  })
+})
+
+test('older messages load while scrolling up, and what is on screen stays where it is', async ({ page }) => {
+  await openDemo(page, hub, { scenario: 'crowd', t: 10 })
+  const stream = page.getByRole('region', { name: 'Messages' })
+  const messages = stream.locator('.msg')
+  await expect(messages.last()).toBeInViewport()
+  const before = await messages.count()
+  let moved = 0
+  for (let i = 0; i < 6; i++) {
+    const first = await stream.evaluate((el) => {
+      el.scrollTop = 0
+      const row = el.querySelector('.msg') as HTMLElement
+      return { id: row.id, top: row.getBoundingClientRect().top }
     })
-  ).filter((n) => agentNames.has(n.s))
-  const chrome = await page.locator('[data-chrome]').evaluateAll((els) =>
-    els.map((el) => {
-      const r = el.getBoundingClientRect()
-      return { x: r.x, y: r.y, w: r.width, h: r.height }
-    }),
-  )
-  expect(names.length).toBeGreaterThan(10)
-  for (const n of names)
-    for (const c of chrome)
-      expect(
-        meets({ x: n.x, y: n.y - 4, w: 8, h: 8 }, c),
-        `${n.s} at ${n.x.toFixed(0)},${n.y.toFixed(0)}`,
-      ).toBe(false)
-
-  // Review opens the Approvals tab with every request in full.
-  await card.getByRole('button', { name: 'Review' }).click()
-  await expect(page.getByRole('tab', { name: /^Approvals/ })).toHaveAttribute('aria-selected', 'true')
-  await expect(page.locator('.panel-body')).toContainText('pg_basebackup')
-  const ms = await page.evaluate(() => window.__officemates?.frameMs() ?? 99)
-  console.log(`crowd office: ${ms.toFixed(2)} ms per frame`)
-  expect(ms).toBeLessThan(30)
-  expect(problems).toEqual([])
-})
-
-test('crowd: the meeting without a room shows a huddle badge linking its members', async ({ page }) => {
-  await page.addInitScript(() => {
-    const w = window as unknown as { __texts: string[] }
-    w.__texts = []
-    const orig = CanvasRenderingContext2D.prototype.fillText
-    CanvasRenderingContext2D.prototype.fillText = function (s: string, x: number, y: number, mw?: number) {
-      w.__texts.push(s)
-      return mw === undefined ? orig.call(this, s, x, y) : orig.call(this, s, x, y, mw)
-    }
-  })
-  await page.goto(`${hub.url}/?fixture=crowd&t=14&theme=day&paused=1&panel=0`)
-  await waitReady(page)
-  await page.waitForTimeout(400)
-  const info = await page.evaluate(() => window.__officemates?.layout())
-  expect(info?.rooms).toBe(4)
-  expect(info?.meetingsInRooms).toBe(4)
-  const texts = await page.evaluate(() => {
-    const w = window as unknown as { __texts: string[] }
-    w.__texts = []
-    window.__officemates?.setTime(14.05)
-    return w.__texts
-  })
-  expect(texts).toContain('Bot traffic')
-  expect(texts.some((t) => t.startsWith('huddle'))).toBe(true)
-  await page.screenshot({ path: join(SHOTS, 'crowd-meetings.png') })
-})
-
-test('crowd on a phone: decisions dock under the HUD as one queue card', async ({ browser }) => {
-  const ctx = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    deviceScaleFactor: 2,
-    isMobile: true,
-    hasTouch: true,
-  })
-  const page = await ctx.newPage()
-  const problems = watchConsole(page)
-  await page.goto(`${hub.url}/?fixture=crowd&t=20&theme=day&paused=1`)
-  await waitReady(page)
-  await page.waitForTimeout(600)
-  const docked = page.locator('.card-layer .ocard-pos.docked .ocard')
-  await expect(docked).toHaveCount(1)
-  await expect(docked.locator('.ocard-title')).toHaveText(/3 approvals waiting/i)
-  await expect(docked.locator('.ocard-pos-n')).toHaveText('1/3')
-  const hud = await page.locator('.hud .stats').boundingBox()
-  const box = await docked.boundingBox()
-  expect(box?.y ?? 0).toBeGreaterThanOrEqual((hud?.y ?? 0) + (hud?.height ?? 0) - 1)
-  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(390)
-  await page.screenshot({ path: join(SHOTS, 'crowd-phone-queue.png') })
-  const first = await docked.locator('.ocard-name').textContent()
-  await docked.getByRole('button', { name: 'Next approval' }).click()
-  await expect(docked.locator('.ocard-pos-n')).toHaveText('2/3')
-  await expect(docked.locator('.ocard-name')).not.toHaveText(first ?? '')
-  await ctx.close()
-  expect(problems).toEqual([])
+    await page.waitForTimeout(250)
+    const top = await page.locator(`#${first.id}`).evaluate((el) => el.getBoundingClientRect().top)
+    moved = Math.max(moved, Math.abs(top - first.top))
+  }
+  expect(await messages.count()).toBeGreaterThan(before + 100)
+  expect(moved).toBeLessThan(2)
+  await page.getByRole('button', { name: 'Latest' }).click()
+  await expect(messages.last()).toBeInViewport()
 })

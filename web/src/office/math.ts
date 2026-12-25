@@ -15,7 +15,7 @@ export const easeInOut = (t: number): number => {
   const u = clamp(t, 0, 1)
   return u < 0.5 ? 4 * u * u * u : 1 - (-2 * u + 2) ** 3 / 2
 }
-/** Overshoots a little before settling: the pop used for bubbles, chips and cards. */
+/** Overshoots a little before settling: things that pop up. */
 export const easeBack = (t: number): number => {
   const u = clamp(t, 0, 1)
   const c = 1.8
@@ -57,5 +57,3 @@ export function hashString(s: string): number {
 }
 
 export type Vec2 = readonly [number, number]
-
-export const dist2 = (a: Vec2, b: Vec2): number => Math.hypot(b[0] - a[0], b[1] - a[1])

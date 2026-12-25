@@ -7,6 +7,8 @@ import { newApprovalId } from '../../src/shared/ids'
 import {
   type AgentInfo,
   type Approval,
+  type ApprovalField,
+  type ApprovalRequest,
   type ArtifactMeta,
   artifactSigningPayload,
   type Meeting,
@@ -81,7 +83,7 @@ describe('meeting lifecycle', () => {
     await b.frames.wait((f) => f.t === 'meeting.update' && f.meeting.meetingId === meeting.meetingId)
     const invite = await b.waitDeliver((f) => f.envelope.type === 'system')
     expect(invite.envelope.text).toBe(
-      `frontend@macbook-pro invited you to meeting 'Orders API' (${meeting.meetingId}). Join with join_meeting or just reply in it.\nAgenda (written by frontend@macbook-pro): Agree on GET /orders/:id`,
+      `frontend@macbook-pro invited you to meeting 'Orders API' (${meeting.meetingId}). You are in it already. To speak in it, use the send tool with ${meeting.meetingId} as the target.\nAgenda (written by frontend@macbook-pro): Agree on GET /orders/:id`,
     )
     expect(invite.envelope.to).toEqual({ kind: 'agent', agentId: be.agentId })
     expect(invite.envelope.from).toEqual({ kind: 'system' })
@@ -430,7 +432,8 @@ describe('approvals', () => {
     const approval = await requestApproval(b, be)
     expect(approval).toMatchObject({ status: 'pending', deviceId: b.deviceId })
     await client.wait('approval.update', (f) => f.approval.approvalId === approval.approvalId)
-    await client.wait('toast', (f) => f.text.includes('asks for approval'))
+    // The page shows the card itself.
+    expect(client.frames.items.some((f) => f.t === 'toast')).toBe(false)
 
     client.send({ t: 'approval.decide', approvalId: approval.approvalId, decision: 'allow' })
     const decision = await b.frames.wait((f) => f.t === 'approval.decision')
@@ -492,6 +495,86 @@ describe('approvals', () => {
     const clamped = await b.request<{ approval: Approval }>({ t: 'approval.request', approval: far })
     expect(clamped.approval.expiresAt).toBeLessThanOrEqual(Date.now() + 24 * 60 * 60_000)
     expect(a.frames.items.some((f) => f.t === 'approval.decision')).toBe(false)
+  })
+
+  const field = (name: string, value: string, extra: Partial<ApprovalField> = {}): ApprovalField => ({
+    name,
+    value,
+    length: value.length,
+    truncated: false,
+    redacted: false,
+    ...extra,
+  })
+  const request = (agent: AgentInfo, extra: Partial<ApprovalRequest>) => ({
+    t: 'approval.request' as const,
+    approval: {
+      approvalId: newApprovalId(),
+      agentId: agent.agentId,
+      kind: 'blocking' as const,
+      tool: 'Bash',
+      summary: 'Run a script',
+      detail: '',
+      reasons: ['runs a script'],
+      expiresAt: Date.now() + 60_000,
+      ...extra,
+    },
+  })
+
+  it('hands the exact fields of a request to the page, and keeps a short copy once it is settled', async () => {
+    const { b, be } = await office()
+    const client = await ui()
+    const script = `set -e\n${'echo line\n'.repeat(900)}`
+    const sent = request(be, {
+      fields: [field('command', script), field('description', 'Prepare the server')],
+      complete: true,
+      inputSha256: sha256Hex(script),
+      triggeredByLabel: 'frontend@laptop',
+    })
+    await b.request(sent)
+    const { approvalId } = sent.approval
+    const shown = await client.wait('approval.update', (f) => f.approval.approvalId === approvalId)
+    expect(shown.approval).toMatchObject(sent.approval)
+    const fields = async () => {
+      const snap = await (await ui()).wait('snapshot')
+      return snap.approvals.find((a) => a.approvalId === approvalId)?.fields
+    }
+    expect(await fields()).toEqual(sent.approval.fields)
+
+    client.send({ t: 'approval.decide', approvalId, decision: 'allow' })
+    await client.wait('approval.update', (f) => f.approval.status === 'allowed')
+    expect(await fields()).toEqual([
+      field('command', script.slice(0, 2000), { length: script.length, truncated: true }),
+      field('description', 'Prepare the server'),
+    ])
+    const decided = hub.core.db.listAudit(50).find((r) => r.action === 'approval.decide')
+    expect(decided?.detail).toMatchObject({ inputSha256: sha256Hex(script) })
+  })
+
+  it('never allows a request that the office does not have completely', async () => {
+    const { b, be } = await office()
+    const client = await ui()
+    const parts: Partial<ApprovalRequest>[] = [
+      { fields: [field('command', 'rm -rf bui', { length: 5000, truncated: true })], complete: false },
+      { fields: [field('command', 'curl -H [REDACTED:token]', { redacted: true })], complete: false },
+      // Fields were left out.
+      { fields: [field('description', 'Clean up')], complete: false },
+      // What machines before 0.2 send: JSON that was cut, or with a secret taken out.
+      { detail: `{"command": "${'x'.repeat(4000)}`.slice(0, 4000) },
+      { detail: '{"command": "curl -H [REDACTED:token]"}' },
+    ]
+    for (const part of parts) {
+      const sent = request(be, part)
+      await b.request(sent)
+      const { approvalId } = sent.approval
+      client.frames.clear()
+      client.send({ t: 'approval.decide', approvalId, decision: 'allow' })
+      await client.wait('toast', (f) => f.level === 'error' && f.text.includes('does not have all of this'))
+      expect(hub.core.db.getApproval(approvalId)?.status).toBe('pending')
+      client.send({ t: 'approval.decide', approvalId, decision: 'deny' })
+      await client.wait('approval.update', (f) => f.approval.status === 'denied')
+    }
+    const long = request(be, { fields: Array.from({ length: 5 }, () => field('text', 'x'.repeat(15_000))) })
+    expect((await failure(b.request(long))).code).toBe('too_large')
   })
 
   it('leaves terminal approvals to the terminal', async () => {

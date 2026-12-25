@@ -70,7 +70,7 @@ function hookOutput(stdout: string): {
 async function joinMachine(name: string, agentName: string, role: string): Promise<Machine> {
   const home = join(root, `${name}-home`)
   const env = childEnv(fakeHome, { OFFICEMATES_HOME: home })
-  const invite = await run(node, [cli, 'invite', '--data-dir', hubData], { env })
+  const invite = await run(node, [cli, 'invite', '--auto-approve', '--data-dir', hubData], { env })
   expect(invite.code, invite.stderr).toBe(0)
   const code = /Invite code: (\S+)/.exec(invite.stdout)?.[1]
   expect(code).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{2}$/)
@@ -79,8 +79,7 @@ async function joinMachine(name: string, agentName: string, role: string): Promi
     timeoutMs: 40_000,
   })
   expect(joined.code, `${joined.stdout}\n${joined.stderr}`).toBe(0)
-  expect(joined.stdout).toContain(`as machine ${name}`)
-  expect(joined.stdout).toMatch(/Daemon:\s+(started|running)/)
+  expect(joined.stdout).toContain(`connected as ${name}`)
 
   const project = join(root, name, agentName)
   mkdirSync(project, { recursive: true })
@@ -236,23 +235,26 @@ describe('two machines, one hub, real processes', () => {
 
     const pre = await b.hook('PreToolUse', {
       prompt_id: 'p-1',
-      tool_name: 'Bash',
+      tool_name: 'Read',
       tool_use_id: 'toolu_e2e_1',
-      tool_input: { command: 'npm test', description: 'Run the tests' },
+      tool_input: { file_path: join(srv().project, 'README.md') },
     })
-    // A harmless command in a turn that carried a colleague's message passes the gate untouched.
+    // A harmless read in a turn that carried a colleague's message passes the gate untouched. (A new
+    // machine allows at most observe, so a command that may change files would need approval here.) The
+    // office sees only the kind of activity: in a session with colleague text, commands, paths and patterns
+    // stay on the machine (they could carry data out).
     expect(pre.hookSpecificOutput).toBeUndefined()
     await waitFor(
       () => {
         const s = operator.agent('backend@srv-b')?.status
-        return s?.state === 'working' && s.activity?.kind === 'bash' && s.activity.label.includes('npm test')
+        return s?.state === 'working' && s.activity?.kind === 'read' && s.activity.label === ''
       },
       5_000,
-      'bash activity',
+      'read activity',
     )
     await b.hook('PostToolUse', {
       prompt_id: 'p-1',
-      tool_name: 'Bash',
+      tool_name: 'Read',
       tool_use_id: 'toolu_e2e_1',
       duration_ms: 812,
     })
@@ -293,6 +295,8 @@ describe('two machines, one hub, real processes', () => {
 
   it('wakes an idle session through the listener and gates a risky action in the woken turn', async () => {
     const b = srv()
+    // The listener starts from a Stop hook: the turn before it (the tool calls above) has ended.
+    await b.session.hook('Stop', { prompt_id: 'p-1b', stop_hook_active: false, background_tasks: [] })
     const listener = startProc(node, [hookScript, 'listen'], {
       env: hookEnv(b),
       input: JSON.stringify({
@@ -329,6 +333,13 @@ describe('two machines, one hub, real processes', () => {
     const out = pre.hookSpecificOutput as { permissionDecision: string; permissionDecisionReason: string }
     expect(out.permissionDecision).toBe('ask')
     expect(out.permissionDecisionReason).toContain('frontend@mac-a')
+    // Claude Code shows the question in the terminal. The office may only watch: remoteApprovals is off.
+    const asked = await b.session.hook('PermissionRequest', {
+      prompt_id: 'p-2',
+      tool_name: 'Bash',
+      tool_input: { command: 'git push --force origin hotfix', description: 'Force push' },
+    })
+    expect(asked).toEqual({})
     const approval = await waitFor(
       () =>
         [...operator.approvals.values()].find(
@@ -428,7 +439,7 @@ describe('two machines, one hub, real processes', () => {
     )
   })
 
-  it('holds a resident agent on a blocking approval until the operator decides', async () => {
+  it('holds a resident agent on an approval until the owner decides on the machine itself', async () => {
     const b = srv()
     // What `officemates resident` does first: register a resident agent over the daemon socket.
     residentIpc = await IpcClient.connect(homePaths(b.home).socket)
@@ -469,44 +480,73 @@ describe('two machines, one hub, real processes', () => {
       decision: { behavior: 'allow' },
     })
 
-    const decideNext = async (decision: 'allow' | 'deny') => {
+    // policy.remoteApprovals is off on a new machine: the office sees the request read-only, and the owner
+    // decides on srv-b with `officemates approvals`.
+    const officeCard = async () => {
       const approval = await waitFor(
         () =>
           [...operator.approvals.values()].find(
-            (a) => a.kind === 'blocking' && a.status === 'pending' && a.agentId === reg.agentId,
+            (a) => a.kind === 'terminal' && a.status === 'pending' && a.agentId === reg.agentId,
           ),
         10_000,
-        'blocking approval in the office',
+        'read-only approval card in the office',
       )
       expect(approval.summary).toContain('npm publish')
+      expect(approval.reasons[0]).toBe(
+        `Only srv-b can allow this: officemates approvals allow ${approval.approvalId} (or deny ${approval.approvalId})`,
+      )
       await waitFor(() => operator.agent('reviewer@srv-b')?.status.state === 'waiting', 5_000, 'waiting')
-      operator.send({ t: 'approval.decide', approvalId: approval.approvalId, decision })
       return approval
     }
+    const approvalsCli = (args: string[]) => run(node, [cli, 'approvals', ...args], { env: b.env })
 
     const held = resident.hook('PreToolUse', {
       tool_name: 'Bash',
       tool_use_id: 'toolu_res_1',
       tool_input: { command: 'npm publish --access public' },
     })
-    const allowed = await decideNext('allow')
+    const first = await officeCard()
+    // The office cannot allow it: the hub refuses, and the machine would ignore a decision anyway.
+    operator.send({ t: 'approval.decide', approvalId: first.approvalId, decision: 'allow' })
+    const listed = await approvalsCli(['list', '--json'])
+    expect(listed.code, listed.stderr).toBe(0)
+    const waiting = JSON.parse(listed.stdout) as {
+      approvals: { approvalId: string; agent: string; input: Record<string, unknown> }[]
+    }
+    expect(waiting.approvals).toEqual([
+      expect.objectContaining({
+        approvalId: first.approvalId,
+        agent: 'reviewer@srv-b',
+        input: { command: 'npm publish --access public' },
+      }),
+    ])
+    const allow = await approvalsCli(['allow', first.approvalId, '--yes'])
+    expect(allow.code, allow.stderr).toBe(0)
+    expect(allow.stdout).toContain('Allowed: reviewer@srv-b may now use Bash.')
     const allowOut = (await held).hookSpecificOutput as { permissionDecision: string }
     expect(allowOut.permissionDecision).toBe('allow')
-    await waitFor(() => operator.approvals.get(allowed.approvalId)?.status === 'allowed', 5_000, 'allowed')
+    // The card leaves the office once the machine decided.
+    await waitFor(
+      () => operator.approvals.get(first.approvalId)?.status === 'cancelled',
+      5_000,
+      'card closed',
+    )
 
     const held2 = resident.hook('PreToolUse', {
       tool_name: 'Bash',
       tool_use_id: 'toolu_res_2',
       tool_input: { command: 'npm publish --tag next' },
     })
-    const denied = await decideNext('deny')
+    const second = await officeCard()
+    const deny = await approvalsCli(['deny', second.approvalId])
+    expect(deny.code, deny.stderr).toBe(0)
     const denyOut = (await held2).hookSpecificOutput as {
       permissionDecision: string
       permissionDecisionReason: string
     }
     expect(denyOut.permissionDecision).toBe('deny')
     expect(denyOut.permissionDecisionReason).toContain('the operator refused it')
-    await waitFor(() => operator.approvals.get(denied.approvalId)?.status === 'denied', 5_000, 'denied')
+    await waitFor(() => operator.approvals.get(second.approvalId)?.status === 'cancelled', 5_000, 'closed')
   }, 60_000)
 
   it('marks a session offline when it ends and reports frames that all match the protocol', async () => {

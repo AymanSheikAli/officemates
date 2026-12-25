@@ -24,11 +24,16 @@ import {
   type HubToDeviceFrame,
   type HubToUiFrame,
   HubToUiFrameSchema,
+  type LocalPolicy,
   type MessageType,
+  NO_PAGE_KEY,
+  PAGE_KEY_HEADER,
   type Target,
+  UI_PROTOCOL,
   type UiToHubFrame,
   type UnsignedEnvelope,
 } from '../../src/shared/protocol'
+import { CHAT_VERSION } from '../../src/shared/version'
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -52,7 +57,8 @@ export interface TestHub {
   core: HubCore
   dataDir: string
   url: string
-  adminToken: string
+  /** A fresh one-time sign-in token (each works once). */
+  loginToken(): string
   /** Stops the hub, keeps the data dir. */
   close(): Promise<void>
   /** Stops the hub and removes the data dir. */
@@ -63,7 +69,7 @@ export function tempDir(prefix = 'om-hub-'): string {
   return mkdtempSync(join(tmpdir(), prefix))
 }
 
-export async function startTestHub(opts: Partial<StartHubOptions> = {}, token?: string): Promise<TestHub> {
+export async function startTestHub(opts: Partial<StartHubOptions> = {}): Promise<TestHub> {
   const dataDir = opts.dataDir ?? tempDir()
   const handle = await startHub({
     port: 0,
@@ -73,14 +79,12 @@ export async function startTestHub(opts: Partial<StartHubOptions> = {}, token?: 
     ...opts,
     dataDir,
   })
-  const adminToken = handle.adminToken ?? token
-  if (!adminToken) throw new Error('no admin token for this hub')
   return {
     handle,
     core: handle.core as HubCore,
     dataDir,
     url: handle.url,
-    adminToken,
+    loginToken: () => handle.createLoginLink().token,
     close: () => handle.close(),
     async stop() {
       await handle.close()
@@ -153,6 +157,8 @@ export class TestDevice {
   constructor(
     readonly hub: TestHub,
     readonly name: string,
+    /** What the machine says it runs; the hub speaks the protocol of 0.1 to older ones. */
+    readonly version: string = CHAT_VERSION,
   ) {
     const kp = generateKeyPair()
     this.key = loadPrivateKey(kp.privateKeyPem)
@@ -166,8 +172,9 @@ export class TestDevice {
     return dev
   }
 
-  static async online(hub: TestHub, name: string): Promise<TestDevice> {
-    const dev = await TestDevice.paired(hub, name)
+  static async online(hub: TestHub, name: string, version?: string): Promise<TestDevice> {
+    const dev = new TestDevice(hub, name, version)
+    await dev.pair()
     await dev.connect()
     return dev
   }
@@ -181,7 +188,7 @@ export class TestDevice {
       name: this.name,
       hostname: `${this.name}.local`,
       platform: 'darwin',
-      version: '0.0.0-test',
+      version: this.version,
     })
   }
 
@@ -214,7 +221,7 @@ export class TestDevice {
       privateKey: this.key,
       hubPublicKey: opts.hubPublicKey ?? this.hub.handle.hubPublicKey,
       hubId: this.hub.handle.hubId,
-      version: '0.0.0-test',
+      version: this.version,
       hostname: `${this.name}.local`,
       platform: 'darwin',
       logger: this.logger(),
@@ -345,6 +352,11 @@ export interface SendOk {
 
 // ---------- HTTP and operator UI ----------
 
+/** The page key that belongs to a Cookie header, as the page of that browser would know it. */
+export function pageKeyFor(hub: TestHub, cookie: string): string {
+  return hub.core.auth.pageKey(cookie.slice(cookie.indexOf('=') + 1))
+}
+
 export interface ApiResult<T = Record<string, unknown>> {
   status: number
   body: T
@@ -359,6 +371,8 @@ export async function api<T = Record<string, unknown>>(
     method?: string
     body?: unknown
     cookie?: string
+    /** The one that belongs to the cookie, unless something else is given. `null` leaves out the header. */
+    pageKey?: string | null
     origin?: string | null
     headers?: Record<string, string>
   } = {},
@@ -366,6 +380,9 @@ export async function api<T = Record<string, unknown>>(
   const headers: Record<string, string> = { ...opts.headers }
   if (opts.body !== undefined && !('content-type' in headers)) headers['content-type'] = 'application/json'
   if (opts.cookie) headers.cookie = opts.cookie
+  const known = opts.cookie ? pageKeyFor(hub, opts.cookie) : NO_PAGE_KEY
+  const pageKey = opts.pageKey === undefined ? known : opts.pageKey
+  if (pageKey) headers[PAGE_KEY_HEADER] = pageKey
   const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
   // Same-origin by default for mutations, like a browser would send.
   const origin = opts.origin === undefined ? (method === 'GET' ? undefined : hub.url) : opts.origin
@@ -387,11 +404,11 @@ export async function api<T = Record<string, unknown>>(
   return { status: res.status, body: body as T, headers: res.headers, text }
 }
 
-/** Logs in with the admin token and returns the Cookie header value. */
-export async function login(hub: TestHub, token = hub.adminToken): Promise<string> {
+/** Signs in with a one-time link (a fresh one unless given) and returns the Cookie header value. */
+export async function login(hub: TestHub, token = hub.loginToken()): Promise<string> {
   const res = await fetch(new URL('/api/login', hub.url), {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin: hub.url },
+    headers: { 'content-type': 'application/json', origin: hub.url, [PAGE_KEY_HEADER]: NO_PAGE_KEY },
     body: JSON.stringify({ token }),
   })
   if (res.status !== 200) throw new Error(`login failed: ${res.status} ${await res.text()}`)
@@ -424,11 +441,12 @@ export class UiClient {
     hub: TestHub,
     cookie: string | undefined,
     origin: string | null = hub.url,
+    protocols: string[] = cookie ? [UI_PROTOCOL, pageKeyFor(hub, cookie)] : [],
   ): Promise<UiClient> {
     const url = `${hub.url.replace(/^http/, 'ws')}/ws/ui`
     const headers: Record<string, string> = {}
     if (cookie) headers.cookie = cookie
-    const ws = new WebSocket(url, { headers, ...(origin ? { origin } : {}) })
+    const ws = new WebSocket(url, protocols, { headers, ...(origin ? { origin } : {}) })
     const client = new UiClient(ws)
     return new Promise((resolve, reject) => {
       ws.once('open', () => resolve(client))
@@ -509,6 +527,7 @@ export { silentLogger }
 export async function authedRawSocket(
   hub: TestHub,
   dev: TestDevice,
+  extra: { localPolicy?: LocalPolicy } = {},
 ): Promise<{ ws: WebSocket; log: FrameLog<Record<string, unknown>> }> {
   const { ws, challenge } = await rawDeviceSocket(hub)
   const log = new FrameLog<Record<string, unknown>>()
@@ -520,9 +539,10 @@ export async function authedRawSocket(
       deviceId: dev.deviceId,
       ts,
       sig: signBytes(dev.key, handshakePayload.auth(hub.handle.hubId, String(challenge.nonce), ts)),
-      version: '0.0.0-test',
+      version: dev.version,
       hostname: `${dev.name}.local`,
       platform: 'darwin',
+      ...extra,
     }),
   )
   await log.wait((f) => f.t === 'welcome')

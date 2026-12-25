@@ -3,7 +3,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { hostname as osHostname, platform } from 'node:os'
 import { join } from 'node:path'
 import { hubIdFor } from '../hub/identity'
-import { type MachineConfig, saveMachineConfig } from '../shared/config'
+import {
+  DEFAULT_LOCAL_POLICY,
+  loadMachineConfig,
+  type MachineConfig,
+  saveMachineConfig,
+} from '../shared/config'
 import {
   deviceIdFor,
   fingerprint,
@@ -13,12 +18,14 @@ import {
   publicKeyFromPrivate,
 } from '../shared/crypto'
 import { errorMessage, isOfficematesError } from '../shared/errors'
-import { isTrustedHttpHost } from '../shared/hosts'
-import { normalizeInviteCode, sanitizeName } from '../shared/ids'
+import { isLoopbackHost, isTrustedHttpHost, joinCommandFor } from '../shared/hosts'
+import { formatInviteCode, normalizeInviteCode, sanitizeName } from '../shared/ids'
 import { pairDevice, pairStatus } from '../shared/pair-client'
 import { homePaths } from '../shared/paths'
-import type { HubInfo } from '../shared/protocol'
+import type { HubInfo, LocalPolicy } from '../shared/protocol'
 import { VERSION } from '../shared/version'
+import { hubIdAt } from './hub-control'
+import { makePrivate } from './private-folder'
 import { CliError, UsageError } from './ui'
 
 // `officemates join`: pairs this machine with a hub using an invite code, pins the hub key and writes
@@ -33,12 +40,21 @@ export interface CheckedHubUrl {
   insecure: boolean
 }
 
+/** Without a scheme it is http where that is safe, because the office has no HTTPS there, and https elsewhere. */
+function withScheme(input: string): string {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(input)) return input
+  return `${isTrustedHttpHost(new URL(`http://${input}`).hostname) ? 'http' : 'https'}://${input}`
+}
+
 export function checkHubUrl(input: string, allowInsecure: boolean): CheckedHubUrl {
   let u: URL
   try {
-    u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(input) ? input : `https://${input}`)
+    u = new URL(withScheme(input))
   } catch {
-    throw new UsageError(`'${input}' is not a hub URL (example: https://hub.example.com)`, 'join')
+    throw new UsageError(
+      `'${input}' is not the address of an office (example: https://office.example.com)`,
+      'join',
+    )
   }
   if (u.protocol === 'https:') return { url: u.origin, insecure: false }
   if (u.protocol !== 'http:')
@@ -46,9 +62,9 @@ export function checkHubUrl(input: string, allowInsecure: boolean): CheckedHubUr
   if (isTrustedHttpHost(u.hostname)) return { url: u.origin, insecure: false }
   if (!allowInsecure) {
     throw new CliError(
-      `refusing plain http to ${u.hostname}: use https (anyone on the network path could read or change plain http traffic)`,
+      `refusing plain http to ${u.hostname}: use https (others on the network could read and change what goes over plain http)`,
       2,
-      'Use the https:// address of the hub (or a Tailscale address). If you really mean it, for example on a trusted lab network, add --insecure.',
+      'Use the https:// address of the office (or a Tailscale address). If you really mean it, for example on a trusted lab network, add --insecure.',
     )
   }
   return { url: u.origin, insecure: true }
@@ -64,85 +80,179 @@ export interface JoinRequest {
   code: string
   name?: string
   insecure?: boolean
-  /** Pair again with a fresh key even though this machine already joined a hub. */
+  /** Pair again with a fresh key even though this computer already joined a hub. */
   force?: boolean
+  /** What this machine lets messages do (default: the strictest setting). */
+  policy?: Readonly<LocalPolicy>
 }
 
 export interface JoinResult {
   config: MachineConfig
   status: 'approved' | 'pending'
   hub: HubInfo
-  hubFingerprint: string
   deviceFingerprint: string
   key: KeyObject
   /** The config this join replaced (--force): a daemon may still run with it. */
   replaced?: { deviceId: string; hubId: string }
 }
 
-function loadOrCreateKey(path: string, fresh: boolean): KeyObject {
+interface DeviceKey {
+  key: KeyObject
+  /** Writes a new key; one that was there before is kept aside. */
+  save(): void
+}
+
+function loadOrCreateKey(path: string, fresh: boolean): DeviceKey {
   if (!fresh && existsSync(path)) {
     try {
-      return loadPrivateKey(readFileSync(path, 'utf8'))
+      return { key: loadPrivateKey(readFileSync(path, 'utf8')), save: () => {} }
     } catch {
       // Unreadable key: keep it aside and make a new one below.
     }
   }
-  if (existsSync(path)) renameSync(path, `${path}.replaced-${Date.now()}`)
-  const kp = generateKeyPair()
-  writeFileSync(path, kp.privateKeyPem, { mode: 0o600, flag: 'wx' })
-  return loadPrivateKey(kp.privateKeyPem)
+  const { privateKeyPem } = generateKeyPair()
+  return {
+    key: loadPrivateKey(privateKeyPem),
+    save() {
+      if (existsSync(path)) renameSync(path, `${path}.replaced-${Date.now()}`)
+      writeFileSync(path, privateKeyPem, { mode: 0o600, flag: 'wx' })
+    },
+  }
 }
 
-function pairingError(e: unknown, hubUrl: string): CliError {
+/** What a TLS client reports when the other side speaks plain http. */
+const NO_HTTPS = /^(ERR_SSL_(WRONG_VERSION_NUMBER|PACKET_LENGTH_TOO_LONG)|EPROTO)$/
+
+function withoutHttpsError(hubUrl: string, code: string): CliError {
+  const http = new URL(hubUrl.replace(/^https:/, 'http:'))
+  const command = joinCommandFor(http.origin, formatInviteCode(code))
+  return new CliError(
+    `${hubUrl} answers without HTTPS`,
+    1,
+    isTrustedHttpHost(http.hostname)
+      ? `Try: ${command}`
+      : `Others on the network can read and change plain http. If you trust everybody on it: ${command} --insecure`,
+  )
+}
+
+const CHECK_ADDRESS = 'Check the address. `officemates invite` prints it, on the computer the office runs on.'
+
+function pairingError(e: unknown, hubUrl: string, inviteCode: string): CliError {
   if (isOfficematesError(e)) {
     switch (e.code) {
       case 'unauthorized':
         return new CliError(
-          'the hub did not accept this invite code',
+          'the office did not accept this code',
           1,
-          'Check the code, or create a new one with `officemates invite`.',
+          'Check the code, or make a new one in the office: Connect an AI.',
         )
       case 'expired':
-        return new CliError(e.message, 1, 'Create a new code on the hub machine: officemates invite')
+        return new CliError(e.message, 1, 'Make a new one in the office: Connect an AI.')
       case 'conflict':
         return new CliError(
           e.message,
           1,
-          'Run the same command again with --force to pair with a new device key.',
+          'Run the same command again with --force, which gives this computer a new key.',
         )
       case 'rate_limited':
         return new CliError('too many failed attempts from this address; wait a few minutes and try again')
       default:
-        return new CliError(`pairing failed: ${e.message}`)
+        return new CliError(`could not join ${hubUrl}: ${e.message}`, 1, CHECK_ADDRESS)
     }
   }
   const cause = (e as { cause?: { code?: string; message?: string } })?.cause
-  const detail = cause?.code ?? cause?.message ?? errorMessage(e)
+  // The request went through, and what came back could not be understood.
+  if (!cause) return new CliError(`${hubUrl} does not answer like an office`, 1, CHECK_ADDRESS)
+  if (cause.code && NO_HTTPS.test(cause.code)) return withoutHttpsError(hubUrl, inviteCode)
+  const detail = cause.code ?? cause.message ?? errorMessage(e)
   return new CliError(
-    `could not reach the hub at ${hubUrl} (${detail})`,
+    `could not reach the office at ${hubUrl} (${detail})`,
     1,
-    'Check the address and that the hub is running.',
+    'Check the address, and that the office is running.',
   )
+}
+
+function readConfig(home: string): MachineConfig | undefined {
+  try {
+    return loadMachineConfig(homePaths(home).config)
+  } catch {
+    return undefined
+  }
+}
+
+/** Two addresses of one server: the same one, or two names of this computer with the same port. */
+function sameServer(a: string, b: string): boolean {
+  const [x, y] = [new URL(a), new URL(b)]
+  if (x.origin === y.origin) return true
+  return isLoopbackHost(x.hostname) && isLoopbackHost(y.hostname) && x.port === y.port
+}
+
+export interface Membership {
+  config: MachineConfig
+  /** What the office says about this computer, or 'unreachable' when it does not answer. */
+  status: 'approved' | 'pending' | 'revoked' | 'unreachable'
+}
+
+/**
+ * Whether the office at this address is the one this computer is in already. The id of the office decides,
+ * because one office has many addresses. An office that does not answer is told by its address.
+ */
+export async function membershipAt(home: string, url: string): Promise<Membership | undefined> {
+  const config = readConfig(home)
+  if (!config) return undefined
+  let at = url
+  let answering = await hubIdAt(at)
+  if (!answering && sameServer(url, config.hubUrl)) {
+    // Its own address in a form that cannot work, such as https:// on this computer: ask the one it uses.
+    at = config.hubUrl
+    if (url !== at) answering = await hubIdAt(at)
+    if (!answering) return { config, status: 'unreachable' }
+  }
+  return answering === config.hubId ? { config, status: await statusAt(home, at, config) } : undefined
+}
+
+async function statusAt(home: string, url: string, config: MachineConfig): Promise<Membership['status']> {
+  let key: KeyObject
+  try {
+    key = loadPrivateKey(readFileSync(homePaths(home).key, 'utf8'))
+  } catch {
+    // Without its key it can only join again, like a computer that was turned away.
+    return 'revoked'
+  }
+  try {
+    return await pairStatus(url, config.deviceId, key)
+  } catch (e) {
+    return isOfficematesError(e) && e.code === 'not_found' ? 'revoked' : 'approved'
+  }
+}
+
+/** Refuses what cannot work, before anything is asked or sent. */
+export function checkJoin(req: JoinRequest): CheckedHubUrl & { code: string } {
+  const checked = checkHubUrl(req.hubUrl, req.insecure === true)
+  const code = normalizeInviteCode(req.code)
+  const config = homePaths(req.home).config
+  if (!code)
+    throw new UsageError(`'${req.code}' is not a code from an office (it looks like ABCD-EFGH-JK)`, 'join')
+  if (existsSync(config) && !req.force) {
+    let current = 'an office'
+    try {
+      current = (JSON.parse(readFileSync(config, 'utf8')) as { hubUrl?: string }).hubUrl ?? current
+    } catch {}
+    throw new CliError(
+      `this computer already joined ${current}`,
+      1,
+      'To join again, for example another office, run the same command with --force.',
+    )
+  }
+  return { ...checked, code }
 }
 
 export async function joinHub(req: JoinRequest): Promise<JoinResult> {
   const paths = homePaths(req.home)
-  const checked = checkHubUrl(req.hubUrl, req.insecure === true)
-  const code = normalizeInviteCode(req.code)
-  if (!code) throw new UsageError(`'${req.code}' is not an invite code (it looks like ABCD-EFGH-JK)`, 'join')
-  if (existsSync(paths.config) && !req.force) {
-    let current = 'a hub'
-    try {
-      current = (JSON.parse(readFileSync(paths.config, 'utf8')) as { hubUrl?: string }).hubUrl ?? current
-    } catch {}
-    throw new CliError(
-      `this machine already joined ${current}`,
-      1,
-      'To join again (for example another hub), run the same command with --force.',
-    )
-  }
+  const checked = checkJoin(req)
   let replaced: JoinResult['replaced']
-  if (existsSync(paths.config)) {
+  const joinedBefore = existsSync(paths.config)
+  if (joinedBefore) {
     try {
       const old = JSON.parse(readFileSync(paths.config, 'utf8')) as { deviceId?: unknown; hubId?: unknown }
       if (typeof old.deviceId === 'string' && typeof old.hubId === 'string')
@@ -150,14 +260,18 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
     } catch {}
   }
   mkdirSync(req.home, { recursive: true, mode: 0o700 })
-  const key = loadOrCreateKey(paths.key, req.force === true)
+  makePrivate(req.home)
+  const { key, save } = loadOrCreateKey(paths.key, req.force === true)
+  // The key of the office it is in stays until the new one took this computer: a mistyped code must not
+  // cost it both. A first key is kept from the start, so that a second try is the same computer.
+  if (!joinedBefore) save()
   const publicKey = publicKeyFromPrivate(key)
   const name = sanitizeName(req.name ?? defaultMachineName(), 'machine')
   let res: Awaited<ReturnType<typeof pairDevice>>
   try {
     res = await pairDevice({
       hubUrl: checked.url,
-      code,
+      code: checked.code,
       publicKey,
       name,
       hostname: osHostname().slice(0, 255),
@@ -165,14 +279,14 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
       version: VERSION,
     })
   } catch (e) {
-    throw pairingError(e, checked.url)
+    throw pairingError(e, checked.url, checked.code)
   }
-  if (!isPublicKey(res.hub.publicKey)) throw new CliError('the hub sent an invalid public key')
+  if (!isPublicKey(res.hub.publicKey)) throw new CliError('the office sent a key that is not valid')
   if (hubIdFor(res.hub.publicKey) !== res.hub.id) {
-    throw new CliError('the hub identity does not match its key; refusing to pin it')
+    throw new CliError("the office's key does not match its id, so this computer does not trust it")
   }
   if (res.deviceId !== deviceIdFor(publicKey))
-    throw new CliError('the hub answered for a different device key')
+    throw new CliError('the office answered for the key of another computer')
   const config: MachineConfig = {
     version: 1,
     hubUrl: checked.url,
@@ -183,17 +297,17 @@ export async function joinHub(req: JoinRequest): Promise<JoinResult> {
     // The hub makes machine names unique (a second 'mac' becomes 'mac-2'): keep the name it gave.
     name: res.name ?? name,
     pairedAt: Date.now(),
-    policy: { maxLevel: 'collaborate' },
+    policy: { ...(req.policy ?? DEFAULT_LOCAL_POLICY) },
     shareActivity: 'full',
     autoJoin: 'all',
     insecure: checked.insecure,
   }
+  if (joinedBefore) save()
   saveMachineConfig(paths.config, config)
   return {
     config,
     status: res.status,
     hub: res.hub,
-    hubFingerprint: fingerprint(res.hub.publicKey),
     deviceFingerprint: fingerprint(publicKey),
     key,
     ...(replaced ? { replaced } : {}),
@@ -219,7 +333,7 @@ export function forgetHubState(home: string): void {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-/** Polls until the operator approves (or revokes) the machine. */
+/** Polls until somebody lets the machine in (or turns it away). */
 export async function waitForApproval(
   hubUrl: string,
   deviceId: string,

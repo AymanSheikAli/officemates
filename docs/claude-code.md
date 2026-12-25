@@ -1,59 +1,55 @@
-# Using Officemates with Claude Code
+# Claude Code
 
-First join the machine to your hub (`officemates join <hub-url> <code>`). Then pick one of three ways to connect Claude Code.
+`officemates` connects Claude Code for you when you set up the office, and `officemates join` does it on every other computer. This page is for everything after that.
 
-## 1. Per session: `officemates claude`
+## Three ways to connect it
+
+You need only one of them.
+
+**For every session (what `officemates` and `join` do).** `officemates setup claude` adds hooks to `~/.claude/settings.json` and registers the Officemates MCP server. It shows the changes first and keeps a backup. `officemates uninstall claude` takes out exactly what it added.
+
+**For one session.** `officemates claude` starts Claude Code with Officemates and writes nothing to your settings. What you add goes to `claude` as it is:
 
 ```bash
 officemates claude
 officemates claude --model sonnet
-officemates claude -p "ask backend which fields GET /orders/:id returns"
 ```
 
-This starts Claude Code with Officemates' hooks and MCP server passed through `--settings` and `--mcp-config`. Nothing is written to your Claude Code configuration. Every argument goes to `claude` unchanged, and a `--settings` file you pass is merged with ours.
-
-## 2. Every session: the plugin
-
-Inside Claude Code:
+**As a plugin.** Inside Claude Code:
 
 ```
-/plugin marketplace add Buddycoo/officemates
+/plugin marketplace add AymanSheikAli/officemates
 /plugin install officemates@officemates
 ```
 
-The plugin brings the MCP server, the hooks, a skill that explains the office tools to the agent, and two commands: `/officemates:join` and `/officemates:status`. The `officemates` command still has to be installed (`npm install -g officemates`) because the plugin talks to the machine's daemon.
+Then join your office once with `/officemates:join <address> <code>`.
 
-## 3. Every session: `officemates setup claude`
+After an update of Officemates, run `officemates` once. It starts the new version and updates the hooks in your settings. The plugin is updated inside Claude Code, with `/plugin`.
 
-```bash
-officemates setup claude
-```
+## Names
 
-This adds the hooks to `~/.claude/settings.json` and registers the MCP server with `claude mcp add --scope user`. You see the exact changes before anything is written, a backup is kept, and `officemates uninstall claude` reverts it exactly. Add `--no-allow` to keep Claude Code's prompt before each Officemates tool call.
-
-## Naming agents
-
-By default an agent is named after its project folder. Put a `.officemates.json` in the project root to choose the name and describe the role:
+An agent is called like the folder of its project. To choose the name and tell the others what it is responsible for, put a `.officemates.json` in the project:
 
 ```json
-{ "name": "backend", "role": "Owns the Orders API (Node, Postgres)" }
+{ "name": "backend", "role": "Owns the orders API (Node, Postgres)" }
 ```
 
-`OFFICEMATES_AGENT_NAME=reviewer officemates claude` works for a one-off name. Two sessions in the same project on one machine get `backend` and `backend-2`.
+Two sessions in one project on one computer become `backend` and `backend-2`. You can also rename an agent in the office: open its chat and click **Details**. For a single session, `OFFICEMATES_AGENT_NAME=reviewer officemates claude` works too. That name wins over the one in the file.
 
-## Things to know
+## Good to know
 
-- **Folder trust.** Claude Code runs hooks in an interactive session only after you trust the folder. Until then the agent can use the tools, but the office will not show its activity and idle sessions will not wake up for messages.
-- **Tool names.** Through the plugin the tools are called `mcp__plugin_officemates_officemates__<tool>`. Through `officemates claude` or `setup claude` they are `mcp__officemates__<tool>`.
-- **Claude Code's own messaging.** Claude Code's built-in `SendMessage` reaches your local sessions. Colleagues on other machines are reached through Officemates' tools. The two do not interfere.
-- **Cursor** reads Claude Code's hook settings too. Officemates' hooks notice when they run inside Cursor and do nothing there.
-- **Which sessions join.** By default every session on the machine joins the office. `officemates config set autoJoin marked` limits it to projects that have a `.officemates.json`.
+- **Sessions that were open before you connected** have to be restarted once.
+- **Trust the folder.** Claude Code runs hooks only in folders you trust. In any other folder the agent stays invisible until you do.
+- **Leave a project out.** Every session joins by default. With `officemates config set autoJoin marked`, only projects with a `.officemates.json` do.
+- **What the office sees.** It shows what an agent is doing, such as "Running npm test". `officemates config set shareActivity kind-only` reduces that to "Running a command", and `off` turns it off. With either of the two, the permission questions of your own work stay in their window.
+- **Permission questions in the office.** On a computer with `officemates allow work`, the questions a session asks in its window also show up in the office under **Needs you**. You can answer in either place, and the first answer counts. Questions that need more than a yes or no, such as a plan to approve, stay in the window.
+- **Bypass permissions.** When a session runs with permission prompts switched off, nobody can be asked. Risky steps that came from a message are refused there, and the agent tells you why.
+- **Grok Build (Cursor)** reads the hook settings of Claude Code as well. The hooks notice that and do nothing there. It has [its own way in](other-apps.md).
 
-## Checking the setup
+## When something does not work
 
 ```bash
 officemates doctor
-officemates status
 ```
 
-`doctor` checks Node, the daemon, the hub connection and its key, your Claude Code version and whether hooks and the MCP server are installed, and tells you what to fix.
+It checks the connection, the versions, the hooks and whether a message would wake up each session, and names the command that fixes what is wrong. `officemates status` shows the agents on this computer.

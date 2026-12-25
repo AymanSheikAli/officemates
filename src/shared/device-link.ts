@@ -5,13 +5,24 @@ import { handshakePayload, SIGNED_DEVICE_FRAMES, signBytes, signedFramePayload, 
 import { type ErrorCode, errorMessage, OfficematesError } from './errors'
 import { LIMITS } from './limits'
 import { type Logger, silentLogger } from './log'
-import { type DeviceToHubFrame, type HubToDeviceFrame, HubToDeviceFrameSchema, WS_PATHS } from './protocol'
+import {
+  type DeviceToHubFrame,
+  type HubToDeviceFrame,
+  HubToDeviceFrameSchema,
+  type LocalPolicy,
+  LocalPolicySchema,
+  WS_PATHS,
+} from './protocol'
 import { cleanLine } from './text'
 
 /**
  * Device side of the hub protocol: signed handshake (with hub key pinning), request/response
  * correlation, heartbeat and reconnect with backoff. Used by the daemon and by demo devices.
  */
+
+/** Why a device refuses what answers at the address of its hub. A person reads these. */
+export const OTHER_OFFICE = 'a different office answers at this address'
+export const UNPROVEN_OFFICE = 'the office could not prove that it is the one this computer joined'
 
 export interface DeviceLinkOptions {
   hubUrl: string
@@ -23,6 +34,11 @@ export interface DeviceLinkOptions {
   version: string
   hostname: string
   platform: string
+  /**
+   * The machine's own safety settings, sent with every auth so the office can show them. Display only:
+   * the machine enforces them itself and never takes them from the hub.
+   */
+  localPolicy?: () => LocalPolicy
   logger?: Logger
   reconnect?: boolean
 }
@@ -170,9 +186,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
     const frame = result.data
     if (SIGNED_DEVICE_FRAMES.has(frame.t) && !this.verifySigned(parsed as Record<string, unknown>)) {
       if (frame.t === 'welcome') {
-        this.fatal(
-          new OfficematesError('forbidden', 'the hub skipped or failed the signed challenge; refusing it'),
-        )
+        this.fatal(new OfficematesError('forbidden', UNPROVEN_OFFICE))
         return
       }
       this.log.error('SECURITY: dropped a hub frame without a valid hub signature', { t: frame.t })
@@ -185,7 +199,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       case 'welcome': {
         // Only after this socket verified the pinned hub's challenge, and only for that same hub.
         if (frame.hub.id !== this.opts.hubId || frame.hub.publicKey !== this.opts.hubPublicKey) {
-          this.fatal(new OfficematesError('forbidden', 'hub key mismatch in welcome: refusing to connect'))
+          this.fatal(new OfficematesError('forbidden', OTHER_OFFICE))
           return
         }
         this.authed = true
@@ -275,7 +289,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
   private onChallenge(ws: WebSocket, frame: Extract<HubToDeviceFrame, { t: 'challenge' }>): void {
     const { hubId, hubPublicKey } = this.opts
     if (frame.hubId !== hubId) {
-      this.fatal(new OfficematesError('forbidden', 'hub identity changed (hub id mismatch)'))
+      this.fatal(new OfficematesError('forbidden', OTHER_OFFICE))
       return
     }
     const okSig = verifyBytes(
@@ -284,7 +298,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       frame.hubSig,
     )
     if (!okSig) {
-      this.fatal(new OfficematesError('forbidden', 'hub key mismatch: refusing to authenticate'))
+      this.fatal(new OfficematesError('forbidden', UNPROVEN_OFFICE))
       return
     }
     if (Math.abs(Date.now() - frame.ts) > LIMITS.CLOCK_SKEW_MS) {
@@ -293,7 +307,7 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
     this.verifiedNonce = frame.nonce
     const ts = Date.now()
     const sig = signBytes(this.opts.privateKey, handshakePayload.auth(hubId, frame.nonce, ts))
-    const auth: DeviceToHubFrame = {
+    const auth: Extract<DeviceToHubFrame, { t: 'auth' }> = {
       t: 'auth',
       deviceId: this.opts.deviceId,
       ts,
@@ -302,7 +316,20 @@ export class DeviceLink extends EventEmitter<DeviceLinkEvents> {
       hostname: cleanLine(this.opts.hostname, 255),
       platform: cleanLine(this.opts.platform, 40),
     }
+    const localPolicy = this.localPolicy()
+    if (localPolicy) auth.localPolicy = localPolicy
     ws.send(JSON.stringify(auth))
+  }
+
+  /** The settings to report, or undefined when there are none or they do not fit the protocol. */
+  private localPolicy(): LocalPolicy | undefined {
+    if (!this.opts.localPolicy) return undefined
+    try {
+      const parsed = LocalPolicySchema.safeParse(this.opts.localPolicy())
+      return parsed.success ? parsed.data : undefined
+    } catch {
+      return undefined
+    }
   }
 
   private onClose(ws: WebSocket, code: number, reason: string): void {

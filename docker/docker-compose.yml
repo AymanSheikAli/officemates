@@ -1,10 +1,10 @@
-# Officemates hub behind Caddy, which gets and renews the TLS certificate on its own.
+# The office behind Caddy, which gets the certificate for HTTPS and renews it.
 #
-# Point the domain's DNS at this host, open ports 80 and 443, then from the repository root:
-#   OFFICEMATES_DOMAIN=office.example.com docker compose -f docker/docker-compose.yml up -d --build
-#   docker compose -f docker/docker-compose.yml logs hub          # first run: the operator login link
-#   docker compose -f docker/docker-compose.yml exec hub officemates invite
-# Lost the login link: docker compose -f docker/docker-compose.yml exec hub officemates hub token --rotate
+# Point the domain name to this server and open the ports 80 and 443. Then, from the repository root:
+#   echo "OFFICEMATES_DOMAIN=office.example.com" > docker/.env    # read by every later command, too
+#   docker compose -f docker/docker-compose.yml up -d --build
+#   docker compose -f docker/docker-compose.yml logs hub          # the first run prints a sign-in link
+#   docker compose -f docker/docker-compose.yml exec hub officemates hub login-link      # a new one
 
 name: officemates
 
@@ -23,7 +23,7 @@ services:
       - --data-dir
       - /data
       - --public-url
-      - https://${OFFICEMATES_DOMAIN:?set OFFICEMATES_DOMAIN to the domain name of the hub}
+      - https://${OFFICEMATES_DOMAIN:?write OFFICEMATES_DOMAIN=your.domain into docker/.env}
     # Reachable only through Caddy.
     expose:
       - "7777"
@@ -46,7 +46,7 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      OFFICEMATES_DOMAIN: ${OFFICEMATES_DOMAIN:?set OFFICEMATES_DOMAIN to the domain name of the hub}
+      OFFICEMATES_DOMAIN: ${OFFICEMATES_DOMAIN:?write OFFICEMATES_DOMAIN=your.domain into docker/.env}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

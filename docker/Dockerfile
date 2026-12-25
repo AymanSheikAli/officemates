@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1
 #
-# Officemates hub. Build from the repository root:
+# The office as an image. docker/docker-compose.yml runs it behind Caddy, which takes care of HTTPS.
+# To run it behind a proxy of your own, build it from the repository root and tell it the address people use:
 #   docker build -f docker/Dockerfile -t officemates-hub .
-# Run it with TLS in front (docker/docker-compose.yml), or on a private network:
-#   docker run -d --name officemates -p 7777:7777 -v officemates-data:/data officemates-hub
-# The first run prints the operator login link: docker logs officemates
-# Admin commands run in the container: docker exec officemates officemates invite
+#   docker run -d --name officemates -p 127.0.0.1:7777:7777 -v officemates-data:/data officemates-hub \
+#     hub --host 0.0.0.0 --data-dir /data --public-url https://office.example.com
+# It does not start without an https address, because others could read along.
+# The first run prints a sign-in link: docker logs officemates
+# Commands of the office run in the container: docker exec officemates officemates hub login-link
 
 # ---- build: bundle the CLI (hub included) and the web UI ----
 FROM node:24-alpine AS build
@@ -22,7 +24,7 @@ ENV NODE_ENV=production \
 WORKDIR /app
 COPY --from=build /src/package.json /src/LICENSE ./
 COPY --from=build /src/dist ./dist
-# `officemates` on PATH for admin commands; /data owned by the unprivileged user the hub runs as. A new
+# `officemates` on PATH for the commands of the office; /data owned by the unprivileged user the hub runs as. A new
 # named volume takes this ownership; a bind mount needs a host directory writable by uid 1000.
 RUN ln -s /app/dist/cli.mjs /usr/local/bin/officemates \
  && mkdir -p /data \

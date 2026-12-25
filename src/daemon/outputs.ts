@@ -1,4 +1,4 @@
-// Exact hook output JSON shapes for Claude Code (see .dev/research/hooks.md and the hooks reference).
+// The JSON that Claude Code expects from a hook, one function for each answer (see its hooks reference).
 // An empty object is a no-op for every event.
 
 export const NOOP = '{}'

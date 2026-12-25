@@ -110,17 +110,17 @@ describe('scenario scripts', () => {
           const approvals = WITH_APPROVAL.includes(scenario.id) ? 1 : 0
           expect(stage.approvals, where).toHaveLength(approvals)
           if (decision === 'deny' && approvals) {
-            // The script reacts to the operator's refusal instead of carrying on as if it had passed.
+            // The script reacts to a refusal instead of carrying on as if it had passed.
             const after = stage.messages.slice(stage.approvals[0]?.at).filter((m) => m.room === meeting?.room)
             expect(
-              after.some((m) => /operator/i.test(m.text)),
+              after.some((m) => /declined/.test(m.text)),
               where,
             ).toBe(true)
             expect(
               after.some((m) => m.text.startsWith('[RESULT]')),
               where,
             ).toBe(false)
-            expect(meeting?.summary, where).toMatch(/operator/i)
+            expect(meeting?.summary, where).toMatch(/declined/)
           }
         }
       }

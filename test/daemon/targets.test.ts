@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { resolveMeeting, resolveTarget, type TargetContext } from '../../src/daemon/targets'
+import { isOperatorName } from '../../src/shared/operator-name'
 import type { AgentInfo, Meeting } from '../../src/shared/protocol'
 
 function agent(id: string, name: string, machine: string, online = true): AgentInfo {
@@ -101,6 +102,12 @@ describe('target resolution', () => {
     expect('error' in unknown && unknown.error).toContain('Online colleagues: frontend@mac.')
     const empty = resolveTarget('  ', ctx)
     expect('error' in empty).toBe(true)
+  })
+
+  it('knows the operator by the names a model may use', () => {
+    for (const name of ['operator', '@operator', ' Human ', 'user', 'team', 'operator (hub)'])
+      expect(isOperatorName(name)).toBe(true)
+    expect(isOperatorName('frontend')).toBe(false)
   })
 
   it('finds meetings for meeting actions, including ones I have not joined', () => {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { FixtureHub, LOOP } from '../../web/src/dev/fixture'
+import { TEAM_ROOM_ID } from '../../src/shared/protocol'
+import { FixtureHub } from '../../web/src/dev/fixture'
+import { LOOP } from '../../web/src/dev/story'
 import { deskSeatId } from '../../web/src/office/layout'
 import { pathAt } from '../../web/src/office/nav'
 import { DOOR_GAP, Scene } from '../../web/src/office/scene'
@@ -57,30 +59,59 @@ describe('scene driven by fixture frames', () => {
     for (const k of ['backend', 'frontend']) expect(f40.byId.get(id(k))?.atDesk, k).toBe(true)
   })
 
-  it('raises a hand with an approval card, then shows APPROVED in green', () => {
+  it('raises a hand for as long as a decision is open, and shows in green that it was allowed', () => {
     const { scene, id, advance } = play(24)
     const c = scene.frameAt(24).byId.get(id('db-migrator'))!
     expect(c.act).toBe('raise')
-    expect(c.card?.status).toBe('pending')
-    expect(c.card?.blocking).toBe(true)
-    expect(c.card?.command).toContain('ALTER TABLE orders')
+    expect(c.needs).toBe('approval')
     expect(c.ring?.kind).toBe('pending')
     advance(27.6)
     const d = scene.frameAt(27.6).byId.get(id('db-migrator'))!
-    expect(d.card?.status).toBe('allowed')
+    expect(d.needs).toBeNull()
+    expect(d.act).toBe('approved')
     expect(d.ring?.kind).toBe('ok')
     advance(30)
-    expect(scene.frameAt(30).byId.get(id('db-migrator'))?.card).toBeNull()
+    expect(scene.frameAt(30).byId.get(id('db-migrator'))?.ring).toBeNull()
   })
 
-  it('pops speech bubbles for meeting messages and flies envelopes for DMs', () => {
+  it('marks a question in the own window of an agent, which nobody can decide here', () => {
+    const { scene, id } = play(40)
+    expect(scene.frameAt(40).byId.get(id('designer'))?.needs).toBe('input')
+  })
+
+  it('shows who speaks in a meeting, without the words', () => {
     const { scene, id } = play(24.2)
-    expect(scene.frameAt(24.2).byId.get(id('frontend'))?.bubble?.text).toContain('Need total')
-    const p = play(6.5)
-    const env = p.scene.frameAt(6.5).envelopes
-    expect(env).toHaveLength(1)
-    expect(env[0]?.kind).toBe('ask')
-    expect(env[0]?.from).toBe(p.id('frontend'))
+    const c = scene.frameAt(24.2).byId.get(id('frontend'))!
+    expect(c.speech).toMatchObject({ kind: 'chat' })
+    expect(c.act).toBe('talk')
+    expect(JSON.stringify(c.speech)).not.toContain('Need total')
+  })
+
+  it('flies an envelope from agent to agent for a direct message', () => {
+    const { scene, id } = play(6.5)
+    expect(scene.frameAt(6.5).envelopes).toMatchObject([
+      { kind: 'ask', from: id('frontend'), to: id('backend') },
+    ])
+  })
+
+  it('flies one envelope to each agent the person writes to, and one back for each answer', () => {
+    const { hub, store, scene, id, advance } = play(6)
+    const to = [id('frontend'), id('designer')]
+    for (const f of hub.handle(
+      {
+        t: 'operator.say',
+        to: { kind: 'room', roomId: TEAM_ROOM_ID },
+        recipients: to,
+        text: 'How far are you?',
+      },
+      6,
+    ))
+      store.apply(f.frame, f.t, hub.wall(f.t))
+    const out = scene.frameAt(6.4).envelopes.filter((e) => e.from === 'operator')
+    expect(out.map((e) => e.to)).toEqual(to)
+    advance(9.6)
+    const back = scene.frameAt(9.6).envelopes.filter((e) => e.to === 'operator')
+    expect(back).toMatchObject([{ kind: 'answer', from: id('frontend') }])
   })
 
   it('dozes an agent that has been idle for two minutes and wakes it with a stretch', () => {
@@ -161,5 +192,49 @@ describe('scene driven by fixture frames', () => {
     const pb = b.scene.frameAt(26.4).byId.get(b.id('reviewer'))!.pose
     expect(pa.x).toBeCloseTo(pb.x, 6)
     expect(pa.y).toBeCloseTo(pb.y, 6)
+  })
+})
+
+describe('a still office, for people who asked for less motion', () => {
+  /** What a frame shows, without the moment it was made for. */
+  const shown = (f: ReturnType<Scene['frameAt']>) =>
+    JSON.stringify({ ...f, byId: null, monitors: [...f.monitors] })
+
+  it('has everybody in place at once, through the whole story', () => {
+    const { scene, advance } = play(0.1)
+    scene.setStill(true, 0.1)
+    for (let t = 0.2; t < LOOP; t += 0.2) {
+      advance(t)
+      const f = scene.frameAt(t)
+      expect(f.envelopes, `at ${t}`).toEqual([])
+      for (const c of f.chars) {
+        expect(c.pose.walking || c.pose.hop || c.speech !== null, `${c.agent.name} at ${t}`).toBe(false)
+        expect(c.pose.spot, `${c.agent.name} at ${t}`).toBe(scene.motionOf(c.id)?.target?.id)
+      }
+    }
+  })
+
+  it('looks the same until something happens', () => {
+    const { scene, id } = play(0.1)
+    scene.setStill(true, 0.1)
+    const { scene: later, advance } = play(0.1)
+    later.setStill(true, 0.1)
+    advance(24)
+    expect(later.frameAt(24).byId.get(id('db-migrator'))?.needs).toBe('approval')
+    for (const s of [scene, later]) expect(shown(s.frameAt(24.7))).toBe(shown(s.frameAt(24)))
+  })
+
+  it('puts people who are on their way to where they go, and lets them walk again afterwards', () => {
+    const { scene, id, advance } = play(15)
+    expect(scene.frameAt(15).byId.get(id('frontend'))?.pose.walking).toBe(true)
+    scene.setStill(true, 15)
+    expect(scene.frameAt(15).byId.get(id('frontend'))?.inMeeting).toBe(true)
+    advance(32)
+    scene.setStill(false, 32)
+    advance(36)
+    const walked = [...Array(60).keys()].some((i) =>
+      scene.frameAt(32 + i / 5).chars.some((c) => c.pose.walking),
+    )
+    expect(walked).toBe(true)
   })
 })

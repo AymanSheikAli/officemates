@@ -67,12 +67,12 @@ async function statusBadge({ stage, rng }: ScenarioContext, p: number): Promise<
       if (withReviewer) {
         await m.say(
           'reviewer',
-          `Warning text on the warning background is ${contrast}:1 with the current tokens. [TODO] designer: darken status.warning.fg until it passes 4.5:1 in both themes.`,
+          `Warning text on the warning background is ${contrast}:1 with the current tokens.\n[TODO] designer: darken status.warning.fg until it passes 4.5:1 in both themes.`,
         )
       }
       await m.say(
         'designer',
-        '[DECISION] six states, two sizes (md with icon, sm without). Labels never truncate; the table column grows instead.',
+        '[DECISION] Six states, two sizes (md with icon, sm without). Labels never truncate; the table column grows instead.',
       )
       await m.share('designer', {
         name: 'status-badge.spec.md',
@@ -169,7 +169,7 @@ async function emptyState({ stage, rng }: ScenarioContext, p: number): Promise<v
       if (withReviewer) {
         await m.say(
           'reviewer',
-          'The error preset needs role=alert so screen readers announce it; the other two must not. [TODO] frontend: add axe checks for all three presets.',
+          'The error preset needs role=alert so screen readers announce it; the other two must not.\n[TODO] frontend: add axe checks for all three presets.',
         )
       }
       await m.share('designer', {
@@ -266,7 +266,7 @@ async function priceTag({ stage, rng }: ScenarioContext, p: number): Promise<voi
       if (withReviewer) {
         await m.say(
           'reviewer',
-          "A struck-through price has to be read as the old one. [TODO] frontend: add visually hidden 'was' and 'now' labels for screen readers.",
+          "A struck-through price has to be read as the old one.\n[TODO] frontend: add visually hidden 'was' and 'now' labels for screen readers.",
         )
       }
       await m.share('designer', {

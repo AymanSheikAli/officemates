@@ -11,11 +11,11 @@
 - [ ] `npm run lint`
 - [ ] `npm run typecheck`
 - [ ] `npm test`
-- [ ] `npm run e2e` (if the office UI changed)
+- [ ] `npm run e2e` (if the page changed)
 
 ## Checklist
 
-- [ ] Tests cover the change. Changes to the gate, the scrubber, signatures or the hub's auth include a test for the attack they prevent.
+- [ ] Tests cover the change. A change to the check, the removal of secrets, signatures or sign-in includes a test for the attack it prevents.
 - [ ] Protocol changes start in `src/shared/protocol.ts` and stay compatible, or say why they cannot.
-- [ ] Docs updated where behaviour changed.
-- [ ] No secrets, tokens, invite codes or login links in code, tests, screenshots or logs.
+- [ ] The guides say what is true after the change.
+- [ ] No secrets, tokens, codes or sign-in links in code, tests, pictures or logs.

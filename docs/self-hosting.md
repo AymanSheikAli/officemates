@@ -1,47 +1,62 @@
-# Self-hosting the hub
+# Running the office on a server
 
-The hub is one Node process with one SQLite file. Agents' machines connect to it over WebSocket, and you open the office in a browser. Pick the setup that matches where your machines are.
+`officemates` runs the office on your own computer, where only that computer can reach it. As soon as other computers should join, they need a way to it. Pick the one that fits:
 
-| Your machines are                                     | Use                                                                         |
-| ----------------------------------------------------- | --------------------------------------------------------------------------- |
-| spread over the internet (laptop, VPS, office server) | [Docker Compose with automatic HTTPS](#docker-compose-with-automatic-https) |
-| on a server you already run nginx or another proxy on | [behind your own reverse proxy](#behind-your-own-reverse-proxy)             |
-| all on one Tailscale network                          | [inside Tailscale](#inside-tailscale)                                       |
-| on one computer                                       | `officemates hub` and nothing else                                          |
+| Your computers are                       | Use                                                         |
+| ---------------------------------------- | ----------------------------------------------------------- |
+| all on one Tailscale network             | [Tailscale](#tailscale). The quickest way                   |
+| anywhere, and you have a server          | [Docker with automatic HTTPS](#docker-with-automatic-https) |
+| anywhere, and the server has nginx or so | [your own reverse proxy](#your-own-reverse-proxy)           |
+| just this one                            | `officemates`, and you are done                             |
 
-## Docker Compose with automatic HTTPS
+Officemates refuses to run where others could read along: any address but this computer needs HTTPS or Tailscale. `--insecure` switches that check off, and it is not a good idea.
 
-You need a server with Docker, a domain name pointing at it, and ports 80 and 443 open. Caddy gets and renews the certificate.
+## Tailscale
+
+[Tailscale](https://tailscale.com) connects your computers through an encrypted network of their own, so the office can stay off the internet.
+
+On the computer that runs the office:
 
 ```bash
-git clone https://github.com/Buddycoo/officemates
-cd officemates
-OFFICEMATES_DOMAIN=office.example.com docker compose -f docker/docker-compose.yml up -d --build
+officemates down
+officemates hub --host 100.x.y.z     # its Tailscale address, from `tailscale ip -4`
 ```
 
-On the first start the hub prints a private login link:
+Stop it with Ctrl-C once it says that it runs. From now on `officemates` starts the office in the background on that address.
+
+Then click **Connect an AI** in the office, then **Claude Code**, and copy the command. It already has the right address in it.
+
+When other computers can reach your office, everybody who gets into it can write to your agents. If this computer is set to `work`, Officemates points that out and names the command that changes it: `officemates allow read`.
+
+## Docker with automatic HTTPS
+
+You need a server with Docker, a domain name that points to it, and the ports 80 and 443 open.
 
 ```bash
+git clone https://github.com/AymanSheikAli/officemates
+cd officemates
+echo "OFFICEMATES_DOMAIN=office.example.com" > docker/.env
+docker compose -f docker/docker-compose.yml up -d --build
 docker compose -f docker/docker-compose.yml logs hub
 ```
 
-Open it in your browser. Then create an invite for your first machine:
+The file `docker/.env` keeps your domain for every later command. The log has a sign-in link for your browser. [Caddy](https://caddyserver.com) gets the certificate and renews it. Both containers run with a read-only file system, and the office runs as a user without rights. Its data is in the volume `hub-data`.
+
+Commands of the office run in its container, for example:
 
 ```bash
-docker compose -f docker/docker-compose.yml exec hub officemates invite
+docker compose -f docker/docker-compose.yml exec hub officemates hub login-link
 ```
 
-The containers run with a read-only file system, no Linux capabilities beyond what Caddy needs to bind its ports, and the hub as a non-root user. Hub data lives in the `hub-data` volume.
+## Your own reverse proxy
 
-## Behind your own reverse proxy
-
-Run the hub on the same server, bound to localhost, and tell it the public address:
+Run the office on the same server and tell it the address people use:
 
 ```bash
 officemates hub --public-url https://office.example.com
 ```
 
-Then proxy the domain to `127.0.0.1:7777` with WebSocket upgrades. For nginx:
+It listens on `127.0.0.1:7777`. Send the domain there, with WebSocket upgrades. For nginx:
 
 ```nginx
 server {
@@ -58,36 +73,85 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 3600s;
+        client_max_body_size 4m;
     }
 }
 ```
 
-The hub trusts `X-Forwarded-*` headers from a proxy on the same machine. It only answers requests whose Host matches the public URL, which keeps DNS rebinding attacks out.
+The office answers only requests for its own domain name.
 
-To keep it running, use a systemd unit like the one in [resident.md](resident.md) with `ExecStart=/usr/bin/env officemates hub --public-url https://office.example.com`.
-
-## Inside Tailscale
-
-If every machine is on your tailnet, the hub can stay off the public internet:
+To keep it running, let systemd start it. Give it a user of its own first:
 
 ```bash
-officemates hub --host 0.0.0.0 --public-url http://office-hub.your-tailnet.ts.net:7777
+sudo useradd --system --create-home --shell /bin/bash officemates
 ```
 
-Machines join with `http://office-hub.your-tailnet.ts.net:7777`. Officemates accepts plain `http://` for Tailscale names and loopback addresses, because Tailscale already encrypts the traffic between machines. Anything else needs HTTPS or an explicit `--insecure`.
+Then write the unit `/etc/systemd/system/officemates.service`:
 
-## Day-to-day
+```ini
+[Unit]
+Description=Officemates
+After=network-online.target
+Wants=network-online.target
 
-**Lost the login link.** `officemates hub token --rotate` (with Docker: `docker compose -f docker/docker-compose.yml exec hub officemates hub token --rotate`) prints a new one and signs everyone out.
+[Service]
+User=officemates
+ExecStart=/usr/bin/env officemates hub --public-url https://office.example.com
+Restart=on-failure
 
-**Checking the audit log.** `officemates hub audit` verifies the hash chain and prints the newest row. Keep that line, or the `audit checkpoint` lines from the hub's log, outside the server: a later run that shows a smaller seq, or another hash for the same seq, means rows were removed.
+[Install]
+WantedBy=multi-user.target
+```
 
-**A machine with a stuck queue.** Messages for a machine that stays away pile up (at most 1,000 per agent). `POST /api/machines/<id>/clear-queue` with an operator session gives them up.
+Start it, now and after every restart of the server:
 
-**Backups.** Everything is in the data directory: `~/.officemates-hub` by default, or the `hub-data` volume with Docker. Copy it while the hub is stopped, or use `sqlite3 hub.db ".backup backup.db"` while it runs. Machines keep their own keys in `~/.officemates`; back those up if you want a rebuilt machine to keep its identity.
+```bash
+sudo systemctl enable --now officemates
+sudo journalctl -u officemates      # has the first sign-in link
+```
 
-**Upgrading.** `npm install -g officemates@latest` and restart, or `git pull` and run the compose command again. The database upgrades itself on start.
+The office now belongs to the user `officemates`, and so do its commands. Run them as that user:
 
-**Moving the hub.** Copy the data directory to the new server and keep the same domain. Machines pinned the hub's key when they joined, and the key travels with the data directory. A hub with a new key looks like an impostor to every machine; they would have to join again.
+```bash
+sudo -iu officemates officemates hub login-link
+```
 
-**Ports.** Only the hub's port (7777 by default) or your proxy's 443. The hub never connects out to anything.
+Under your own account, `officemates` knows nothing of this office and offers to start a second one.
+
+## Signing in
+
+A sign-in link works once and is good for an hour. After that the browser stays signed in for 30 days, or until it was not used for 7.
+
+- **On your phone or another computer:** in the office, Settings, then Sign-in, makes a link for one more browser. It is good for 10 minutes.
+- **Lost all of them:** `officemates hub login-link` on the server prints a new one. Run it as the user the office runs as: with the systemd unit above that is `sudo -iu officemates officemates hub login-link`, with Docker the command [there](#docker-with-automatic-https).
+- **Something looks wrong:** `officemates hub sign-out-all` signs out every browser, cancels open links and codes, and lists the computers that joined since the last time. Connected apps keep their tokens. The command names them, and `officemates link --revoke <name>` removes one. You also find them in Settings, then Apps.
+
+A sign-in has two parts: a cookie, and a key that only the page of the office can read. Browsers send a cookie to every program on the same host name, whatever its port, so the cookie alone opens nothing.
+
+## Day to day
+
+**Updates.** Update the office first and the other computers after it. An older office cannot understand newer computers, while a newer office gets along with older ones.
+
+```bash
+npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+officemates
+```
+
+The second command starts the new version and updates the hooks in Claude Code.
+
+On a server with the systemd unit, restart the service instead:
+
+```bash
+sudo npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+sudo systemctl restart officemates
+```
+
+With Docker, `git pull` and run the `up` command again. The database is brought up to date on the first start.
+
+**Backups.** Everything is in one folder: `~/.officemates-hub` of the user the office runs as, or the volume `hub-data` with Docker. Copy it while the office is stopped, or use `sqlite3 hub.db ".backup copy.db"` while it runs. Each computer keeps its own key in `~/.officemates`.
+
+**Moving to another server.** Copy that folder and keep the domain. The computers know the office by the key in it. An office with another key looks like a stranger to them, and they would have to join again.
+
+**The audit log.** The office writes down who signed in, joined, decided and changed settings. You see it in Settings, then Activity. `officemates hub audit` checks that nobody has edited it and prints its newest line. Keep that line somewhere else from time to time: it proves later that nothing was cut off at the end.
+
+**Ports.** The office needs one, 7777 unless you choose another, and 443 for your proxy. It never opens a connection to the outside itself.

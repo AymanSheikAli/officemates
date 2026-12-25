@@ -1,12 +1,20 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { canonicalJson } from '../shared/canonical'
 import { writeJsonAtomic } from '../shared/config'
 import { homePaths } from '../shared/paths'
 import { MCP_SERVER_NAME } from './claude-hooks'
+import {
+  type Added,
+  backUp,
+  isOurGroup,
+  isRecord,
+  removeFile,
+  same,
+  stripOurs,
+  writeFileAtomic,
+} from './claude-settings'
 import type { InstallPlan } from './self'
-import { backupTimestamp, writeFileAtomic } from './setup-claude'
 import { CliError } from './ui'
 
 // `officemates setup codex` (experimental): an [mcp_servers.officemates] block in config.toml, inside
@@ -93,16 +101,6 @@ export function codexHookGroups(plan: InstallPlan): Record<string, CodexGroup[]>
     out[event] = [{ hooks: [{ type: 'command', command, timeout }] }]
   }
   return out
-}
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
-function same(a: unknown, b: unknown): boolean {
-  try {
-    return canonicalJson(a ?? null) === canonicalJson(b ?? null)
-  } catch {
-    return JSON.stringify(a) === JSON.stringify(b)
-  }
 }
 
 export interface CodexManifest {
@@ -206,21 +204,18 @@ export function applyCodexSetup(p: CodexSetupPlan, home: string): void {
   // Before the first change, keep exact copies of both files (setup claude does the same).
   const backupPaths = prev?.backupPaths ? [...prev.backupPaths] : []
   if (!prev) {
-    const stamp = backupTimestamp()
     for (const [path, text] of [
       [p.configPath, configText],
       [p.hooksPath, hooksText],
     ] as const) {
-      if (text === undefined) continue
-      const backup = `${path}.officemates-backup-${stamp}`
-      writeFileSync(backup, text, { mode: 0o600, flag: 'wx' })
-      backupPaths.push(backup)
+      if (text !== undefined) backupPaths.push(backUp(path, text))
     }
   }
   const base = stripCodexBlock(configText ?? '').text.replace(/\n*$/, '')
   writeFileAtomic(p.configPath, `${base ? `${base}\n\n` : ''}${p.block}\n`, 0o600)
 
-  const cleaned = prev ? stripCodexHooks(json, prev.groups, prev.createdEvents) : json
+  const cleaned = stripOurs(json, addedHooks(prev, p.groups))
+  const originalHooks = same(cleaned, json) ? hooksText : `${JSON.stringify(cleaned, null, 2)}\n`
   const hooks: Record<string, unknown> = isRecord(cleaned.hooks) ? cleaned.hooks : {}
   const createdEvents = prev ? [...prev.createdEvents] : []
   for (const [event, groups] of Object.entries(p.groups)) {
@@ -245,8 +240,8 @@ export function applyCodexSetup(p: CodexSetupPlan, home: string): void {
       ? prev.hooksOriginalText !== undefined
         ? { hooksOriginalText: prev.hooksOriginalText }
         : {}
-      : hooksText !== undefined
-        ? { hooksOriginalText: hooksText }
+      : originalHooks !== undefined
+        ? { hooksOriginalText: originalHooks }
         : {}),
     ...(backupPaths.length > 0 ? { backupPaths } : {}),
     groups: p.groups,
@@ -255,23 +250,15 @@ export function applyCodexSetup(p: CodexSetupPlan, home: string): void {
   writeJsonAtomic(codexManifestPath(home), manifest)
 }
 
-function stripCodexHooks(
-  json: Record<string, unknown>,
-  groups: Record<string, CodexGroup[]>,
-  createdEvents: string[],
-): Record<string, unknown> {
-  const out = structuredClone(json)
-  if (!isRecord(out.hooks)) return out
-  const hooks = out.hooks
-  for (const [event, list] of Object.entries(hooks)) {
-    if (!Array.isArray(list)) continue
-    const ours = groups[event] ?? []
-    const kept = list.filter((g) => !ours.some((o) => same(o, g)))
-    if (kept.length === 0 && createdEvents.includes(event)) delete hooks[event]
-    else hooks[event] = kept
+/** What our hooks in hooks.json are: the recorded ones, or without a record what starts our programs. */
+function addedHooks(m: CodexManifest | undefined, planned: Record<string, CodexGroup[]> = {}): Added {
+  const groups = m?.groups ?? planned
+  return {
+    isOurs: (event, group) =>
+      (groups[event] ?? []).some((ours) => same(ours, group)) || (!m && isOurGroup(group)),
+    rules: { allow: [], deny: [] },
+    ...(m ? { createdEvents: m.createdEvents } : {}),
   }
-  if (Object.keys(hooks).length === 0) delete out.hooks
-  return out
 }
 
 export interface CodexUninstallResult {
@@ -291,26 +278,26 @@ export function uninstallCodex(home: string, env: NodeJS.ProcessEnv = process.en
     const stripped = stripCodexBlock(text)
     if (stripped.found) {
       result.configChanged = true
-      if (manifest?.createdConfig && !stripped.text.trim()) rmSync(configPath, { force: true })
+      if (manifest?.createdConfig && !stripped.text.trim()) removeFile(configPath)
       else writeFileAtomic(configPath, stripped.text, 0o600)
     }
   }
-  if (manifest && existsSync(hooksPath)) {
+  if (existsSync(hooksPath)) {
     const { json } = readHooksJson(hooksPath)
-    const cleaned = stripCodexHooks(json, manifest.groups, manifest.createdEvents)
+    const cleaned = stripOurs(json, addedHooks(manifest))
     if (!same(cleaned, json)) {
       result.hooksChanged = true
       let original: unknown
       try {
         original =
-          manifest.hooksOriginalText !== undefined
+          manifest?.hooksOriginalText !== undefined
             ? JSON.parse(manifest.hooksOriginalText || '{}')
             : undefined
       } catch {}
-      if (manifest.hooksOriginalText !== undefined && same(cleaned, original)) {
-        writeFileSync(hooksPath, manifest.hooksOriginalText)
-      } else if (manifest.createdHooks && Object.keys(cleaned).length === 0) {
-        rmSync(hooksPath, { force: true })
+      if (manifest?.hooksOriginalText !== undefined && same(cleaned, original)) {
+        writeFileAtomic(hooksPath, manifest.hooksOriginalText, 0o600)
+      } else if (manifest?.createdHooks && Object.keys(cleaned).length === 0) {
+        removeFile(hooksPath)
       } else {
         writeFileAtomic(hooksPath, `${JSON.stringify(cleaned, null, 2)}\n`, 0o600)
       }

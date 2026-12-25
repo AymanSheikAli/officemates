@@ -11,7 +11,7 @@ function params(event: string, agentId: string, payload: Record<string, unknown>
   return {
     vendor: 'claude-code',
     event,
-    payload: { hook_event_name: event, session_id: 'sess-1', ...payload },
+    payload: { hook_event_name: event, session_id: 'sess-1', permission_mode: 'default', ...payload },
     via: 'mcp_tool',
     agentId,
     pid: 1000,
@@ -67,7 +67,7 @@ describe('hook outputs per event', () => {
     expect(out.hookSpecificOutput.hookEventName).toBe('UserPromptSubmit')
     expect(out.hookSpecificOutput.additionalContext).toContain('Can you confirm the shape?')
     expect(out.systemMessage).toBe('Officemates: message from peer@other')
-    expect(r.turn).toEqual({ promptId: 'p1', peerInfluenced: true })
+    expect(r.turn).toEqual({ promptId: 'p1', peerInfluenced: true, colleagueText: true })
     expect(item.state).toBe('delivered')
     expect(item.via).toBe('UserPromptSubmit')
     const again = await run(u, params('UserPromptSubmit', a.agentId, { prompt_id: 'p2', prompt: 'next' }))
@@ -83,7 +83,9 @@ describe('hook outputs per event', () => {
   })
 
   it('operator messages trusted as the user do not make the turn peer-influenced', async () => {
-    const u = unitCore()
+    // 'user' takes both: this machine's setting and the office's (the default for both is 'peer').
+    const u = unitCore({ operatorTrust: 'user' })
+    u.core.mirror.policy = { ...u.core.mirror.policy, operatorTrust: 'user' }
     const a = await unitAgent(u)
     inject(u, a, { from: { kind: 'operator', operatorId: 'o_0123456789abcdef' } })
     const r = await run(u, params('UserPromptSubmit', a.agentId, { prompt_id: 'p1' }))
@@ -202,7 +204,8 @@ describe('hook outputs per event', () => {
   })
 
   it('PreToolUse (resident): risky calls hold for a hub approval and are denied without a hub', async () => {
-    const u = unitCore({ deps: { classify: () => risky } })
+    // The office decides only with policy.remoteApprovals on; then no hub means nobody can decide.
+    const u = unitCore({ deps: { classify: () => risky }, remoteApprovals: 'on' })
     const a = await unitAgent(u, { mode: 'resident' })
     await run(
       u,
@@ -232,7 +235,7 @@ describe('hook outputs per event', () => {
 
   it('PermissionRequest (resident): allows non-risky calls with the exact decision shape, denies risky ones without a hub', async () => {
     let next: Classification = safe
-    const u = unitCore({ deps: { classify: () => next } })
+    const u = unitCore({ deps: { classify: () => next }, remoteApprovals: 'on' })
     const a = await unitAgent(u, { mode: 'resident' })
     const allow = await run(
       u,
@@ -308,7 +311,7 @@ describe('hook outputs per event', () => {
     expect(a.status.state).toBe('idle')
   })
 
-  it('Stop with background tasks keeps the agent working; a paused hub never continues', async () => {
+  it('Stop ends the turn even with background tasks; a paused hub never continues', async () => {
     const u = unitCore()
     const a = await unitAgent(u)
     const bg = await run(
@@ -316,7 +319,8 @@ describe('hook outputs per event', () => {
       params('Stop', a.agentId, { stop_hook_active: 'false', background_tasks: '[{"id":"t"}]' }),
     )
     expect(bg.stdout).toBe('{}')
-    expect(a.status.state).toBe('working')
+    expect(a.status.state).toBe('idle')
+    expect(a.busy).toBe(false)
     u.core.mirror.setPaused(true)
     inject(u, a)
     expect((await run(u, params('Stop', a.agentId, { stop_hook_active: 'false' }))).stdout).toBe('{}')
@@ -326,7 +330,11 @@ describe('hook outputs per event', () => {
     const u = unitCore()
     const a = await unitAgent(u)
     await run(u, params('StopFailure', a.agentId, { error: 'rate_limit' }))
-    expect(a.status).toMatchObject({ state: 'idle', note: 'error' })
+    expect(a.status).toMatchObject({ state: 'idle', note: 'rate limit' })
+    // A subagent that still runs does not make a session busy whose turn is over.
+    await run(u, params('SubagentStart', a.agentId, { agent_id: 'w', agent_type: 'Explore' }))
+    expect(a.status.state).toBe('idle')
+    await run(u, params('UserPromptSubmit', a.agentId, { prompt_id: 'p1', prompt: 'look around' }))
     await run(u, params('SubagentStart', a.agentId, { agent_id: 'x', agent_type: 'Explore' }))
     expect(a.status).toMatchObject({
       state: 'working',

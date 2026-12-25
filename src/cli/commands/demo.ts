@@ -3,13 +3,14 @@ import { CliError, err, out, style } from '../ui'
 
 const HELP = `Usage: officemates demo [options]
 
-Starts a throwaway hub with three simulated machines and five agents that act out a short story
-(a question, a meeting, an artifact, an approval request) through the real hub protocol. Nothing
-is installed and no agents or accounts are needed. Ctrl-C stops it and deletes its data.
+Opens an office with five made-up agents on three made-up computers. They ask each other things, meet,
+share a file and need your permission. Write to them, and they answer. No real agent takes part, and
+nothing is installed. Ctrl-C stops it and deletes its data.
 
 Options:
-  --port <n>    port for the demo hub (default 7777, or a free port when it is taken)
+  --port <n>    port to listen on (default 7777, or a free one when it is taken)
   --host <addr> address to bind (default 127.0.0.1)
+  --insecure    allow a --host other computers reach over plain http (not recommended)
   --no-open     do not open the browser
   --seed <n>    replay the same story choices
   --fast        play everything about 16x faster`
@@ -21,6 +22,7 @@ export async function run(argv: string[]): Promise<number> {
     {
       port: { type: 'string' },
       host: { type: 'string' },
+      insecure: { type: 'boolean' },
       'no-open': { type: 'boolean' },
       seed: { type: 'string' },
       fast: { type: 'boolean' },
@@ -42,12 +44,13 @@ export async function run(argv: string[]): Promise<number> {
   const demo = await startDemo({
     ...(port !== undefined ? { port } : {}),
     ...(values.host ? { host: values.host } : {}),
+    ...(values.insecure === true ? { insecure: true } : {}),
     ...(seed !== undefined ? { seed } : {}),
     fast: values.fast === true,
     open: values['no-open'] !== true,
   })
   out(`${style.bold('Officemates demo')} is running: ${style.cyan(demo.loginUrl)}`)
-  out(style.dim(`Simulated machines and agents, real hub protocol (seed ${demo.seed}). Ctrl-C stops it.`))
+  out(style.dim(`The computers and agents in it are made up (seed ${demo.seed}). Ctrl-C stops it.`))
   await new Promise<void>((resolve) => {
     for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.once(sig, () => resolve())
   })

@@ -1,0 +1,849 @@
+/* Messages, and the quiet lines between them. */
+
+.chat,
+.page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.column {
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 0 24px;
+
+  .narrow & {
+    padding: 0 14px;
+  }
+}
+
+.stream-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+/* The rows measure their place from here, so nothing between this box and them may be positioned. */
+.stream {
+  position: relative;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-anchor: none;
+  outline-offset: -2px;
+
+  .column {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+    padding-top: 12px;
+    padding-bottom: 18px;
+  }
+
+  /* As high without words as with them: what is below must not move. */
+  .top {
+    min-height: 40px;
+    margin-top: auto;
+    padding: 10px 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 20px;
+    text-align: center;
+  }
+}
+
+.to-end {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  border-radius: 20px;
+  box-shadow: var(--shadow);
+  transform: translateX(-50%);
+}
+
+.day,
+.new {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin: 20px 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+
+  &::before,
+  &::after {
+    flex: 1;
+    height: 1px;
+    background: var(--line);
+    content: "";
+  }
+}
+
+.new {
+  margin: 14px 0 0;
+  color: var(--accent);
+  font-weight: 650;
+
+  &::before,
+  &::after {
+    background: currentcolor;
+    opacity: 0.45;
+  }
+
+  &::after {
+    flex: 0 0 12px;
+  }
+}
+
+/* ---------- a message ---------- */
+
+.msg {
+  position: relative;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  column-gap: 12px;
+  padding: 3px 0;
+  border-radius: 10px;
+
+  &.head {
+    margin-top: 16px;
+  }
+
+  .face {
+    grid-row: 1 / span 2;
+    padding-top: 2px;
+  }
+
+  .by {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    min-width: 0;
+    color: var(--muted);
+    font-size: 13px;
+
+    > * {
+      flex: none;
+    }
+  }
+
+  .name {
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: 650;
+
+    &:is(button):hover {
+      text-decoration: underline;
+    }
+  }
+
+  .to {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .text {
+    grid-column: 2;
+    min-width: 0;
+  }
+
+  .note {
+    margin-top: 4px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .text > .btn {
+    margin-top: 8px;
+  }
+
+  time {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .beside {
+    align-self: start;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 22px;
+    opacity: 0;
+    text-align: right;
+  }
+
+  &:hover .beside {
+    opacity: 1;
+  }
+
+  &.asks .text {
+    padding: 10px 14px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+    border-radius: 4px 14px 14px;
+    background: var(--card);
+  }
+
+  &.asks .by {
+    margin-bottom: 4px;
+  }
+
+  &.lit {
+    animation: lit 1.8s ease;
+  }
+}
+
+@keyframes lit {
+  0%,
+  45% {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 6px var(--accent-soft);
+  }
+}
+
+.msg-actions {
+  position: absolute;
+  z-index: 1;
+  top: -10px;
+  right: 0;
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 2px 8px rgba(60, 40, 20, 0.12);
+  opacity: 0;
+
+  .msg:is(:hover, :focus-within) & {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    display: none;
+  }
+}
+
+/* What the person wrote. */
+.msg.mine {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+
+  .by {
+    gap: 6px;
+    align-items: flex-end;
+    max-width: calc(100% - 8px);
+    margin: 0 4px 3px;
+    font-size: 12px;
+
+    /* All of it, because it says who got the message. Two agents with one name need two lines on a phone. */
+    .to {
+      overflow: visible;
+      overflow-wrap: anywhere;
+      text-align: end;
+      white-space: normal;
+    }
+  }
+
+  .bubble {
+    min-width: 0;
+    max-width: min(88%, 620px);
+    padding: 9px 15px;
+    border-radius: 18px 18px 5px;
+    background: var(--accent-soft);
+  }
+
+  &.sending .bubble {
+    opacity: 0.7;
+  }
+
+  &.failed .bubble {
+    background: var(--bad-soft);
+    box-shadow: inset 0 0 0 1px var(--bad);
+  }
+
+  .line {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    justify-content: flex-end;
+    width: 100%;
+  }
+
+  /* Only the first of a group says who it went to and when. The others say when on hover, and for as long
+     as somebody has not read them. */
+  .beside {
+    display: flex;
+    flex: none;
+    gap: 5px;
+    align-items: center;
+    align-self: center;
+
+    &:has(.open) {
+      opacity: 1;
+    }
+  }
+
+  .msg-actions {
+    position: static;
+    flex: none;
+    border-color: transparent;
+    background: none;
+    box-shadow: none;
+  }
+}
+
+/* In the middle of the line the time is in, also beside a label of two lines. */
+.receipt {
+  display: grid;
+  align-content: center;
+  align-self: flex-end;
+  height: 1lh;
+
+  .icon {
+    display: block;
+    width: 15px;
+    height: 15px;
+  }
+
+  &.read {
+    color: var(--ok);
+  }
+}
+
+.failure {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 6px;
+  color: var(--bad);
+  font-size: 13px;
+
+  .icon {
+    width: 15px;
+    height: 15px;
+    margin-right: 5px;
+    vertical-align: -3px;
+  }
+}
+
+.quote {
+  display: block;
+  width: 100%;
+  margin: 2px 0 6px;
+  padding: 2px 0 2px 10px;
+  overflow: hidden;
+  border-left: 3px solid var(--edge);
+  color: var(--muted);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  b {
+    margin-right: 4px;
+    font-weight: 600;
+  }
+
+  &:is(button):hover {
+    border-color: var(--accent);
+    color: var(--ink);
+  }
+}
+
+.file-chip {
+  display: inline-flex;
+  gap: 9px;
+  align-items: center;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 8px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: 14px;
+
+  &:hover {
+    border-color: var(--edge);
+  }
+
+  .icon {
+    color: var(--accent);
+  }
+
+  .name {
+    min-width: 0;
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .meta {
+    flex: none;
+    color: var(--muted);
+    font-size: 13px;
+  }
+}
+
+/* A long message shows its beginning until somebody opens it. */
+.folded .md {
+  max-height: 420px;
+  overflow: hidden;
+  mask-image: linear-gradient(#000 78%, transparent);
+}
+
+.unfold {
+  margin-top: 6px;
+}
+
+/* ---------- formatted text ---------- */
+
+.md {
+  overflow-wrap: break-word;
+
+  > * + * {
+    margin-top: 10px;
+  }
+
+  li > * + * {
+    margin-top: 4px;
+  }
+
+  :is(.h1, .h2, .h3, .h4, .h5, .h6) {
+    margin-top: 16px;
+    font-weight: 700;
+
+    &:first-child {
+      margin-top: 0;
+    }
+  }
+
+  .h1 {
+    font-size: 17px;
+  }
+
+  .h2 {
+    font-size: 16px;
+  }
+
+  :is(ul, ol) {
+    display: grid;
+    gap: 4px;
+  }
+
+  /* "[DECISION] …": the word in a column of its own, so that several lines read like a list. */
+  .marked {
+    display: flex;
+    gap: 10px;
+    align-items: baseline;
+
+    > span {
+      flex: none;
+      width: 62px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    > p {
+      flex: 1;
+      min-width: 0;
+    }
+
+    &[data-mark="decision"] > span {
+      color: var(--ok);
+      font-weight: 650;
+    }
+
+    & + & {
+      margin-top: 8px;
+    }
+  }
+
+  /* The room for the sign belongs to the item: each one can run in its own direction. */
+  li {
+    margin-inline-start: 24px;
+  }
+
+  ul {
+    list-style: disc;
+
+    ul {
+      list-style: circle;
+    }
+  }
+
+  ol {
+    list-style: decimal;
+  }
+
+  li::marker {
+    color: var(--muted);
+  }
+
+  .task {
+    list-style: none;
+
+    input {
+      float: inline-start;
+      margin: 4px 0 0;
+      margin-inline-start: -23px;
+    }
+  }
+
+  blockquote {
+    padding-inline-start: 12px;
+    border-inline-start: 3px solid var(--edge);
+    color: var(--muted);
+  }
+
+  hr {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+.tag {
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+
+  .mine & {
+    background: var(--card);
+  }
+}
+
+.code {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--code);
+
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 4px 0 14px;
+    color: var(--muted);
+    font-size: 12px;
+
+    .btn {
+      min-height: 26px;
+      border-color: transparent;
+      background: transparent;
+      color: inherit;
+
+      &:hover {
+        color: var(--ink);
+      }
+    }
+  }
+
+  pre {
+    max-height: 480px;
+    padding: 6px 14px 12px;
+    overflow: auto;
+    line-height: 1.55;
+    tab-size: 2;
+  }
+}
+
+.table {
+  overflow-x: auto;
+
+  table {
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+
+  :is(th, td) {
+    padding: 6px 12px;
+    border: 1px solid var(--line);
+    vertical-align: top;
+  }
+
+  th {
+    background: var(--hover);
+    font-weight: 600;
+  }
+}
+
+/* ---------- quiet lines ---------- */
+
+.event {
+  margin: 10px 0 0 44px;
+  color: var(--muted);
+  font-size: 13px;
+
+  .narrow & {
+    margin-left: 0;
+  }
+
+  > :is(button, div:not(.outcome)),
+  summary {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    max-width: 100%;
+    padding: 4px 8px;
+    border-radius: 8px;
+
+    > span:not(.faces, .sign) {
+      display: -webkit-box;
+      min-width: 0;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 3;
+    }
+
+    > .icon {
+      width: 16px;
+      height: 16px;
+    }
+
+    time {
+      flex: none;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+  }
+
+  > button:hover,
+  summary:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
+
+  b {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  summary {
+    width: fit-content;
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+  }
+
+  .faces .avatar {
+    width: 20px;
+    height: 20px;
+  }
+
+  .fields {
+    margin: 6px 8px 0;
+    color: var(--ink);
+  }
+}
+
+.sign {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--muted) 18%, transparent);
+  color: var(--muted);
+
+  &.yes {
+    background: color-mix(in srgb, var(--ok) 18%, transparent);
+    color: var(--ok);
+  }
+
+  &.no {
+    background: color-mix(in srgb, var(--bad) 16%, transparent);
+    color: var(--bad);
+  }
+
+  .icon {
+    width: 12px;
+    height: 12px;
+  }
+}
+
+.outcome,
+.result {
+  margin: 8px 0 0 8px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.result {
+  margin: 20px 0 0 44px;
+
+  h2 {
+    margin-bottom: 10px;
+    font-size: 15px;
+  }
+
+  .narrow & {
+    margin-left: 0;
+  }
+}
+
+/* ---------- who still has to answer ---------- */
+
+.still-to-answer {
+  display: grid;
+  gap: 6px;
+  margin-top: 18px;
+  color: var(--muted);
+  font-size: 14px;
+
+  li {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    padding-left: 4px;
+  }
+
+  b {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .rest {
+    padding-left: 38px;
+  }
+
+  .wait-approval {
+    color: var(--amber-text);
+  }
+}
+
+.dots::after {
+  content: "…";
+  animation: dots 1.4s steps(1) infinite;
+}
+
+@keyframes dots {
+  0% {
+    content: "";
+  }
+
+  25% {
+    content: ".";
+  }
+
+  50% {
+    content: "..";
+  }
+
+  75% {
+    content: "...";
+  }
+}
+
+/* ---------- nothing here yet ---------- */
+
+.empty {
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+  max-width: 440px;
+  margin: auto;
+  padding: 40px 0;
+  text-align: center;
+
+  > .icon {
+    width: 40px;
+    height: 40px;
+    color: var(--accent);
+  }
+
+  h2 {
+    font-size: 20px;
+  }
+
+  p {
+    color: var(--muted);
+    text-wrap: pretty;
+  }
+
+  .btn {
+    margin-top: 6px;
+  }
+}
+
+.ideas {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  max-width: 100%;
+
+  .btn {
+    max-width: 100%;
+    min-height: 38px;
+    margin: 0;
+    font-weight: 450;
+    white-space: normal;
+  }
+}
+
+.read-only {
+  flex: none;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+.about-meeting {
+  display: grid;
+  flex: none;
+  gap: 16px;
+  justify-items: start;
+  max-height: 46vh;
+  padding: 16px 20px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--line);
+  background: var(--side);
+  font-size: 14px;
+
+  h2 {
+    margin-bottom: 6px;
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 13px;
+  }
+
+  .people,
+  .files {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .people button {
+    display: flex;
+    gap: 7px;
+    align-items: center;
+    padding: 3px 11px 3px 4px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    background: var(--card);
+  }
+
+  .left {
+    opacity: 0.65;
+  }
+
+  .file-chip {
+    margin: 0;
+  }
+}

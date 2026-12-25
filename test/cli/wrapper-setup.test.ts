@@ -1,14 +1,24 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ALLOW_RULE, DENY_HOOK_RULE } from '../../src/cli/claude-hooks'
+import type { RunClaude } from '../../src/cli/claude-mcp'
 import type { InstallPlan } from '../../src/cli/self'
 import {
   applyClaudeSetup,
   describeClaudeSetup,
   planClaudeSetup,
-  type RunClaude,
   readManifest,
   uninstallClaude,
 } from '../../src/cli/setup-claude'
@@ -54,6 +64,8 @@ function fakeRunClaude(): { run: RunClaude; calls: string[][]; fail?: boolean } 
     },
   }
 }
+
+const ok: RunClaude = async () => ({ code: 0, stdout: '', stderr: '' })
 
 describe('officemates claude (per-run wrapper)', () => {
   it('starts claude with generated settings and mcp config, forwards args and the exit code', async () => {
@@ -217,7 +229,7 @@ describe('setup claude / uninstall claude', () => {
     expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8'))).toEqual({})
   })
 
-  it('without a manifest, lists what it would remove and touches nothing unless forced (review finding)', async () => {
+  it('without a manifest, lists what it would remove and touches nothing unless forced', async () => {
     const home = temp()
     const configDir = temp('om-claude-')
     // The user's own officemates setup (not made by `officemates setup`): their rules and server.
@@ -229,6 +241,8 @@ describe('setup claude / uninstall claude', () => {
     }
     const text = `${JSON.stringify(own, null, 2)}\n`
     writeFileSync(join(configDir, 'settings.json'), text)
+    const servers = { officemates: { type: 'stdio', command: '/x/officemates', args: ['mcp'] } }
+    writeFileSync(join(configDir, '.claude.json'), JSON.stringify({ mcpServers: servers }))
     const fake = fakeRunClaude()
     const r = await uninstallClaude(home, fake.run, env(configDir))
     expect(r.needsForce).toBe(true)
@@ -246,6 +260,94 @@ describe('setup claude / uninstall claude', () => {
       applyClaudeSetup(planClaudeSetup({ plan, home, env: env(configDir) }), home, fakeRunClaude().run),
     ).rejects.toThrow(/not valid JSON/)
     expect(readFileSync(join(configDir, 'settings.json'), 'utf8')).toBe('{ "model": ')
+  })
+
+  it('changes the file behind a link and keeps the link, also when undoing it', async () => {
+    const original = '{"model":"opus"}\n'
+    for (const exists of [true, false]) {
+      const home = temp()
+      const configDir = temp('om-claude-')
+      const dotfiles = temp('om-dotfiles-')
+      const target = join(dotfiles, 'settings.json')
+      const link = join(configDir, 'settings.json')
+      if (exists) writeFileSync(target, original)
+      symlinkSync(target, link)
+      const { run } = fakeRunClaude()
+      await applyClaudeSetup(planClaudeSetup({ plan, home, env: env(configDir) }), home, run)
+      expect(readlinkSync(link)).toBe(target)
+      expect(readFileSync(target, 'utf8')).toContain(ALLOW_RULE)
+      await uninstallClaude(home, run, env(configDir))
+      expect(readlinkSync(link)).toBe(target)
+      if (exists) expect(readFileSync(target, 'utf8')).toBe(original)
+      else expect(existsSync(target)).toBe(false)
+    }
+  })
+
+  it('takes over an earlier setup whose record is lost, wherever it was installed', async () => {
+    const configDir = temp('om-claude-')
+    const path = join(configDir, 'settings.json')
+    const own = { matcher: 'Bash', hooks: [{ type: 'command', command: 'my-guard' }] }
+    writeFileSync(path, JSON.stringify({ model: 'opus', hooks: { PreToolUse: [own], Notification: [] } }))
+    const old: InstallPlan = {
+      ...plan,
+      mcp: { command: '/old/node', args: ['/old/officemates/dist/cli.mjs', 'mcp'] },
+      hook: (event) => ({ command: '/old/node', args: ['/old/officemates/dist/hook.mjs', event] }),
+    }
+    await applyClaudeSetup(planClaudeSetup({ plan: old, home: temp(), env: env(configDir) }), temp(), ok)
+    writeFileSync(
+      join(configDir, '.claude.json'),
+      JSON.stringify({ mcpServers: { officemates: { type: 'stdio', ...old.mcp } } }),
+    )
+
+    const home = temp()
+    const fake = fakeRunClaude()
+    const result = await applyClaudeSetup(
+      planClaudeSetup({ plan, home, env: env(configDir) }),
+      home,
+      fake.run,
+    )
+    expect(result.mcpRegistered).toBe(true)
+    expect(fake.calls.map((c) => c[1])).toEqual(['remove', 'add'])
+    expect(readFileSync(path, 'utf8')).not.toContain('/old/')
+    await uninstallClaude(home, fake.run, env(configDir))
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
+      model: 'opus',
+      hooks: { PreToolUse: [own], Notification: [] },
+    })
+  })
+
+  it('can be undone when it was stopped while Claude Code registered the server', async () => {
+    const home = temp()
+    const configDir = temp('om-claude-')
+    writeFileSync(join(configDir, 'settings.json'), '{"model":"opus"}')
+    const stopped: RunClaude = async () => {
+      throw new Error('stopped')
+    }
+    const p = planClaudeSetup({ plan, home, env: env(configDir) })
+    await expect(applyClaudeSetup(p, home, stopped)).rejects.toThrow('stopped')
+    const un = await uninstallClaude(home, ok, env(configDir))
+    expect(un.restoredOriginal).toBe(true)
+  })
+
+  it('does not say Done while another server has the name, and doctor says what to do', async () => {
+    const root = temp('om-home-')
+    const e = cleanEnv({
+      HOME: root,
+      OFFICEMATES_HOME: undefined,
+      OFFICEMATES_CLAUDE_BIN: writeFakeClaude(root),
+      FAKE_CLAUDE_LOG: join(root, 'log.jsonl'),
+    })
+    const foreign = { type: 'stdio', command: '/x/other-tool', args: ['serve'] }
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ mcpServers: { officemates: foreign } }))
+    const setup = await runCli(['setup', 'claude', '--yes'], { env: e })
+    expect(setup.code).toBe(1)
+    expect(setup.stdout).not.toMatch(/Done/)
+    expect(setup.stderr).toContain('claude mcp remove --scope user officemates')
+    const doctor = await runCli(['doctor'], { env: e })
+    expect(doctor.stdout).toContain('another MCP server has the name officemates')
+    await runCli(['uninstall', 'claude'], { env: e })
+    const { mcpServers } = JSON.parse(readFileSync(join(root, '.claude.json'), 'utf8'))
+    expect(mcpServers).toEqual({ officemates: foreign })
   })
 
   it('runs end to end through the CLI with --yes on a temp HOME and a fake claude', async () => {
@@ -275,6 +377,27 @@ describe('setup claude / uninstall claude', () => {
       .split('\n')
       .map((l) => (JSON.parse(l) as { args: string[] }).args.slice(0, 2).join(' '))
     expect(calls).toEqual(['mcp add', 'mcp remove'])
+  })
+})
+
+describe('uninstall claude when nothing is left', () => {
+  it('says so, also the second time', async () => {
+    const root = temp()
+    const e = cleanEnv({
+      HOME: root,
+      OFFICEMATES_HOME: join(root, '.officemates'),
+      CLAUDE_CONFIG_DIR: join(root, '.claude'),
+      OFFICEMATES_CLAUDE_BIN: writeFakeClaude(root),
+      FAKE_CLAUDE_LOG: join(root, 'log'),
+    })
+    const nothing = {
+      code: 0,
+      stdout: 'Officemates was not set up for Claude Code here; nothing to remove.\n',
+    }
+    expect(await runCli(['uninstall', 'claude'], { env: e })).toMatchObject(nothing)
+    expect((await runCli(['setup', 'claude', '--yes'], { env: e })).code).toBe(0)
+    expect((await runCli(['uninstall', 'claude'], { env: e })).stdout).toContain('Done.')
+    expect(await runCli(['uninstall', 'claude'], { env: e })).toMatchObject(nothing)
   })
 })
 
@@ -323,7 +446,7 @@ describe('setup codex / uninstall codex (experimental)', () => {
     )
   })
 
-  it('backs up config.toml and hooks.json before the first change and says so (review finding)', () => {
+  it('backs up config.toml and hooks.json before the first change and says so', () => {
     const home = temp()
     const codexHome = temp('om-codex-')
     const original = 'model = "gpt-5"\n'
@@ -344,6 +467,29 @@ describe('setup codex / uninstall codex (experimental)', () => {
     // A second setup keeps the first backup instead of making another.
     applyCodexSetup(planCodexSetup(plan, home, { CODEX_HOME: codexHome }), home)
     expect(readdirSync(codexHome).filter((f) => f.includes('.officemates-backup-'))).toHaveLength(2)
+  })
+
+  it('keeps links, and takes over hooks whose record is lost', () => {
+    const codexHome = temp('om-codex-')
+    const dotfiles = temp('om-dotfiles-')
+    const original = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'notify-me' }] }] } }
+    writeFileSync(join(dotfiles, 'hooks.json'), JSON.stringify(original))
+    symlinkSync(join(dotfiles, 'hooks.json'), join(codexHome, 'hooks.json'))
+    symlinkSync(join(dotfiles, 'config.toml'), join(codexHome, 'config.toml'))
+    const env = { CODEX_HOME: codexHome }
+    const old: InstallPlan = {
+      ...plan,
+      hook: (e) => ({ command: 'node', args: ['/old/officemates/hook.mjs', e] }),
+    }
+    applyCodexSetup(planCodexSetup(old, temp(), env), temp())
+    const home = temp()
+    applyCodexSetup(planCodexSetup(plan, home, env), home)
+    expect(readFileSync(join(dotfiles, 'hooks.json'), 'utf8')).not.toContain('/old/')
+    expect(readFileSync(join(dotfiles, 'config.toml'), 'utf8')).toContain(CODEX_BLOCK_BEGIN)
+    uninstallCodex(home, env)
+    for (const f of ['hooks.json', 'config.toml'])
+      expect(readlinkSync(join(codexHome, f))).toBe(join(dotfiles, f))
+    expect(JSON.parse(readFileSync(join(dotfiles, 'hooks.json'), 'utf8'))).toEqual(original)
   })
 
   it('quotes shell words and strips only the managed block', () => {

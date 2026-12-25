@@ -7,7 +7,15 @@ import WebSocket from 'ws'
 import { type DemoHandle, startDemo } from '../../src/demo'
 import { isOfficematesError } from '../../src/shared/errors'
 import { silentLogger } from '../../src/shared/log'
-import { type HubToUiFrame, HubToUiFrameSchema, type UiToHubFrame } from '../../src/shared/protocol'
+import {
+  type HubToUiFrame,
+  HubToUiFrameSchema,
+  NO_PAGE_KEY,
+  PAGE_KEY_HEADER,
+  TEAM_ROOM_ID,
+  UI_PROTOCOL,
+  type UiToHubFrame,
+} from '../../src/shared/protocol'
 import { assertValidOpenApi, type Obj } from './checks'
 import { readYaml } from './yaml-reader'
 
@@ -24,20 +32,27 @@ const HANDLES = [
   'reviewer@ci-runner',
 ]
 
-async function login(demo: DemoHandle): Promise<string> {
+/** What a signed-in browser sends with every request. */
+interface SignedIn {
+  cookie: string
+  [PAGE_KEY_HEADER]: string
+}
+
+async function login(demo: DemoHandle): Promise<SignedIn> {
   const token = decodeURIComponent(new URL(demo.loginUrl).hash.replace(/^#t=/, ''))
   const res = await fetch(new URL('/api/login', demo.url), {
     method: 'POST',
-    headers: { 'content-type': 'application/json', origin: demo.url },
+    headers: { 'content-type': 'application/json', origin: demo.url, [PAGE_KEY_HEADER]: NO_PAGE_KEY },
     body: JSON.stringify({ token }),
   })
   expect(res.status).toBe(200)
   const cookie = res.headers.getSetCookie()[0]?.split(';')[0] ?? ''
   expect(cookie).toMatch(/^om_session=/)
-  return cookie
+  const { pageKey } = (await res.json()) as { pageKey: string }
+  return { cookie, [PAGE_KEY_HEADER]: pageKey }
 }
 
-/** An operator browser tab: cookie + same-origin WebSocket, every frame validated against the protocol. */
+/** An operator browser tab: a session + same-origin WebSocket, every frame validated against the protocol. */
 class Ui {
   readonly frames: HubToUiFrame[] = []
   readonly invalid: string[] = []
@@ -55,9 +70,10 @@ class Ui {
     })
   }
 
-  static open(demo: DemoHandle, cookie?: string, origin: string = demo.url): Promise<Ui> {
-    const ws = new WebSocket(`${demo.url.replace(/^http/, 'ws')}/ws/ui`, {
-      headers: cookie ? { cookie } : {},
+  static open(demo: DemoHandle, session?: SignedIn, origin: string = demo.url): Promise<Ui> {
+    const protocols = session ? [UI_PROTOCOL, session[PAGE_KEY_HEADER]] : []
+    const ws = new WebSocket(`${demo.url.replace(/^http/, 'ws')}/ws/ui`, protocols, {
+      headers: session ? { cookie: session.cookie } : {},
       origin,
     })
     return new Promise((resolve, reject) => {
@@ -116,13 +132,13 @@ class Ui {
 /** Fresh snapshots until `ok` holds: what a browser sees when it opens the page at that moment. */
 async function snapshotWhen(
   demo: DemoHandle,
-  cookie: string,
+  session: SignedIn,
   ok: (s: Snapshot) => boolean,
   timeoutMs: number,
 ): Promise<Snapshot> {
   const start = Date.now()
   for (;;) {
-    const ui = await Ui.open(demo, cookie)
+    const ui = await Ui.open(demo, session)
     const snap = await ui.wait((f) => (f.t === 'snapshot' ? f : undefined), 3_000, 'snapshot')
     ui.close()
     if (ok(snap)) return snap
@@ -138,13 +154,13 @@ const agentMessages = (ui: Ui, from = 0) =>
 
 describe('demo office in fast mode, against the real hub', () => {
   let demo: DemoHandle
-  let cookie: string
+  let browser: SignedIn
   let live: Ui
 
   beforeAll(async () => {
     demo = await startDemo({ port: 0, fast: true, seed: 20_261_112, logger: silentLogger })
-    cookie = await login(demo)
-    live = await Ui.open(demo, cookie)
+    browser = await login(demo)
+    live = await Ui.open(demo, browser)
   })
 
   afterAll(async () => {
@@ -158,20 +174,20 @@ describe('demo office in fast mode, against the real hub', () => {
     expect(demo.loginUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/login#t=[A-Za-z0-9_%-]{20,}$/)
     expect(new URL(demo.loginUrl).origin).toBe(demo.url)
     const session = (await (
-      await fetch(new URL('/api/session', demo.url), { headers: { cookie } })
+      await fetch(new URL('/api/session', demo.url), { headers: { ...browser } })
     ).json()) as Obj
     expect(session).toMatchObject({ authenticated: true, demo: true, hub: { name: 'Demo office' } })
   })
 
   it('refuses the operator socket without the session cookie or from another origin', async () => {
     await expect(Ui.open(demo)).rejects.toThrow(/401/)
-    await expect(Ui.open(demo, cookie, 'http://evil.example')).rejects.toThrow(/403/)
+    await expect(Ui.open(demo, browser, 'http://evil.example')).rejects.toThrow(/403/)
   })
 
   it('fills the office within seconds: 3 machines, 5 agents, a meeting, messages, an artifact, an approval', async () => {
     const snap = await snapshotWhen(
       demo,
-      cookie,
+      browser,
       (s) =>
         s.meetings.length > 0 &&
         s.approvals.length > 0 &&
@@ -232,7 +248,7 @@ describe('demo office in fast mode, against the real hub', () => {
 
     // The contract is real OpenAPI, served by the hub like any other artifact.
     const res = await fetch(new URL('/api/artifacts/orders.openapi.yaml?version=2', demo.url), {
-      headers: { cookie },
+      headers: { ...browser },
     })
     const body = (await res.json()) as { content: string }
     const doc = readYaml(body.content) as Obj
@@ -250,7 +266,7 @@ describe('demo office in fast mode, against the real hub', () => {
     // Fast mode keeps a 2 s operator window (8 s in real time).
     expect(decided.decidedAt! - decided.createdAt).toBeGreaterThanOrEqual(1_900)
     await live.wait(
-      (f) => (f.t === 'toast' && f.text.startsWith('Demo autopilot approved') ? f : undefined),
+      (f) => (f.t === 'toast' && f.text.startsWith('The demo allowed') ? f : undefined),
       5_000,
       'autopilot toast',
     )
@@ -271,11 +287,12 @@ describe('demo office in fast mode, against the real hub', () => {
     expect(ended.summary?.length ?? 0).toBeGreaterThan(40)
     const at = live.frames.length
     const res = await fetch(new URL(`/api/meetings/${ended.meetingId}/export`, demo.url), {
-      headers: { cookie },
+      headers: { ...browser },
     })
     const minutes = await res.text()
     expect(minutes).toContain('## Summary')
-    expect(minutes).toContain('[DECISION]')
+    // Agent text cannot become a link or a heading in the exported Markdown, so its brackets are escaped.
+    expect(minutes).toContain('\\[DECISION\\]')
     // Back to work: statuses with real commands and files after the meeting.
     const work = await live.wait(
       (f) =>
@@ -315,26 +332,57 @@ describe('demo office in fast mode, against the real hub', () => {
     expect(reply.to).toEqual({ kind: 'room', roomId: meeting.meetingId })
   })
 
-  it('shows a note on an agent the operator messages directly', async () => {
-    const frontend = live.snapshot?.agents.find((a) => a.handle === 'frontend@macbook-pro')
-    expect(frontend).toBeDefined()
+  it('answers the operator in the team chat: the agents that were picked, and nobody else', async () => {
+    const id = (handle: string) => live.snapshot?.agents.find((a) => a.handle === handle)?.agentId ?? ''
+    const picked = [id('designer@macbook-pro'), id('reviewer@ci-runner')]
     const at = live.frames.length
     live.send({
       t: 'operator.say',
-      to: { kind: 'agent', agentId: frontend!.agentId },
-      text: 'Ship it after lunch.',
+      to: { kind: 'room', roomId: TEAM_ROOM_ID },
+      recipients: picked,
+      text: 'What are you working on?',
     })
-    await live.wait(
-      (f) =>
-        f.t === 'agent.status' &&
-        f.agentId === frontend!.agentId &&
-        f.status.note === "reading the operator's note"
-          ? f
-          : undefined,
+    const mine = await live.wait(
+      (f) => (f.t === 'message' && f.message.text === 'What are you working on?' ? f.message : undefined),
       5_000,
-      'operator note',
+      'the message itself',
       at,
     )
+    const answers = () =>
+      live.frames
+        .slice(at)
+        .flatMap((f) => (f.t === 'message' && f.message.replyTo === mine.id ? [f.message] : []))
+    await expect.poll(() => answers().length, { timeout: 10_000 }).toBe(2)
+    await sleep(500)
+    expect(
+      answers()
+        .map((m) => m.fromLabel)
+        .sort(),
+    ).toEqual(['designer@macbook-pro', 'reviewer@ci-runner'])
+    for (const m of answers()) {
+      expect(m).toMatchObject({ type: 'answer', to: { kind: 'room', roomId: TEAM_ROOM_ID } })
+      expect(m.text).toMatch(/^I /)
+    }
+  })
+
+  it('hands over the file of a meeting, and shows a command and its explanation apart', async () => {
+    const file = await live.wait(
+      (f) =>
+        f.t === 'message' &&
+        f.message.artifact &&
+        'roomId' in f.message.to &&
+        f.message.to.roomId === TEAM_ROOM_ID
+          ? f.message
+          : undefined,
+      30_000,
+      'a file in the team chat',
+    )
+    expect(file.text).toMatch(/^The result of ".+" is ready to look at\.$/)
+    const [first] = live.of('approval.update')
+    const names = first?.approval.fields?.map((x) => x.name)
+    expect(names).toEqual(['command', 'description'])
+    expect(first?.approval.fields?.[0]?.value).not.toContain('\n')
+    expect(first?.approval.complete).toBe(true)
   })
 
   it('holds every agent message while the operator pauses the office', async () => {
@@ -419,7 +467,7 @@ describe('demo approvals with an operator watching', () => {
         'reaction to the refusal',
         after,
       )
-      expect(reaction.text).toMatch(/operator declined/i)
+      expect(reaction.text).toMatch(/was declined/)
       expect(reaction.text).not.toMatch(/^\[RESULT\]/)
       const ended = await ui.wait(
         (f) => (f.t === 'meeting.update' && f.meeting.status === 'ended' ? f.meeting : undefined),
@@ -427,8 +475,8 @@ describe('demo approvals with an operator watching', () => {
         'meeting end',
         after,
       )
-      expect(ended.summary).toMatch(/declined by the operator/)
-      expect(ui.of('toast').some((t) => t.text.startsWith('Demo autopilot'))).toBe(false)
+      expect(ended.summary).toMatch(/was declined/)
+      expect(ui.of('toast').some((t) => t.text.startsWith('The demo allowed'))).toBe(false)
       ui.close()
     } finally {
       await demo.close()

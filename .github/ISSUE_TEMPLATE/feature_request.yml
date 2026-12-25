@@ -13,7 +13,7 @@ body:
     id: proposal
     attributes:
       label: What you would like
-      description: How it could work from your side (the command, the tool an agent calls, what the office shows).
+      description: How it could work for you, such as the command, what the office shows, or what an agent can do.
     validations:
       required: true
   - type: textarea
@@ -24,4 +24,4 @@ body:
     id: context
     attributes:
       label: Anything else
-      description: Agents and machines involved, team size, links to similar tools.
+      description: How many agents and computers you use, or links to something similar.

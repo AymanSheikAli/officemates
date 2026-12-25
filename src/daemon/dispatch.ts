@@ -2,6 +2,8 @@ import { OfficematesError } from '../shared/errors'
 import {
   AgentRegisterParamsSchema,
   AgentUnregisterParamsSchema,
+  ApprovalsDecideParamsSchema,
+  ApprovalsListParamsSchema,
   HelloParamsSchema,
   type HelloResult,
   HookParamsSchema,
@@ -15,6 +17,7 @@ import type { DaemonCore } from './core'
 import { HookHandlers } from './hooks'
 import type { IpcConn, IpcDispatch } from './ipc-server'
 import { NOOP } from './outputs'
+import { residentWait } from './resident-wait'
 import { ToolHandlers } from './tools'
 
 // IPC method table. Every request is validated with zod (the socket is a trust boundary even though
@@ -22,6 +25,10 @@ import { ToolHandlers } from './tools'
 // the agent session, so errors there become quiet no-ops.
 
 const QUIET: HookResult = { exitCode: 0 }
+
+function requireCli(conn: IpcConn, what: string): void {
+  if (conn.client !== 'cli') throw new OfficematesError('forbidden', `only the officemates CLI may ${what}`)
+}
 
 export function createDispatch(core: DaemonCore, onShutdown: () => void): IpcDispatch {
   const hooks = new HookHandlers(core)
@@ -72,16 +79,27 @@ export function createDispatch(core: DaemonCore, onShutdown: () => void): IpcDis
         try {
           return await hooks.listen(parsed.data, conn)
         } catch (e) {
+          // The daemon is stopping: the listener has to know, so that it comes back to the next one.
+          if (e instanceof OfficematesError && e.code === 'unavailable') throw e
           log.error('listener failed', { error: e instanceof Error ? e.message : String(e) })
           return QUIET
         }
       }
       case 'resident.wait': {
         const p = ResidentWaitParamsSchema.parse(params)
-        return hooks.residentWait(p.agentId, p.timeoutMs, conn)
+        return residentWait(core, p.agentId, p.timeoutMs, conn)
       }
       case 'status':
         return core.statusReport()
+      // Decisions on this machine: only the officemates CLI (an agent's MCP server, hooks or a resident
+      // runner never decide).
+      case 'approvals.list':
+        requireCli(conn, 'list approvals')
+        ApprovalsListParamsSchema.parse(params ?? {})
+        return core.listApprovals()
+      case 'approvals.decide':
+        requireCli(conn, 'decide approvals')
+        return core.decideApproval(ApprovalsDecideParamsSchema.parse(params))
       case 'shutdown':
         if (conn.client === 'mcp' || conn.client === 'hook' || conn.client === 'resident') {
           throw new OfficematesError('forbidden', 'only the CLI may stop the daemon')

@@ -3,7 +3,15 @@ import { isOfficematesError } from '../shared/errors'
 import { newApprovalId } from '../shared/ids'
 import { LIMITS } from '../shared/limits'
 import type { Logger } from '../shared/log'
-import type { Activity, Envelope, MessageType } from '../shared/protocol'
+import {
+  type Activity,
+  type AgentStatus,
+  type ApprovalField,
+  type ArtifactRef,
+  type Envelope,
+  type MessageType,
+  TEAM_ROOM_ID,
+} from '../shared/protocol'
 import { type AgentName, AMBIENT } from './cast'
 import type { Rng } from './rng'
 import type { DecisionFrame, DeliverFrame, SendResult, SimAgent, SimMachine } from './sim'
@@ -17,6 +25,7 @@ import {
   type Msg,
   type Stage,
 } from './stage'
+import { type Here, type OfficeView, TeamChat } from './team-chat'
 import { isAborted, sleep } from './time'
 import type { World } from './world'
 
@@ -53,11 +62,13 @@ interface LiveMeeting {
   members: AgentName[]
   ended: boolean
   lastOperatorReply: number
+  /** The last file somebody shared in it. */
+  file?: ArtifactRef
 }
 
 const OPERATOR_REPLIES: readonly ((snippet: string, who: AgentName) => string)[] = [
-  (s) => `Noted, operator: "${s}". It goes into the summary as an open item.`,
-  (s, who) => `Taking that on board: "${s}". [TODO] ${who}: follow up on it before this ships.`,
+  (s) => `Noted: "${s}". It goes into the summary as an open item.`,
+  (s, who) => `Taking that on board: "${s}".\n[TODO] ${who}: follow up on it before this ships.`,
   (s) => `Understood ("${s}"). We'll factor it in before anything is merged.`,
   (s, who) => `Good point on "${s}". ${who} owns it; I'll report back in this meeting.`,
 ]
@@ -67,14 +78,28 @@ function snippet(text: string, max: number): string {
   return flat.length <= max ? flat : `${flat.slice(0, max - 3).trimEnd()}...`
 }
 
+/** The command, and below it what the agent says about it: the two fields of a real request. */
+function approvalFields(detail: string): ApprovalField[] {
+  const [command = '', ...rest] = detail.split('\n\n')
+  const field = (name: string, value: string): ApprovalField => ({
+    name,
+    value,
+    length: value.length,
+    truncated: false,
+    redacted: false,
+  })
+  return [field('command', command), ...(rest.length > 0 ? [field('description', rest.join('\n\n'))] : [])]
+}
+
 /**
  * Runs scenario scripts against the simulated machines. Every action is a real frame to the hub; this class
  * only decides when to send what.
  */
-export class LiveStage implements Stage {
+export class LiveStage implements Stage, OfficeView {
   readonly world: World
+  readonly team: TeamChat
   private readonly agents = new Map<AgentName, SimAgent>()
-  private readonly byId = new Map<string, SimAgent>()
+  private readonly ids = new Map<string, SimAgent>()
   private readonly machines: readonly SimMachine[]
   private readonly rng: Rng
   private readonly scale: number
@@ -86,7 +111,6 @@ export class LiveStage implements Stage {
   /** Agent messages per room as the hub's loop brake will see them (DM pairs keyed by agent ids). */
   private readonly history = new Map<string, { senderId: string; text: string }[]>()
   private readonly operatorSeen = new Set<string>()
-  private readonly operatorNotes = new Map<AgentName, number>()
   private names: Set<string> | undefined
 
   constructor(opts: LiveStageOptions) {
@@ -97,9 +121,10 @@ export class LiveStage implements Stage {
     this.signal = opts.signal
     this.log = opts.log
     this.autoApprove = opts.autoApprove
+    this.team = new TeamChat(this, opts.rng.fork('team'), opts.log)
     for (const a of opts.agents) {
       this.agents.set(a.spec.name, a)
-      this.byId.set(a.agentId, a)
+      this.ids.set(a.agentId, a)
     }
     for (const m of this.machines) {
       m.on('meeting', (meeting) => {
@@ -131,7 +156,7 @@ export class LiveStage implements Stage {
   }
 
   /** Holds every hub-visible action while the operator has paused the office. */
-  private async gate(): Promise<void> {
+  async gate(): Promise<void> {
     while (this.paused) await sleep(200, this.signal)
   }
 
@@ -143,6 +168,17 @@ export class LiveStage implements Stage {
     return a
   }
 
+  byId(agentId: string): SimAgent | undefined {
+    return this.ids.get(agentId)
+  }
+
+  meetingOf(name: AgentName): Here['meeting'] {
+    for (const m of this.meetings.values())
+      if (!m.ended && m.members.includes(name))
+        return { topic: m.topic, others: m.members.filter((other) => other !== name) }
+    return undefined
+  }
+
   isClaimed(name: AgentName): boolean {
     return this.claimed.has(name)
   }
@@ -152,23 +188,11 @@ export class LiveStage implements Stage {
     this.claimed.clear()
   }
 
-  private noteFor(name: AgentName, note?: string): string | undefined {
-    const until = this.operatorNotes.get(name)
-    if (until !== undefined && until > Date.now()) return "reading the operator's note"
-    if (until !== undefined) this.operatorNotes.delete(name)
-    return note
-  }
-
-  private setStatus(
-    name: AgentName,
-    state: 'idle' | 'working' | 'waiting',
-    activity?: Activity,
-    note?: string,
-  ): void {
+  setStatus(name: AgentName, state: AgentStatus['state'], activity?: Activity, note?: string): void {
     const clipped = activity
       ? { kind: activity.kind, label: activity.label.slice(0, LIMITS.ACTIVITY_LABEL_MAX) }
       : undefined
-    this.agent(name).setStatus(state, clipped, this.noteFor(name, note))
+    this.agent(name).setStatus(state, clipped, note)
   }
 
   act(name: AgentName, activity: Activity, note?: string): void {
@@ -249,7 +273,7 @@ export class LiveStage implements Stage {
   }
 
   /** Sends with one retry after a rate-limit answer (fast mode can outrun the per-agent budget). */
-  private async send(sender: SimAgent, env: Envelope): Promise<SendResult> {
+  async send(sender: SimAgent, env: Envelope): Promise<SendResult> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await sender.send(env)
@@ -372,6 +396,7 @@ export class LiveStage implements Stage {
     live.ended = true
     this.meetings.delete(live.id)
     if (failure !== undefined) throw failure
+    if (live.file) await this.team.handOver(plan.host, plan.topic, live.file)
     // Everyone leaves with something to do; the scenario's aftermath then says what exactly.
     for (const name of live.members) {
       this.act(name, {
@@ -456,15 +481,9 @@ export class LiveStage implements Stage {
     }
     this.world.recordVersion(draft.name, meta.version)
     const text = draft.text.replaceAll('{v}', String(meta.version))
-    const env = from.envelope({ kind: 'room', roomId: live.id }, 'artifact', text, {
-      artifact: {
-        name: meta.name,
-        version: meta.version,
-        mime: meta.mime,
-        size: meta.size,
-        sha256: meta.sha256,
-      },
-    })
+    const { name, version, mime, size, sha256 } = meta
+    live.file = { name, version, mime, size, sha256 }
+    const env = from.envelope({ kind: 'room', roomId: live.id }, 'artifact', text, { artifact: live.file })
     try {
       await this.send(from, env)
     } catch (e) {
@@ -511,7 +530,7 @@ export class LiveStage implements Stage {
     const agent = this.agent(name)
     this.claimed.add(name)
     const label = { kind: 'bash' as const, label: draft.label }
-    this.setStatus(name, 'waiting', label, 'waiting for operator approval')
+    this.setStatus(name, 'waiting', label, 'waiting for an OK')
     const approvalId = newApprovalId()
     const local = new AbortController()
     const onAbort = () => local.abort()
@@ -530,6 +549,8 @@ export class LiveStage implements Stage {
           tool: draft.tool,
           summary: draft.summary.slice(0, 200),
           detail: draft.detail.slice(0, 4_000),
+          fields: approvalFields(draft.detail),
+          complete: true,
           reasons: draft.reasons.slice(0, 10).map((r) => r.slice(0, 200)),
           ...(draft.triggeredBy?.id ? { triggeredBy: draft.triggeredBy.id } : {}),
         },
@@ -569,26 +590,19 @@ export class LiveStage implements Stage {
 
   private onDeliver(frame: DeliverFrame): void {
     const env = frame.envelope
-    if (env.from.kind !== 'operator' || this.operatorSeen.has(env.id)) return
-    this.operatorSeen.add(env.id)
-    if (env.to.kind === 'room') {
-      const live = this.meetings.get(env.to.roomId)
-      if (live && !live.ended) {
-        this.replyToOperator(live, env.text).catch((e) => {
-          if (!isAborted(e) && !(e instanceof MeetingClosed))
-            this.log.debug('operator reply failed', { error: String(e) })
-        })
-      }
+    if (env.from.kind !== 'operator' || env.to.kind !== 'room') return
+    if (env.to.roomId === TEAM_ROOM_ID) {
+      this.team.deliver(frame)
       return
     }
-    // Agents cannot answer an operator DM (the hub gives devices no room to reply into), so the note above
-    // the character acknowledges it instead.
-    const target = this.byId.get(env.to.agentId)
-    if (!target) return
-    const name = target.spec.name
-    this.operatorNotes.set(name, Date.now() + Math.max(4_000, 30_000 * this.scale))
-    const s = target.currentStatus
-    if (s.state !== 'offline') this.setStatus(name, s.state, s.activity, s.note)
+    if (this.operatorSeen.has(env.id)) return
+    this.operatorSeen.add(env.id)
+    const live = this.meetings.get(env.to.roomId)
+    if (!live || live.ended) return
+    this.replyToOperator(live, env.text).catch((e) => {
+      if (!isAborted(e) && !(e instanceof MeetingClosed))
+        this.log.debug('operator reply failed', { error: String(e) })
+    })
   }
 
   private async replyToOperator(live: LiveMeeting, text: string): Promise<void> {

@@ -1,7 +1,8 @@
 import type { AgentInfo, Meeting } from '../shared/protocol'
 
 // Resolves the `to` of a tool call: an agent id, name@machine, a bare name (unique among online
-// colleagues), a meeting id, or a meeting topic (unique among active meetings the caller is in).
+// colleagues), a meeting id, or a meeting topic (unique among active meetings the caller is in). Callers ask
+// isOperatorName first where the operator can be meant.
 
 export type ResolvedTarget = { kind: 'agent'; agent: AgentInfo } | { kind: 'room'; meeting: Meeting }
 
@@ -24,9 +25,22 @@ function onlineList(ctx: TargetContext): string {
     : 'No colleagues are online.'
 }
 
+/**
+ * An open meeting of the caller's whose topic is also a name for the operator ("Team"). New meetings cannot take
+ * one, but an older hub or an older member may have. "operator" itself always means the person.
+ */
+export function meetingNamedLikeOperator(raw: string, ctx: TargetContext): Meeting | undefined {
+  const name = raw.trim().replace(/^@/, '').toLowerCase()
+  if (name === 'operator') return undefined
+  return ctx.meetings.find(
+    (m) => m.status !== 'ended' && isActiveMember(m, ctx.selfId) && m.topic.trim().toLowerCase() === name,
+  )
+}
+
 export function resolveTarget(raw: string, ctx: TargetContext): TargetResult {
   const input = raw.trim().replace(/^@/, '')
-  if (!input) return { error: 'Say who to send to: a colleague (name or name@machine) or a meeting.' }
+  if (!input)
+    return { error: 'Say who to send to: a colleague (name or name@machine), a meeting or the operator.' }
   const lower = input.toLowerCase()
   if (/^a_[0-9a-z]{16}$/.test(input)) {
     const agent = ctx.agents.find((a) => a.agentId === input)

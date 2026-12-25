@@ -1,4 +1,4 @@
-// Theme tokens for the canvas. The DOM mirrors these through CSS variables in styles/app.css.
+// Theme tokens for the canvas. The page around it has its own in styles/tokens.css, in the same colours.
 
 export interface Theme {
   id: 'day' | 'night'
@@ -58,9 +58,6 @@ export interface Theme {
   tagSub: string
   tagLine: string
   bubble: string
-  bubbleInk: string
-  chipBg: string
-  chipInk: string
   charShade: number
   lightAmt: number
 }
@@ -121,12 +118,9 @@ export const THEMES: Record<'day' | 'night', Theme> = {
     pot: '#ead8c1',
     tagBg: 'rgba(255,252,246,0.97)',
     tagInk: '#3d3029',
-    tagSub: '#968371',
+    tagSub: '#75624f',
     tagLine: 'rgba(110,80,50,0.16)',
     bubble: '#fffdf8',
-    bubbleInk: '#3a2e27',
-    chipBg: 'rgba(255,250,242,0.97)',
-    chipInk: '#4a3d34',
     charShade: 0,
     lightAmt: 0.18,
   },
@@ -185,12 +179,9 @@ export const THEMES: Record<'day' | 'night', Theme> = {
     pot: '#8f8090',
     tagBg: 'rgba(36,32,52,0.94)',
     tagInk: '#f3ebe1',
-    tagSub: '#aaa1bb',
+    tagSub: '#b9b0ca',
     tagLine: 'rgba(255,255,255,0.10)',
     bubble: '#fffaf2',
-    bubbleInk: '#352a24',
-    chipBg: 'rgba(30,27,45,0.94)',
-    chipInk: '#ebe2d8',
     charShade: 0.14,
     lightAmt: 1,
   },

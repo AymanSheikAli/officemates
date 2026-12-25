@@ -33,6 +33,18 @@ function realpathOr(p: string): string {
   }
 }
 
+/** Where system-wide Node installs put a path that survives updates. */
+const NODE_LINKS = ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/home/linuxbrew/.linuxbrew/bin/node']
+
+/**
+ * The Node that runs this, by a path to write into settings. Homebrew's Node knows itself by a path with its
+ * version in it, which the next `brew upgrade` deletes along with every hook that starts it.
+ */
+export function stableNode(execPath: string = process.execPath, links: string[] = NODE_LINKS): string {
+  const real = realpathOr(execPath)
+  return links.find((link) => existsSync(link) && realpathOr(link) === real) ?? execPath
+}
+
 /** The script this process runs (dist/cli.mjs, or src/cli/main.ts under tsx). */
 export function entryScript(argv: string[] = process.argv): string {
   return realpathOr(argv[1] ?? '')
@@ -120,7 +132,7 @@ export function packageRoot(start: string): string | undefined {
  * bundle, the checkout's dist/ when it was built, else the source entry under the current loader.
  */
 export function installPlan(env: NodeJS.ProcessEnv = process.env): InstallPlan {
-  const node = env.OFFICEMATES_NODE || process.execPath
+  const node = env.OFFICEMATES_NODE || stableNode()
   const entry = entryScript()
   let cliScript: string | undefined = env.OFFICEMATES_CLI_PATH ? resolve(env.OFFICEMATES_CLI_PATH) : undefined
   if (!cliScript && /\.mjs$/.test(entry)) cliScript = entry

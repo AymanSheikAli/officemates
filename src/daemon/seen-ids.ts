@@ -1,13 +1,17 @@
 import { existsSync } from 'node:fs'
 import { readJsonFile, writeJsonAtomic } from '../shared/config'
+import { LIMITS } from '../shared/limits'
 import type { Logger } from '../shared/log'
 
 // Ids of messages this machine already handled, for as long as an envelope is accepted at all. The inbox
 // forgets old items (it keeps a few hundred), so without this a hub could replay a genuine, signed but
 // already handled message once the inbox pruned it.
 
-/** Envelopes older than this are refused outright; ids are remembered exactly this long. */
-export const ENVELOPE_MAX_AGE_MS = 7 * 24 * 60 * 60_000
+/**
+ * Envelopes older than this are refused outright; ids are remembered exactly this long. It is a day more than
+ * the hub keeps a message, so that what it delivers on the last day is accepted.
+ */
+export const ENVELOPE_MAX_AGE_MS = LIMITS.MESSAGE_KEEP_MS + 24 * 60 * 60_000
 const MAX_IDS = 50_000
 
 export class SeenIds {

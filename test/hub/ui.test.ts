@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { rotateAdminToken } from '../../src/hub'
+import { signOutAllInDataDir } from '../../src/hub'
 import { dbPath } from '../../src/hub/db'
 import { CSP } from '../../src/hub/http'
 import { loadSqlite } from '../../src/hub/sqlite'
 import { sha256Hex, verifyObject } from '../../src/shared/crypto'
+import { NO_PAGE_KEY, PAGE_KEY_HEADER, TEAM_ROOM_ID } from '../../src/shared/protocol'
 import { api, login, startTestHub, TestDevice, type TestHub, tempDir, UiClient } from './helpers'
 
 let hub: TestHub | undefined
@@ -38,15 +39,16 @@ describe('operator login', () => {
   it('reports the session and sets a strict HttpOnly cookie', async () => {
     const h = await setup()
     const anon = await api(h, '/api/session')
+    // Before sign-in the hub names itself but keeps its exact version for operators.
     expect(anon.body).toEqual({
       authenticated: false,
-      hub: { id: h.handle.hubId, name: 'officemates', version: expect.any(String) },
+      hub: { id: h.handle.hubId, name: 'officemates' },
       demo: false,
     })
     const res = await fetch(new URL('/api/login', h.url), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: h.url },
-      body: JSON.stringify({ token: h.adminToken }),
+      headers: { 'content-type': 'application/json', origin: h.url, [PAGE_KEY_HEADER]: NO_PAGE_KEY },
+      body: JSON.stringify({ token: h.loginToken() }),
     })
     expect(res.status).toBe(200)
     const cookie = res.headers.getSetCookie()[0] ?? ''
@@ -57,7 +59,10 @@ describe('operator login', () => {
     expect(cookie).toContain(`Max-Age=${30 * 24 * 3600}`)
     expect(cookie).not.toContain('Secure')
     const session = cookie.split(';')[0] ?? ''
-    expect((await api(h, '/api/session', { cookie: session })).body).toMatchObject({ authenticated: true })
+    expect((await api(h, '/api/session', { cookie: session })).body).toMatchObject({
+      authenticated: true,
+      hub: { version: expect.any(String) },
+    })
     // The session is stored hashed only.
     const raw = session.slice('om_session='.length)
     expect(h.core.db.getSession(raw)).toBeUndefined()
@@ -65,9 +70,10 @@ describe('operator login', () => {
   })
 
   it('marks the cookie Secure behind an https proxy', async () => {
-    const h = await setup()
+    // X-Forwarded-Proto counts only for a hub told it runs behind a proxy (--public-url).
+    const h = await setup({ publicUrl: 'https://office.example.com' })
     const res = await api(h, '/api/login', {
-      body: { token: h.adminToken },
+      body: { token: h.loginToken() },
       headers: { 'x-forwarded-proto': 'https' },
       origin: h.url.replace('http:', 'https:'),
     })
@@ -78,12 +84,13 @@ describe('operator login', () => {
   it('refuses bad tokens, cross-origin logins, and rate limits failures', async () => {
     const h = await setup()
     expect(
-      (await api(h, '/api/login', { body: { token: h.adminToken }, origin: 'https://evil.example' })).status,
+      (await api(h, '/api/login', { body: { token: h.loginToken() }, origin: 'https://evil.example' }))
+        .status,
     ).toBe(403)
     for (let i = 0; i < 10; i++) {
       expect((await api(h, '/api/login', { body: { token: 'nope' } })).status).toBe(401)
     }
-    const limited = await api(h, '/api/login', { body: { token: h.adminToken } })
+    const limited = await api(h, '/api/login', { body: { token: h.loginToken() } })
     expect(limited.status).toBe(429)
     expect(limited.headers.get('retry-after')).not.toBeNull()
     // Anonymous failures are audited once per address and hour, with a summary row for the rest.
@@ -106,28 +113,29 @@ describe('operator login', () => {
     expect((await api(h, '/api/session', { cookie })).body).toMatchObject({ authenticated: false })
   })
 
-  it('rotates the admin token while running: old token and sessions stop working', async () => {
+  it('signs everyone out while running: sessions and unused links stop working', async () => {
     const h = await setup()
     const cookie = await login(h)
     const client = await connectUi(h, cookie)
     await client.wait('snapshot')
-    const fresh = rotateAdminToken(h.dataDir)
-    expect(fresh).not.toBe(h.adminToken)
-    expect((await api(h, '/api/login', { body: { token: h.adminToken } })).status).toBe(401)
+    const unused = h.loginToken()
+    const out = signOutAllInDataDir(h.dataDir)
+    expect(out.sessions).toBe(1)
+    expect((await api(h, '/api/login', { body: { token: unused } })).status).toBe(410)
     expect((await api(h, '/api/session', { cookie })).body).toMatchObject({ authenticated: false })
     h.core.checkSessions(Date.now())
     expect(await client.waitClosed()).toBe(4401)
-    await login(h, fresh)
-    expect(h.core.db.listAudit(50).some((r) => r.action === 'admin.token_rotate' && r.actor === 'cli')).toBe(
-      true,
-    )
+    await login(h, out.link.token)
+    expect(
+      h.core.db.listAudit(50).some((r) => r.action === 'operator.sign_out_all' && r.actor === 'cli'),
+    ).toBe(true)
   })
 
-  it('returns the admin token only on first run and keeps identity across restarts', async () => {
+  it('prints a sign-in link only when nobody could sign in, and keeps identity across restarts', async () => {
     const dataDir = tempDir()
     const first = await startTestHub({ dataDir })
-    const token = first.adminToken
-    expect(first.handle.operatorLoginUrl()).toBe(`http://localhost:${first.handle.port}/login#t=${token}`)
+    const link = first.handle.loginLink
+    expect(link?.url).toBe(`http://localhost:${first.handle.port}/login#t=${link?.token}`)
     const dev = await TestDevice.online(first, 'persistent')
     devices.push(dev)
     const agent = await dev.addAgent('keeper')
@@ -135,12 +143,12 @@ describe('operator login', () => {
     const { hubId, hubPublicKey } = first.handle
     await first.close()
 
-    hub = await startTestHub({ dataDir }, token)
-    expect(hub.handle.adminToken).toBeUndefined()
-    expect(hub.handle.operatorLoginUrl()).toBe(`http://localhost:${hub.handle.port}/login`)
+    // The first link is still unused: a restart prints no second one.
+    hub = await startTestHub({ dataDir })
+    expect(hub.handle.loginLink).toBeUndefined()
     expect(hub.handle.hubId).toBe(hubId)
     expect(hub.handle.hubPublicKey).toBe(hubPublicKey)
-    await login(hub, token)
+    await login(hub, link?.token)
     const again = new TestDevice(hub, 'persistent')
     Object.assign(again, { key: dev.key, publicKey: dev.publicKey, deviceId: dev.deviceId })
     devices.push(again)
@@ -231,7 +239,7 @@ describe('operator socket', () => {
     client.ws.send(JSON.stringify({ t: 'operator.say', to: { kind: 'agent', agentId: 'nope' }, text: 'x' }))
     await client.wait('toast', (f) => f.level === 'error' && f.text.startsWith('Invalid request'))
     client.send({ t: 'operator.say', to: { kind: 'agent', agentId: 'a_0000000000000000' }, text: 'x' })
-    await client.wait('toast', (f) => f.level === 'error' && f.text.includes('unknown agent'))
+    await client.wait('toast', (f) => f.level === 'error' && f.text.includes('not in the office any more'))
     client.ws.send('not json')
     await client.wait('toast', (f) => f.text === 'invalid JSON')
 
@@ -256,9 +264,10 @@ describe('operator socket', () => {
     const d = await b.waitDeliver()
     expect(d.envelope).toMatchObject({
       from: { kind: 'operator', operatorId: h.core.identity.operatorId },
-      to: { kind: 'agent', agentId: be.agentId },
+      to: { kind: 'room', roomId: TEAM_ROOM_ID },
       type: 'chat',
     })
+    expect(d.recipients).toEqual([be.agentId])
     expect(verifyObject(h.handle.hubPublicKey, d.envelope)).toBe(true)
     const shown = await client.wait('message', (f) => f.message.text === 'Please run the migration')
     expect(shown.message).toMatchObject({ fromLabel: 'operator', toLabel: 'backend@frankfurt-api' })
@@ -339,7 +348,7 @@ describe('REST hardening', () => {
       await res.arrayBuffer()
     }
     const health = await api(h, '/healthz')
-    expect(health.body).toEqual({ ok: true, version: expect.any(String) })
+    expect(health.body).toEqual({ ok: true })
     await h.stop()
     hub = await startTestHub({ publicUrl: 'https://office.example.com' })
     const res = await fetch(new URL('/healthz', hub.url))
@@ -366,7 +375,7 @@ describe('audit log', () => {
     })
     expect(older.body.rows.every((r) => r.seq < first)).toBe(true)
     expect(older.body.rows.map((r) => r.action)).toEqual(
-      expect.arrayContaining(['login.ok', 'hub.start', 'admin.token_create']),
+      expect.arrayContaining(['login.ok', 'hub.start', 'login.link_create']),
     )
 
     const { DatabaseSync } = loadSqlite()

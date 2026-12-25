@@ -1,0 +1,301 @@
+/* Needs you, the settings, and signing in. */
+
+.page-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+
+  > .column {
+    display: grid;
+    gap: 16px;
+    padding-top: 24px;
+    padding-bottom: 48px;
+  }
+
+  /* Here the page scrolls, so what would run is never cut off by a box of its own. */
+  .exact {
+    max-height: none;
+  }
+}
+
+.tabs {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  padding: 0 12px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+
+  a {
+    flex: none;
+    padding: 11px 10px 9px;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font-size: 14px;
+    outline-offset: -3px;
+    text-decoration: none;
+
+    &:hover {
+      color: var(--ink);
+    }
+
+    &[aria-current="page"] {
+      border-color: var(--accent);
+      color: var(--ink);
+      font-weight: 600;
+    }
+  }
+}
+
+.card {
+  --ring: var(--card);
+
+  display: grid;
+  gap: 12px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+
+  h2 {
+    font-size: 16px;
+  }
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.computer {
+  > header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    align-items: center;
+
+    h3 {
+      font-size: 16px;
+    }
+
+    form {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+  }
+
+  > p {
+    font-size: 14px;
+  }
+
+  .facts {
+    margin: 10px 0 14px;
+  }
+}
+
+.card summary {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  width: fit-content;
+  color: var(--muted);
+  font-size: 14px;
+  cursor: pointer;
+  list-style: none;
+
+  &::-webkit-details-marker {
+    display: none;
+  }
+
+  &:hover {
+    color: var(--ink);
+  }
+
+  .icon {
+    width: 15px;
+    height: 15px;
+    transition: transform 0.15s ease;
+  }
+
+  details[open] > & .icon {
+    transform: rotate(90deg);
+  }
+}
+
+.limits {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+
+  label {
+    display: grid;
+    grid-template-columns: 200px 92px auto;
+    gap: 12px;
+    align-items: center;
+    font-size: 14px;
+  }
+
+  .narrow & label {
+    grid-template-columns: 1fr 84px;
+
+    span:last-child {
+      grid-column: 1 / -1;
+      margin-top: -8px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+  }
+}
+
+.lines {
+  display: grid;
+
+  > li {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+
+    & + li {
+      border-top: 1px solid var(--line);
+    }
+  }
+
+  b,
+  .hint {
+    display: block;
+  }
+
+  b {
+    font-weight: 600;
+  }
+}
+
+.log {
+  display: grid;
+
+  > li + li {
+    border-top: 1px solid var(--line);
+  }
+
+  summary {
+    display: grid;
+    grid-template-columns: 150px minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: baseline;
+    padding: 8px 4px;
+    font-size: 14px;
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+
+    &:hover {
+      background: var(--hover);
+    }
+
+    .what {
+      overflow-wrap: anywhere;
+    }
+  }
+
+  time {
+    color: var(--muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .facts {
+    padding: 4px 4px 14px;
+  }
+
+  .narrow & summary {
+    row-gap: 1px;
+    grid-template-columns: minmax(0, 1fr) auto;
+
+    time {
+      grid-row: 2;
+      grid-column: 1 / -1;
+    }
+  }
+}
+
+.question {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+  padding: 16px 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 16px;
+  background: var(--card);
+
+  header {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+  }
+
+  b {
+    font-weight: 650;
+  }
+
+  time {
+    color: var(--muted);
+    font-size: 13px;
+  }
+}
+
+.decided {
+  margin-top: 16px;
+
+  h2 {
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 14px;
+  }
+
+  .event {
+    margin-left: -8px;
+  }
+}
+
+/* ---------- before the office opens ---------- */
+
+.sign-in,
+.loading {
+  display: grid;
+  place-content: center;
+  height: 100dvh;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.loading {
+  gap: 16px;
+  justify-items: center;
+  color: var(--muted);
+}
+
+.sign-in .card {
+  gap: 16px;
+  width: min(420px, calc(100vw - 32px));
+  padding: 32px;
+  border-radius: 20px;
+  box-shadow: var(--shadow);
+
+  h1 {
+    font-size: 23px;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+}

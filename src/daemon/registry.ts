@@ -4,6 +4,7 @@ import { ID_PATTERNS, newAgentId } from '../shared/ids'
 import type { Logger } from '../shared/log'
 import type { Activity, AgentStatus, Level, Vendor } from '../shared/protocol'
 import type { IpcConn } from './ipc-server'
+import { OperatorChat } from './operator-chat'
 import { TurnTracker } from './turns'
 
 // Local agents. An agent is one agent runtime (a claude process), keyed by its pid plus process start
@@ -11,6 +12,12 @@ import { TurnTracker } from './turns'
 // sessions: agents.json maps vendor|realpath(dir)|name to an id, so a desk and an inbox survive restarts.
 // The name in the key is the one resolved from the folder; the hub may show the agent under another one
 // (api-2 when a different folder already is 'api'), which is kept beside it and never changes the key.
+
+export interface RunningTool {
+  activity: Activity | null
+  /** Names the exact call (callKey), where the office may be asked about it. */
+  call?: string
+}
 
 export interface LocalAgent {
   agentId: string
@@ -44,9 +51,11 @@ export interface LocalAgent {
   busy: boolean
   /** PostToolBatch hooks reach us for this session; PostToolUse then stops injecting. */
   supportsBatch: boolean
-  /** Activity of tool calls between their PreToolUse and PostToolUse, by tool_use_id, newest last. */
-  runningTools: Map<string, Activity | null>
+  /** Tool calls between their PreToolUse and PostToolUse, by tool_use_id, newest last. */
+  runningTools: Map<string, RunningTool>
   turns: TurnTracker
+  /** What it still owes the operator. */
+  operatorChat: OperatorChat
   lastHookAt: number
   /** The idle fuse tripped: no more automatic wakes until the user prompts again. */
   fused: boolean
@@ -144,13 +153,15 @@ export class AgentRegistry {
   /**
    * The id and last name for a session of `vendor` in `dir` whose folder resolves to `base`: the remembered
    * entry when no live agent holds it (the most recently used first), else a new entry. A second live
-   * session in the same folder gets its own entry, kept for the next time two run at once.
+   * session in the same folder gets its own entry, kept for the next time two run at once. A session that
+   * registers again names the id it had (`previousId`), so that two of them never swap theirs.
    */
   claimStable(
     vendor: Vendor,
     dir: string,
     base: string,
     isLive: (agentId: string) => boolean,
+    previousId?: string,
   ): { agentId: string; name: string } {
     const primary = stableKey(vendor, dir, base)
     const matches = Object.entries(this.stable)
@@ -161,7 +172,10 @@ export class AgentRegistry {
           (e.base !== undefined ? e.base === base : e.name === base || withoutSuffix(e.name) === base),
       )
       .sort(
-        ([ka, a], [kb, b]) => Number(kb === primary) - Number(ka === primary) || b.lastSeenAt - a.lastSeenAt,
+        ([ka, a], [kb, b]) =>
+          Number(b.agentId === previousId) - Number(a.agentId === previousId) ||
+          Number(kb === primary) - Number(ka === primary) ||
+          b.lastSeenAt - a.lastSeenAt,
       )
     const now = this.now()
     for (const [, e] of matches) {
@@ -309,6 +323,7 @@ export function newLocalAgent(
     supportsBatch: false,
     runningTools: new Map(),
     turns: new TurnTracker(now),
+    operatorChat: new OperatorChat(now),
     lastHookAt: 0,
     fused: false,
   }

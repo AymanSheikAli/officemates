@@ -39,9 +39,9 @@ export function lookFor(podIndex: number, seat: number): Look {
   }
 }
 
-/** Avatar colour for an agent that has no desk in the current layout (e.g. its machine is pending). */
-export function fallbackColor(id: string): string {
+/** For an agent without a desk, such as one that was removed: the same looks every time, from its id. */
+export function strangerLook(id: string): Look {
   let h = 0
   for (let k = 0; k < id.length; k++) h = (h * 31 + id.charCodeAt(k)) >>> 0
-  return BODY[h % BODY.length] as string
+  return lookFor(h % BODY.length, 0)
 }

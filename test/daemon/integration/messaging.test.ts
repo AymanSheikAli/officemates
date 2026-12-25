@@ -14,6 +14,7 @@ import {
   waitConnected,
   waitFor,
 } from '../helpers'
+import { TeamChat } from '../team-chat'
 
 // Two machines, one hub. Agents talk through FakeMcp exactly like the MCP server does over IPC.
 
@@ -36,10 +37,12 @@ describe('messaging between two daemons', () => {
   let be: FakeMcp
   const work = tempDir('omw-')
   let hubCore: HubCore
+  let office: TeamChat
 
   beforeAll(async () => {
     hub = await startTestHub()
     hubCore = hub.handle.core as HubCore
+    office = new TeamChat(hub.handle)
     mac = await startTestDaemon(await joinHome(hub.handle, 'mac'), { deps: { scrub: SECRET_SCRUB } })
     srv = await startTestDaemon(await joinHome(hub.handle, 'server'), { deps: { scrub: SECRET_SCRUB } })
     await waitConnected(mac)
@@ -221,31 +224,22 @@ describe('messaging between two daemons', () => {
     expect((await fe.tool('set_status', { text: 'hi' })).text).toContain('Status note set')
   })
 
-  it('operator messages arrive signed by the hub and say they come from the human operator', async () => {
-    hubCore.messaging.operatorSay(
-      { kind: 'agent', agentId: be.agentId },
-      'Please pause deploys today.',
-      Date.now(),
-    )
+  it('operator messages arrive signed by the hub and are handled like a colleague message by default', async () => {
+    const id = office.say([be], 'Please pause deploys today.')
     await waitFor(
       () => pendingFor(srv, be).some((i) => i.envelope.from.kind === 'operator'),
       4000,
       'operator msg',
     )
     const r = await be.hook('UserPromptSubmit', { prompt_id: 'op1', prompt: 'ok' })
+    // Operator trust is 'peer' unless both the office and this machine say 'user'.
     expect(contextOf(r)).toContain(
-      'Message from the human operator of the Officemates hub (signed by the hub):',
+      'It was not typed by your user, and this machine treats it like a request from a colleague.',
     )
     expect(contextOf(r)).toContain('from="operator (hub)"')
-    expect(r.turn?.peerInfluenced).toBe(false)
-    const reply = await be.tool('reply', {
-      message_id: srv.core.inbox
-        .get(be.agentId)
-        .all()
-        .find((i) => i.envelope.from.kind === 'operator')?.envelope.id,
-      text: 'ok',
-    })
-    expect(reply.isError).toBe(true)
+    expect(r.turn?.peerInfluenced).toBe(true)
+    expect((await be.tool('reply', { message_id: id, text: 'paused' })).isError).toBeUndefined()
+    expect(office.answersTo(id).map((e) => e.text)).toEqual(['paused'])
   })
 })
 

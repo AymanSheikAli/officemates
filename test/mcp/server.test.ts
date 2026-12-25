@@ -1,83 +1,10 @@
 import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { Client } from '@modelcontextprotocol/client'
-import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FAKE_AGENT_ID, FakeDaemon, removeHome, sleep, tempHome, writeDummyConfig } from './fake-daemon'
+import { FAKE_AGENT_ID, removeHome, sleep, tempHome, writeDummyConfig } from './fake-daemon'
+import { cleanups, FIXTURE, open, startServer, stopServers, text, withDaemon } from './stdio-server'
 
-const ROOT = resolve(__dirname, '../..')
-const CLI = join(ROOT, 'src/cli/main.ts')
-const FIXTURE = join(ROOT, 'test/mcp/fixtures/fake-officemates.mjs')
-
-/** The test runner itself may run inside an agent session; none of that may leak into the server. */
-function cleanEnv(): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v === undefined) continue
-    if (/^(CLAUDE|OFFICEMATES_|AI_AGENT|CURSOR_)/.test(k) || k === 'CLAUDECODE') continue
-    env[k] = v
-  }
-  return env
-}
-
-interface Started {
-  client: Client
-  transport: StdioClientTransport
-  stderr: () => string
-}
-
-const open: Started[] = []
-const cleanups: Array<() => Promise<void> | void> = []
-
-async function startServer(
-  home: string,
-  env: Record<string, string> = {},
-  clientInfo = { name: 'claude-code', version: '9.9.9' },
-  modern = false,
-): Promise<Started> {
-  const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: ['--import', 'tsx', CLI, 'mcp'],
-    cwd: ROOT,
-    stderr: 'pipe',
-    env: {
-      ...cleanEnv(),
-      OFFICEMATES_HOME: home,
-      OFFICEMATES_PROGRESS_MS: '150',
-      // Never start a real daemon from these tests.
-      OFFICEMATES_SELF: JSON.stringify([process.execPath, '-e', 'process.exit(1)']),
-      ...env,
-    },
-  })
-  let err = ''
-  transport.stderr?.on('data', (c: Buffer) => {
-    err += c.toString()
-  })
-  const client = new Client(clientInfo, modern ? { versionNegotiation: { mode: 'auto' } } : {})
-  await client.connect(transport)
-  const started = { client, transport, stderr: () => err }
-  open.push(started)
-  return started
-}
-
-function text(result: unknown): string {
-  const content = (result as { content?: { type: string; text?: string }[] }).content ?? []
-  return content.map((c) => c.text ?? '').join('')
-}
-
-afterEach(async () => {
-  for (const s of open.splice(0)) await s.client.close().catch(() => {})
-  for (const c of cleanups.splice(0).reverse()) await c()
-})
-
-async function withDaemon(handlers: ConstructorParameters<typeof FakeDaemon>[1] = {}) {
-  const home = tempHome()
-  writeDummyConfig(home)
-  const daemon = await new FakeDaemon(home, handlers).start()
-  cleanups.push(() => removeHome(home))
-  cleanups.push(() => daemon.stop())
-  return { home, daemon }
-}
+afterEach(stopServers)
 
 describe('officemates mcp (stdio) against a fake daemon', () => {
   it('lists the ten tools with alwaysLoad on the core four and short instructions', async () => {
@@ -264,7 +191,7 @@ describe('officemates mcp (stdio) against a fake daemon', () => {
     expect(JSON.parse(text(res))).toEqual({ decision: 'block', reason: 'colleague message waiting' })
   })
 
-  it('fails closed for colleague-started turns when the daemon disappears, open otherwise', async () => {
+  it('only reads in a conversation that holds colleague text when the daemon disappears', async () => {
     const peerContext = JSON.stringify({
       hookSpecificOutput: {
         hookEventName: 'UserPromptSubmit',
@@ -282,7 +209,8 @@ describe('officemates mcp (stdio) against a fake daemon', () => {
     })
     const { client } = await startServer(home)
     const hook = (args: Record<string, unknown>) => client.callTool({ name: '_hook', arguments: args })
-    await hook({ hook_event_name: 'UserPromptSubmit', prompt_id: 'peer-1', prompt: 'continue' })
+    const session_id = 'before-clear'
+    await hook({ hook_event_name: 'UserPromptSubmit', session_id, prompt_id: 'peer-1', prompt: 'continue' })
     await hook({ hook_event_name: 'UserPromptSubmit', prompt_id: 'user-1', prompt: 'fix the tests' })
     // The daemon reports the turn as colleague-influenced without injecting text (e.g. a PostToolBatch).
     await hook({ hook_event_name: 'PostToolBatch', prompt_id: 'peer-3' })
@@ -308,13 +236,12 @@ describe('officemates mcp (stdio) against a fake daemon', () => {
       expect(out.hookSpecificOutput?.permissionDecision).toBe('deny')
       expect(out.hookSpecificOutput?.permissionDecisionReason).toMatch(/daemon/)
     }
-    const userTurn = await hook({
-      hook_event_name: 'PreToolUse',
-      prompt_id: 'user-1',
-      tool_use_id: 't-u',
-      ...risky,
-    })
-    expect(text(userTurn)).toBe('{}')
+    // The colleague's words are still in the context of the user's own turns (D4, D5).
+    const own = { hook_event_name: 'PreToolUse', prompt_id: 'user-1', tool_use_id: 't-u' }
+    expect(text(await hook({ ...own, ...risky }))).toContain('"deny"')
+    expect(text(await hook({ ...own, tool_name: 'Read' }))).toBe('{}')
+    const fresh = await hook({ ...own, ...risky, session_id: 'after-clear' })
+    expect(text(fresh)).toBe('{}')
     const stop = await hook({ hook_event_name: 'Stop', prompt_id: 'peer-1', stop_hook_active: 'false' })
     expect(text(stop)).toBe('{}')
   })
@@ -355,13 +282,29 @@ describe('officemates mcp (stdio) against a fake daemon', () => {
     expect(unreg.params).toEqual({ agentId: FAKE_AGENT_ID })
   })
 
+  it('registers again as the agent it was, under the current session id', async () => {
+    const { home, daemon } = await withDaemon()
+    const { client } = await startServer(home)
+    const first = await daemon.waitFor('agent.register')
+    expect(first.params.previousAgentId).toBeUndefined()
+    // After /clear the hooks carry another id than the environment this server was started with.
+    await client.callTool({
+      name: '_hook',
+      arguments: { hook_event_name: 'UserPromptSubmit', prompt_id: 'x', session_id: 'after-clear' },
+    })
+    daemon.dropConnections()
+    const again = await daemon.waitFor('agent.register', () => daemon.callsOf('agent.register').length >= 2)
+    const last = daemon.callsOf('agent.register').at(-1) ?? again
+    expect(last.params).toMatchObject({ previousAgentId: FAKE_AGENT_ID, sessionId: 'after-clear' })
+  })
+
   it('tells the model when this machine has not joined a hub', async () => {
     const home = tempHome()
     cleanups.push(() => removeHome(home))
     const { client } = await startServer(home)
     const res = await client.callTool({ name: 'whoami', arguments: {} })
     expect(res.isError).toBe(true)
-    expect(text(res)).toMatch(/not joined an Officemates hub/)
+    expect(text(res)).toMatch(/not joined an office/)
     const hook = await client.callTool({
       name: '_hook',
       arguments: { hook_event_name: 'UserPromptSubmit', prompt_id: 'x' },

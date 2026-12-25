@@ -2,9 +2,14 @@ export {
   type AuditSummary,
   auditSummaryInDataDir,
   createInviteInDataDir,
+  createLoginLinkInDataDir,
   type IssuedInvite,
-  rotateAdminToken,
+  type IssuedLoginLink,
+  LOGIN_LINK_TTL_MS,
+  type SignOutAll,
+  signOutAllInDataDir,
 } from './admin'
 export { auditCheckpointPayload } from './audit-chain'
 export type { HubCore } from './core'
-export { type HubHandle, type StartHubOptions, startHub } from './server'
+export { createLinkInDataDir, type IssuedLink, listLinksInDataDir, revokeLinkInDataDir } from './link-store'
+export { type HubHandle, type LoginLink, type StartHubOptions, startHub } from './server'

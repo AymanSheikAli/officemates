@@ -6,16 +6,34 @@ import { createInterface } from 'node:readline'
 const useColor = (stream: NodeJS.WriteStream): boolean =>
   stream.isTTY === true && !process.env.NO_COLOR && process.env.TERM !== 'dumb'
 
-const wrap = (open: number, close: number) => (text: string) =>
-  useColor(process.stdout) ? `\u001b[${open}m${text}\u001b[${close}m` : text
+function stylesFor(stream: () => NodeJS.WriteStream) {
+  const wrap = (open: number, close: number) => (text: string) =>
+    useColor(stream()) ? `\u001b[${open}m${text}\u001b[${close}m` : text
+  return {
+    bold: wrap(1, 22),
+    dim: wrap(2, 22),
+    green: wrap(32, 39),
+    yellow: wrap(33, 39),
+    red: wrap(31, 39),
+    cyan: wrap(36, 39),
+  }
+}
 
-export const style = {
-  bold: wrap(1, 22),
-  dim: wrap(2, 22),
-  green: wrap(32, 39),
-  yellow: wrap(33, 39),
-  red: wrap(31, 39),
-  cyan: wrap(36, 39),
+/** For text that goes to out(). */
+export const style = stylesFor(() => process.stdout)
+/** For text that goes to err(): one of the two can be a file while the other is a terminal. */
+export const errStyle = stylesFor(() => process.stderr)
+
+/**
+ * `officemates up | head -1`: when nobody reads the output any more, the command still finishes what it is
+ * doing, without the output.
+ */
+export function ignoreClosedPipes(): void {
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on('error', (e: NodeJS.ErrnoException) => {
+      if (e.code !== 'EPIPE') throw e
+    })
+  }
 }
 
 export function out(text = ''): void {
@@ -50,16 +68,31 @@ export function isInteractive(): boolean {
   return process.stdin.isTTY === true && process.stdout.isTTY === true
 }
 
-/** Asks a yes/no question on the terminal. Non-interactive sessions get `false` without blocking. */
-export async function confirm(question: string): Promise<boolean> {
-  if (!isInteractive()) return false
+/** Reads one line from the terminal. Ctrl-C or the end of the input gives undefined. */
+export async function ask(prompt: string): Promise<string | undefined> {
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   try {
-    const answer = await new Promise<string>((resolve) => rl.question(`${question} [y/N] `, resolve))
-    return /^y(es)?$/i.test(answer.trim())
+    return await new Promise((resolve) => {
+      rl.once('close', () => resolve(undefined))
+      rl.question(prompt, (answer) => resolve(answer.trim()))
+    })
   } finally {
     rl.close()
   }
+}
+
+/**
+ * Asks a yes/no question on the terminal; Enter gives `byDefault`. Non-interactive sessions get `false`
+ * without blocking, and so does somebody who closes the question instead of answering it.
+ */
+export async function confirm(question: string, byDefault = false): Promise<boolean> {
+  if (!isInteractive()) return false
+  const answer = await ask(`${question} ${byDefault ? '[Y/n]' : '[y/N]'} `)
+  if (answer === undefined) {
+    out()
+    return false
+  }
+  return answer === '' ? byDefault : /^y(es)?$/i.test(answer)
 }
 
 /** Left-aligned columns, two spaces apart. */

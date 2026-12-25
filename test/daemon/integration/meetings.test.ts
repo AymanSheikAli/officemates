@@ -212,23 +212,22 @@ describe('meetings and artifacts across two daemons', () => {
       4000,
       'left',
     )
-    const ended = await fe.tool('meeting', {
-      action: 'end',
-      meeting: meetingId,
-      summary: '[DECISION] total+currency+items[]',
-    })
+    const end = { action: 'end', meeting: meetingId, summary: '[DECISION] total+currency+items[]' }
+    const refused = await fe.tool('meeting', end)
+    expect(refused).toMatchObject({ isError: true, text: expect.stringContaining('only the host') })
+    const ended = await be.tool('meeting', end)
     expect(ended.text).toBe("Ended 'Orders API'. The summary went to every member.")
     await waitFor(
       () =>
-        srv.core.inbox
-          .get(be.agentId)
+        mac.core.inbox
+          .get(fe.agentId)
           .pending()
           .some((i) => i.envelope.type === 'system' && i.envelope.text.includes('was ended by')),
       4000,
       'end notice',
     )
-    const notice = srv.core.inbox
-      .get(be.agentId)
+    const notice = mac.core.inbox
+      .get(fe.agentId)
       .pending()
       .find((i) => i.envelope.text.includes('was ended by'))
     expect(notice?.envelope.text).toMatch(
@@ -249,6 +248,9 @@ describe('meetings and artifacts across two daemons', () => {
     expect((await fe.tool('meeting', { action: 'start' })).text).toBe('A meeting needs a topic.')
     expect((await fe.tool('meeting', { action: 'start', topic: 'x', with: ['ghost'] })).text).toContain(
       'No colleague or meeting called ghost',
+    )
+    expect((await fe.tool('meeting', { action: 'start', topic: 'x', with: ['operator'] })).text).toContain(
+      'The operator sees every meeting; write to them with send to "operator".',
     )
     expect((await fe.tool('meeting', { action: 'join' })).text).toBe('Say which meeting (its id or topic).')
     expect((await fe.tool('meeting', { action: 'join', meeting: 'Nope' })).text).toContain(

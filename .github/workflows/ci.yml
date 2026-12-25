@@ -24,8 +24,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         node: [22, 24]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -33,19 +33,43 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
-      - run: npm run build
-      - name: Smoke-test the bundle
+      - run: npm run build:plugin
+      # Claude Code installs the plugin straight from git. Nobody can review a bundle, so it has to be exactly
+      # what this source builds.
+      - name: The committed plugin is what the source builds
+        run: git diff --exit-code --stat -- plugin .claude-plugin
+      # What people install: pack it, install it into an empty prefix and run the first run from it.
+      - name: Smoke-test the package
         run: |
-          node dist/cli.mjs --version
-          node dist/cli.mjs --help > /dev/null
+          node scripts/package.mjs release
+          node scripts/smoke-package.mjs release/officemates.tgz
+
+  docker:
+    name: docker (office behind Caddy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Caddy signs a certificate for localhost itself.
+      OFFICEMATES_DOMAIN: localhost
+      COMPOSE_FILE: docker/docker-compose.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker compose up -d --build --wait --wait-timeout 120
+      - name: The office answers through Caddy and hands out a sign-in link
+        run: |
+          curl --insecure --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 https://localhost/healthz
+          docker compose exec -T hub officemates hub login-link | grep -q '^ *https://localhost/login#t='
+      - name: Logs
+        if: failure()
+        run: docker compose logs
 
   e2e:
     name: e2e (ubuntu, chromium)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -57,7 +81,7 @@ jobs:
       - run: npm run e2e
       - name: Keep screenshots and traces of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-output
           path: e2e/output

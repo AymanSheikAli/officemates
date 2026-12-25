@@ -5,6 +5,7 @@ import {
   parseProcStat,
   parsePsOutput,
   pidAlive,
+  runtimeBehindWrapper,
   runtimeVendor,
   systemProcessSource,
   tableProcessSource,
@@ -106,6 +107,29 @@ describe('runtime detection', () => {
     expect(findRuntime(200, table)?.pid).toBe(200)
     expect(findRuntime(100, table)).toBeUndefined()
     expect(findRuntime(999, table)).toBeUndefined()
+  })
+
+  it('finds the runtime behind a wrapper, and only behind a wrapper', () => {
+    const over = (...args: string[]) =>
+      tableProcessSource([
+        ...args.map((a, i) => ({ pid: 10 + i, ppid: 11 + i, args: a })),
+        { pid: 10 + args.length, ppid: 1, args: '/usr/local/bin/claude', start: 'T' },
+      ])
+    for (const wrappers of [
+      ['npm exec officemates mcp'],
+      ['node /usr/lib/node_modules/npm/bin/npx-cli.js officemates mcp'],
+      ['sh -c "officemates mcp"', 'npm exec officemates mcp'],
+      ['-zsh'],
+    ])
+      expect(runtimeBehindWrapper(10, over(...wrappers))).toEqual({
+        pid: 10 + wrappers.length,
+        vendor: 'claude-code',
+        start: 'T',
+      })
+    expect(runtimeBehindWrapper(10, over('node /srv/tool.js'))).toBeUndefined()
+    expect(runtimeBehindWrapper(10, over('node /srv/npx-helper/tool.js'))).toBeUndefined()
+    expect(runtimeBehindWrapper(10, over())).toBeUndefined()
+    expect(runtimeBehindWrapper(99, over())).toBeUndefined()
   })
 
   it('stops on cycles and depth', () => {

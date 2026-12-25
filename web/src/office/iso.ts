@@ -18,8 +18,6 @@ export const FACE = { px: 0, py: Math.PI / 2, nx: Math.PI, ny: -Math.PI / 2 } as
 
 export type Pt = [number, number]
 
-export const isoX = (x: number, y: number): number => (x - y) * HX
-export const isoY = (x: number, y: number, z = 0): number => (x + y) * HY - z * ZH
 export const P = (x: number, y: number, z = 0): Pt => [(x - y) * HX, (x + y) * HY - z * ZH]
 
 export interface Box3 {

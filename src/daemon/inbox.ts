@@ -196,6 +196,8 @@ function sanitizeItem(raw: unknown): InboxItem | undefined {
   if (typeof r.via === 'string') item.via = r.via
   if (r.dropReason) item.dropReason = r.dropReason
   if (typeof r.fromVendor === 'string') item.fromVendor = r.fromVendor
+  if (typeof r.fromNote === 'string') item.fromNote = r.fromNote
+  if (typeof r.question === 'string') item.question = r.question
   return item
 }
 

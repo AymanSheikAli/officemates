@@ -1,28 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { type Classification, type ClassifyContext, classify } from '../../../src/daemon/policy/classify'
+import type { ClassifyContext } from '../../../src/daemon/policy/classify'
+import { bash, ctx, expectQuiet, expectRisky, tool } from './classify-cases'
 
-// Regression tests for the security review findings on the classifier (gate bypasses).
+// Regression tests for the findings of a security review: commands that once got past the classifier.
 
-const ctx: ClassifyContext = { cwd: '/Users/dev/proj', projectRoot: '/Users/dev/proj', home: '/Users/dev' }
 /** A session started in the home directory with no git root: cwd = projectRoot = home. */
 const homeCtx: ClassifyContext = { cwd: '/Users/dev', projectRoot: '/Users/dev', home: '/Users/dev' }
-const bash = (command: string, c: ClassifyContext = ctx) =>
-  classify({ toolName: 'Bash', input: { command } }, c)
-const tool = (toolName: string, input: Record<string, unknown> = {}, c: ClassifyContext = ctx) =>
-  classify({ toolName, input }, c)
-
-function expectRisky(r: Classification, ...fragments: string[]): void {
-  expect(r.risky, JSON.stringify(r)).toBe(true)
-  for (const f of fragments) {
-    expect(
-      r.reasons.some((x) => x.includes(f)),
-      `missing "${f}" in ${JSON.stringify(r.reasons)}`,
-    ).toBe(true)
-  }
-}
-function expectQuiet(r: Classification): void {
-  expect(r.risky, JSON.stringify(r.reasons)).toBe(false)
-}
 
 describe('finding: commands that start another agent runtime', () => {
   it.each([
@@ -301,12 +284,13 @@ describe('finding: autostart files when the session runs in $HOME or inside the 
       }),
       'install',
     )
-    expectQuiet(
-      tool('Write', {
-        file_path: '/Users/dev/proj/package.json',
-        content: JSON.stringify({ name: 'x', scripts: { test: 'vitest run' }, dependencies: { zod: '^4' } }),
-      }),
-    )
+    // Any change to package.json decides what `npm test` and the next install run.
+    const plain = tool('Write', {
+      file_path: '/Users/dev/proj/package.json',
+      content: JSON.stringify({ name: 'x', scripts: { test: 'vitest run' }, dependencies: { zod: '^4' } }),
+    })
+    expectRisky(plain, 'tells install, build or test commands what to run')
+    expect(plain.reasons.join()).not.toContain('runs on every install')
   })
   it.each([
     'npm config set script-shell /tmp/x.sh',

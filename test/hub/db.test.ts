@@ -156,11 +156,25 @@ describe('HubDb', () => {
     const dir = fresh()
     const db = HubDb.open(dir, { create: true })
     try {
-      db.insertInvite({ codeHash: 'h1', createdAt: 0, expiresAt: 100, autoApprove: true, createdBy: 'cli' })
+      db.insertInvite({
+        id: 'i1',
+        codeHash: 'h1',
+        createdAt: 0,
+        expiresAt: 100,
+        autoApprove: true,
+        createdBy: 'cli',
+      })
       expect(db.useInvite('h1', 50, 'd_a')).toBe(true)
       expect(db.useInvite('h1', 51, 'd_b')).toBe(false)
       expect(db.getInvite('h1')).toMatchObject({ usedAt: 50, usedBy: 'd_a' })
-      db.insertInvite({ codeHash: 'h2', createdAt: 0, expiresAt: 100, autoApprove: false, createdBy: 'cli' })
+      db.insertInvite({
+        id: 'i2',
+        codeHash: 'h2',
+        createdAt: 0,
+        expiresAt: 100,
+        autoApprove: false,
+        createdBy: 'cli',
+      })
       expect(db.useInvite('h2', 100, 'd_c')).toBe(false)
     } finally {
       db.close()

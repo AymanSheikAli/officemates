@@ -11,7 +11,7 @@ export function loadIdentity(paths: HomePaths, log: Logger): DaemonIdentity {
   if (!existsSync(paths.config)) {
     throw new OfficematesError(
       'not_found',
-      'this machine has not joined a hub yet; run: officemates join <hub-url> <code>',
+      'this computer has not joined an office yet; run: officemates join <address> <code>',
     )
   }
   let config: DaemonIdentity['config']

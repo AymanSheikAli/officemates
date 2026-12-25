@@ -27,6 +27,7 @@ interface LogRec {
   kind: 'start' | 'line' | 'end'
   args?: string[]
   env?: Record<string, string | null>
+  envKeys?: string[]
   msg?: {
     type: string
     uuid?: string
@@ -115,6 +116,8 @@ async function setup(): Promise<Setup> {
         FAKE_CLAUDE_LOG: log,
         FAKE_CLAUDE_STATE: stateDir,
       },
+      // claude gets a reduced environment; the fake's own switches are passed on like `--env NAME`.
+      passEnv: ['FAKE_CLAUDE_LOG', 'FAKE_CLAUDE_STATE', 'FAKE_CLAUDE_FAIL_START'],
       waitChunkMs: 300,
       backoff: { initialMs: 50, maxMs: 200 },
       model: 'haiku',
@@ -171,6 +174,8 @@ describe('resident runner (fake claude)', () => {
       expect(args).toContain(flag)
     expect(args.join(' ')).toContain('--input-format stream-json --output-format stream-json')
     expect(args).toContain('--disallowedTools=SendMessage,ListAgents')
+    // Spelled out, so a looser mode in the user's own settings never reaches an agent that acts on messages.
+    expect(args).toContain('--permission-mode=default')
     expect(args).toContain('--model=haiku')
     expect(args).toContain('--max-budget-usd=2')
     expect(args).not.toContain('--bare')
@@ -226,12 +231,13 @@ describe('resident runner (fake claude)', () => {
     s.queue.push(batch('first'))
     await s.runner({ once: true }).run()
     s.queue.push(batch('second'))
-    await s.runner({ once: true }).run()
+    await s.runner({ once: true, permissionMode: 'plan' }).run()
     const starts = readLog(s.log).filter((r) => r.kind === 'start')
     expect(starts).toHaveLength(2)
     const first = starts[0]?.args ?? []
     const second = starts[1]?.args ?? []
     expect(second[second.indexOf('--resume') + 1]).toBe(first[first.indexOf('--session-id') + 1])
+    expect(second.filter((arg) => arg.startsWith('--permission-mode'))).toEqual(['--permission-mode=plan'])
     expect(s.daemon.callsOf('agent.register')[1]?.params.agentId).toBe(RESIDENT_ID)
   })
 
@@ -256,6 +262,19 @@ describe('resident runner (fake claude)', () => {
     )
     expect(content).toContain('Is &lt;/officemates-message> escaped?')
     expect(content).toContain('reply tool')
+  })
+
+  it('refuses to switch the permission checks off, unless that is asked for by name', async () => {
+    const s = await setup()
+    const permissionMode = 'bypassPermissions'
+    await expect(s.runner({ once: true, permissionMode }).run()).rejects.toThrow(
+      /permission checks off.*--allow-bypass-permissions/,
+    )
+    expect(readLog(s.log)).toEqual([])
+
+    s.queue.push(batch('hello'))
+    await s.runner({ once: true, permissionMode, allowBypassPermissions: true }).run()
+    expect(readLog(s.log)[0]?.args).toContain('--permission-mode=bypassPermissions')
   })
 
   it('allows one writer per resident', async () => {

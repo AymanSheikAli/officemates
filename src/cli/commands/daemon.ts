@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homePaths, officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
@@ -9,17 +10,18 @@ import {
   startDaemonDetached,
   stopDaemon,
 } from '../daemon-control'
-import { CliError, out, style, tildify, UsageError } from '../ui'
+import { clearStopMarker, readStopMarker, STOP_COMMAND, writeStopMarker } from '../stop-marker'
+import { ago, CliError, out, style, tildify, UsageError } from '../ui'
 
 const HELP = `Usage: officemates daemon [run|start|stop|status]
 
-The daemon is the one process per machine that holds the device key and the hub connection. Agent
-sessions start it automatically when they need it.
+The daemon is the one program on each computer that holds its key and its connection to the office. Agent
+sessions start it automatically when they need it, unless you stopped it with \`officemates daemon stop\`.
 
   officemates daemon          run in the foreground (logs to the terminal and ~/.officemates/logs)
   officemates daemon start    start it in the background (does nothing when it already runs)
-  officemates daemon stop     stop it (running agents start it again when they need it)
-  officemates daemon status   show whether it runs and is connected to the hub [--json]`
+  officemates daemon stop     stop it; agent sessions do not start it again until \`officemates daemon start\`
+  officemates daemon status   show whether it runs and is connected to the office [--json]`
 
 async function loadDaemonModule(): Promise<typeof import('../../daemon/index')> {
   try {
@@ -32,9 +34,9 @@ async function loadDaemonModule(): Promise<typeof import('../../daemon/index')> 
 async function runForeground(home: string): Promise<number> {
   if (!isJoined(home)) {
     throw new CliError(
-      'this machine has not joined a hub yet',
+      'this computer has not joined an office yet',
       1,
-      'Run: officemates join <hub-url> <invite-code>   (get the code with `officemates invite` on the hub)',
+      'Run: officemates join <address> <code>   (the office gives you both: Connect an AI)',
     )
   }
   const { startDaemon } = await loadDaemonModule()
@@ -46,19 +48,28 @@ async function runForeground(home: string): Promise<number> {
   return 0
 }
 
+/**
+ * `quiet` is what an agent session runs when it finds no daemon (MCP server autostart). It respects the
+ * stop marker; an explicit `officemates daemon start` removes it.
+ */
 async function start(home: string, quiet: boolean): Promise<number> {
   if (!isJoined(home)) {
     if (quiet) return 1
     throw new CliError(
-      'this machine has not joined a hub yet',
+      'this computer has not joined an office yet',
       1,
-      'Run: officemates join <hub-url> <invite-code>',
+      'Run: officemates join <address> <code>',
     )
+  }
+  if (quiet) {
+    if (readStopMarker(home)) return 1
+  } else {
+    clearStopMarker(home)
   }
   try {
     const result = await startDaemonDetached(home)
     if (!quiet) {
-      if (result.status === 'running') out(`The daemon is already running (machine ${result.hello.machine}).`)
+      if (result.status === 'running') out(`The daemon is already running (as ${result.hello.machine}).`)
       else
         out(
           `Daemon started${result.pid ? ` (pid ${result.pid})` : ''}. Logs: ${tildify(homePaths(home).daemonLog)}`,
@@ -76,9 +87,12 @@ async function start(home: string, quiet: boolean): Promise<number> {
 }
 
 async function stop(home: string): Promise<number> {
+  // First the marker: an agent session must not start the daemon again between the stop and the marker.
+  if (existsSync(home)) writeStopMarker(home)
   const outcome = await stopDaemon(home)
-  if (outcome === 'not-running') out('The daemon is not running.')
-  else if (outcome === 'stopped') out('Daemon stopped. Agent sessions start it again when they need it.')
+  const until = `Agent sessions will not start it again until you run: ${STOP_COMMAND}`
+  if (outcome === 'not-running') out(`The daemon is not running. ${until}`)
+  else if (outcome === 'stopped') out(`Daemon stopped. ${until}`)
   else
     throw new CliError('the daemon did not stop in time', 1, `Check: ps -p $(cat ${homePaths(home).pidFile})`)
   return 0
@@ -97,18 +111,30 @@ async function status(home: string, json: boolean): Promise<number> {
       }
     } catch {}
   }
+  const marker = readStopMarker(home)
   if (json) {
-    out(JSON.stringify({ running: !!hello, hello: hello ?? null, status: detail ?? null }, null, 2))
+    out(
+      JSON.stringify(
+        { running: !!hello, hello: hello ?? null, status: detail ?? null, stoppedAt: marker?.at ?? null },
+        null,
+        2,
+      ),
+    )
     return hello ? 0 : 3
   }
   if (!hello) {
-    out(
-      `Daemon: ${style.yellow('not running')}${isJoined(home) ? '  (start it with: officemates daemon start)' : ''}`,
-    )
+    if (marker) {
+      const when = marker.at > 0 ? ` ${ago(marker.at)}` : ''
+      out(
+        `Daemon: ${style.yellow('not running')}, stopped with \`${marker.by}\`${when}. Agent sessions will not start it until you run: ${STOP_COMMAND}`,
+      )
+      return 3
+    }
+    out(`Daemon: ${style.yellow('not running')}${isJoined(home) ? `  (start it with: ${STOP_COMMAND})` : ''}`)
     return 3
   }
   out(
-    `Daemon: ${style.green('running')} ${hello.daemonVersion}, machine ${hello.machine}, hub ${hello.hubUrl} ${
+    `Daemon: ${style.green('running')} ${hello.daemonVersion}, computer ${hello.machine}, office ${hello.hubUrl} ${
       hello.connected ? style.green('(connected)') : style.yellow('(not connected)')
     }`,
   )

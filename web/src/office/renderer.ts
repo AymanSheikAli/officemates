@@ -1,67 +1,57 @@
 // The office canvas: owns the camera (pan, zoom, pinch, animated auto-fit), the cached static layer, depth
-// sorting, the overlay and the DOM approval cards, and runs the frame loop on a scene clock.
+// sorting and the overlay, and runs the frame loop on a scene clock.
 
-import type { MachineInfo } from '../../../src/shared/protocol'
-import { CardLayer } from './cards'
 import { drawCharBody, drawCharHands, rigChar } from './character'
 import type { Clock } from './clock'
 import { type Drawable, depthSort } from './depth'
 import {
   type Bounds,
+  buildingBounds,
   drawClockHands,
   drawDoor,
   drawDoorLight,
   drawFloorRings,
   drawFrameLights,
   drawSelection,
-  drawSignDot,
   drawStatic,
   drawWallScreens,
   sceneBounds,
 } from './env'
-import type { CharFrame, Frame } from './frame'
+import type { Frame } from './frame'
 import { drawFurnitureDynamic, drawFurnitureStatic, hasDynamic } from './furniture'
 import { type Box3, boxScreenRect, DESK_H, P, type Pt, SEAT_H } from './iso'
 import type { Layout } from './layout'
 import { clamp, lerp } from './math'
-import { type Hit, Overlay, type Rect, type View } from './overlay'
+import { type Hit, Overlay, type OverlayEnv, type View } from './overlay'
 import { pathPoly, rgba } from './prims'
-import type { Scene } from './scene'
+import { minuteOf, type Scene } from './scene'
 import { C, setTheme } from './theme'
 
 export interface RendererActions {
-  decide(approvalId: string, decision: 'allow' | 'deny'): void
-  /** Show an approval in the Approvals tab (full detail and reasons). */
-  review(approvalId: string): void
   select(agentId: string | null): void
   openMeeting(meetingId: string): void
 }
 
-export interface Insets {
-  top: number
-  right: number
-  bottom: number
-  left: number
-}
-
 export interface RendererOptions {
   canvas: HTMLCanvasElement
-  cardHost: HTMLElement
   scene: Scene
   clock: Clock
   actions: RendererActions
   /** Called before each frame (the fixture feed pumps its frames here). */
   beforeFrame?: (t: number) => void
-  machine(deviceId: string): MachineInfo | undefined
-  vendorLabel(vendor: string): string
+  describe: OverlayEnv['describe']
 }
 
 // iOS WebKit refuses canvases over 16.7 MP (and 4096 px a side is the safe limit on older devices), so the
 // static layer never asks for more: past it only the visible part of the office is cached, at full detail.
 const MAX_CACHE_DIM = 4096
 const MAX_CACHE_PX = 16e6
-/** Page chrome positions are re-read this often (ms); labels treat them as no-go areas. */
-const CHROME_EVERY = 250
+/** Free space around the fitted office, px. The top has room for a name above the highest head. */
+const MARGIN = { top: 36, side: 30, bottom: 40 }
+/** Frames are at least this far apart while nobody walks and nothing flies. */
+const CALM_FRAME_MS = 28
+/** A still office is drawn this long after a change. */
+const SETTLE_MS = 500
 
 export class OfficeRenderer {
   readonly canvas: HTMLCanvasElement
@@ -74,7 +64,6 @@ export class OfficeRenderer {
   private vw = 0
   private vh = 0
   private dpr = 1
-  private insets: Insets = { top: 84, right: 24, bottom: 64, left: 24 }
   private themeId: 'day' | 'night' = 'day'
   private cache: {
     cv: HTMLCanvasElement | null
@@ -93,21 +82,15 @@ export class OfficeRenderer {
   private furniture: Drawable[] = []
   private F: Frame | null = null
   private raf = 0
+  /** What the last frame of a still office showed, and when that changed. */
+  private drawn = ''
+  private changedAt = 0
   private last = 0
   private lastZoomAt = 0
   private hits: Hit[] = []
-  private readonly cards: CardLayer
   private readonly overlay = new Overlay()
-  private chrome: Rect[] = []
-  private chromeAt = -1e9
-  /** Height of the docked approval card band (phones); the camera keeps the office below it. */
-  private dock = 0
   private cacheAt = 0
-  private seenAgents = new Set<string>()
-  private seenCards = new Set<string>()
-  private followReady = false
   private fitted = false
-  private focusUntil = 0
   private fade: { cv: HTMLCanvasElement; at: number } | null = null
   private readonly sprites = new Map<
     string,
@@ -127,11 +110,6 @@ export class OfficeRenderer {
     this.ctx = ctx
     this.scene = opts.scene
     this.clock = opts.clock
-    this.cards = new CardLayer(opts.cardHost, {
-      decide: (id, d) => opts.actions.decide(id, d),
-      review: (id) => opts.actions.review(id),
-      step: (dir) => this.overlay.step(dir),
-    })
     this.scene.onLayout = (L) => this.onLayout(L)
     this.onLayout(this.scene.layout)
     this.bindInput()
@@ -145,10 +123,12 @@ export class OfficeRenderer {
     this.last = performance.now()
     const loop = (now: number) => {
       this.raf = requestAnimationFrame(loop)
+      // A calm office is drawn at half the rate: breathing and typing look the same, for half the work.
+      if (now - this.last < (this.moving ? 0 : CALM_FRAME_MS)) return
       const dt = Math.min(100, now - this.last)
       this.last = now
-      this.clock.tick(dt)
       this.step(dt)
+      if (this.scene.isStill && !this.changed(now)) return
       try {
         const t0 = performance.now()
         this.render(this.clock.now())
@@ -168,12 +148,12 @@ export class OfficeRenderer {
   destroy(): void {
     this.stop()
     for (const c of this.cleanups) c()
-    this.cards.clear()
+    this.scene.onLayout = null
   }
 
   setTheme(id: 'day' | 'night', animate = true): void {
     if (id === this.themeId) return
-    if (animate && this.vw > 0) {
+    if (animate && !this.scene.isStill && this.vw > 0) {
       const cv = document.createElement('canvas')
       cv.width = this.canvas.width
       cv.height = this.canvas.height
@@ -184,21 +164,16 @@ export class OfficeRenderer {
     this.cache.key = ''
   }
 
-  setInsets(ins: Insets): void {
-    const same =
-      ins.top === this.insets.top &&
-      ins.right === this.insets.right &&
-      ins.bottom === this.insets.bottom &&
-      ins.left === this.insets.left
-    this.insets = ins
-    if (!same && !this.userMoved) this.target = this.fitView()
+  /** Zooms around the middle, for the buttons. */
+  zoom(factor: number): void {
+    this.zoomAt(this.vw / 2, this.vh / 2, factor)
   }
 
   /** Re-fit the camera to the whole office (double-click, key 0, layout change). */
   fit(animate = true): void {
     this.userMoved = false
     const v = this.fitView()
-    if (animate) this.target = v
+    if (animate && !this.scene.isStill) this.target = v
     else {
       this.view = v
       this.target = null
@@ -207,21 +182,42 @@ export class OfficeRenderer {
 
   resize(): void {
     const r = this.canvas.getBoundingClientRect()
-    this.vw = Math.max(1, Math.round(r.width || window.innerWidth))
-    this.vh = Math.max(1, Math.round(r.height || window.innerHeight))
+    this.vw = Math.max(1, Math.round(r.width))
+    this.vh = Math.max(1, Math.round(r.height))
     this.dpr = Math.min(window.devicePixelRatio || 1, 2.5)
     this.canvas.width = Math.round(this.vw * this.dpr)
     this.canvas.height = Math.round(this.vh * this.dpr)
-    this.chromeAt = -1e9
     if (!this.userMoved) {
       this.view = this.fitView()
       this.target = null
     }
+    // Resizing empties a canvas, and the next frame would only come after that was visible.
+    if (this.F) this.render(this.clock.now())
   }
 
-  /** Phones: approval cards dock under the HUD and the scene steps aside for them. */
-  get narrow(): boolean {
-    return this.vw < 760
+  /** Something moves across the screen, so every frame counts. */
+  private get moving(): boolean {
+    if (this.target || this.fade || this.canvas.classList.contains('dragging')) return true
+    if (performance.now() - this.lastZoomAt < 300) return true
+    const F = this.F
+    if (!F) return true
+    return F.envelopes.length > 0 || F.chars.some((c) => c.pose.walking || c.pose.hop)
+  }
+
+  /**
+   * Something happened in a still office, or the person moved the picture. It is drawn for a moment longer:
+   * after a zoom the sharp picture comes a little later.
+   */
+  private changed(now: number): boolean {
+    const { hovered, selected, rev } = this.scene
+    const { s, ox, oy } = this.view
+    const minute = minuteOf(this.clock.wall(this.clock.now()))
+    const drawn = [rev, hovered, selected, s, ox, oy, this.themeId, minute].join()
+    if (drawn !== this.drawn) {
+      this.drawn = drawn
+      this.changedAt = now
+    }
+    return now - this.changedAt < SETTLE_MS
   }
 
   /** Renders one frame at scene time t right now (tests, paused screenshots). */
@@ -285,7 +281,7 @@ export class OfficeRenderer {
     })
     if (!this.userMoved && this.vw > 1) {
       // The first real floor plan is framed at once; later changes glide.
-      if (!this.fitted && L.pods.length) {
+      if (this.scene.isStill || (!this.fitted && L.pods.length)) {
         this.view = this.fitView()
         this.target = null
       } else this.target = this.fitView()
@@ -326,23 +322,15 @@ export class OfficeRenderer {
   }
 
   private fitView(): View {
-    const b = sceneBounds(this.scene.layout)
-    // The docked card gets its own band above the office, so it never covers the scene (with the bottom
-    // sheet pulled up the office gets small; collapsing the sheet gives it the room back).
-    const ins = { ...this.insets, top: this.insets.top + (this.narrow ? this.dock : 0) }
-    const aw = Math.max(80, this.vw - ins.left - ins.right)
-    const ah = Math.max(80, this.vh - ins.top - ins.bottom)
-    let bw = b.x1 - b.x0
-    const bh = b.y1 - b.y0
-    const cx = (b.x0 + b.x1) / 2
-    const cy = (b.y0 + b.y1) / 2
-    // Portrait phones: the whole width minus a sliver of empty margin (the door and the lounge stay in
-    // view), and the office sits right under the HUD instead of floating in the middle of the free space.
-    const portrait = aw < ah * 0.8
-    if (portrait) bw *= 0.9
-    const s = clamp(Math.min(aw / bw, ah / bh), 0.15, 3)
-    const oy = portrait ? ins.top + 2 - b.y0 * s : ins.top + ah / 2 - cy * s
-    return { s, ox: ins.left + aw / 2 - cx * s, oy }
+    const b = buildingBounds(this.scene.layout)
+    const w = Math.max(80, this.vw - MARGIN.side * 2)
+    const h = Math.max(80, this.vh - MARGIN.top - MARGIN.bottom)
+    const s = clamp(Math.min(w / (b.x1 - b.x0), h / (b.y1 - b.y0)), 0.15, 3)
+    return {
+      s,
+      ox: this.vw / 2 - ((b.x0 + b.x1) / 2) * s,
+      oy: MARGIN.top + h / 2 - ((b.y0 + b.y1) / 2) * s,
+    }
   }
 
   private ensureCache(): void {
@@ -407,73 +395,6 @@ export class OfficeRenderer {
   /** Size in pixels of the cached static layer (tests). */
   get cacheSize(): { w: number; h: number; full: boolean } {
     return { w: this.cache.cv?.width ?? 0, h: this.cache.cv?.height ?? 0, full: this.cache.full }
-  }
-
-  /** Page chrome over the canvas, re-read now and then: labels never go under it. */
-  private chromeRects(): Rect[] {
-    const now = performance.now()
-    if (now - this.chromeAt < CHROME_EVERY) return this.chrome
-    this.chromeAt = now
-    const base = this.canvas.getBoundingClientRect()
-    const out: Rect[] = []
-    for (const el of document.querySelectorAll<HTMLElement>('[data-chrome]')) {
-      for (const r of el.getClientRects()) {
-        if (r.width < 1 || r.height < 1) continue
-        out.push({
-          x0: r.left - base.left,
-          x1: r.right - base.left,
-          y0: r.top - base.top,
-          y1: r.bottom - base.top,
-        })
-      }
-    }
-    this.chrome = out
-    return out
-  }
-
-  /**
-   * Phones: when something happens off screen (an agent comes in or leaves, a new approval) the camera pans
-   * to it, keeping the zoom; it goes back to the fitted view a few seconds later unless the user took over.
-   */
-  private followEvents(F: Frame): void {
-    const agents = new Set<string>()
-    const cards = new Set<string>()
-    let focus: { x: number; y: number } | null = null
-    for (const c of F.chars) {
-      agents.add(c.id)
-      const isNewAgent = !this.seenAgents.has(c.id) || (c.pose.walking && c.pose.alpha < 1)
-      const isNewCard =
-        !!c.card && c.card.blocking && c.card.status === 'pending' && !this.seenCards.has(c.card.key)
-      if (c.card) cards.add(c.card.key)
-      if (!(isNewAgent || isNewCard) || !this.narrow) continue
-      const at = this.agentScreen(c.id)
-      if (!at) continue
-      const ins = this.insets
-      const out =
-        at.x < ins.left + 30 ||
-        at.x > this.vw - ins.right - 30 ||
-        at.y < ins.top + this.dock + 20 ||
-        at.y > this.vh - ins.bottom - 20
-      if (out) focus = at
-    }
-    this.seenAgents = agents
-    this.seenCards = cards
-    if (!this.followReady) {
-      // the first frame just learns who is there
-      this.followReady = true
-      return
-    }
-    if (focus) {
-      const base = this.target ?? this.view
-      const ins = this.insets
-      const cx = (ins.left + this.vw - ins.right) / 2
-      const cy = (ins.top + this.dock + this.vh - ins.bottom) / 2
-      this.target = { s: base.s, ox: this.view.ox + (cx - focus.x), oy: this.view.oy + (cy - focus.y) }
-      this.focusUntil = performance.now() + 4500
-    } else if (this.focusUntil && performance.now() > this.focusUntil) {
-      this.focusUntil = 0
-      if (!this.userMoved) this.target = this.fitView()
-    }
   }
 
   private charDrawables(F: Frame, opening: [number, number]): Drawable[] {
@@ -577,36 +498,18 @@ export class OfficeRenderer {
     drawDoorLight(ctx, L, F.door)
     drawFloorRings(ctx, F)
     drawSelection(ctx, F)
-    for (const pod of L.pods) drawSignDot(ctx, pod, this.opts.machine(pod.deviceId)?.online ?? false, t)
     drawClockHands(ctx, L, F.wall)
     drawWallScreens(ctx, L, F)
     const opening = drawDoor(ctx, L, F.door)
     const list = depthSort([...this.furniture, ...this.charDrawables(F, opening)])
     for (const d of list) d.draw()
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-    const res = this.overlay.draw(ctx, F, L, {
+    this.hits = this.overlay.draw(ctx, F, L, {
       view: this.view,
       vw: this.vw,
       vh: this.vh,
-      inset: this.insets,
-      chrome: this.chromeRects(),
-      narrow: this.narrow,
-      cardSize: (key) => this.cards.size(key),
-      vendorLabel: this.opts.vendorLabel,
+      describe: this.opts.describe,
     })
-    this.hits = res.hits
-    this.cards.update(res.cards, F)
-    if (Math.abs(res.dock - this.dock) > 2) {
-      const first = !this.followReady
-      this.dock = res.dock
-      if (!this.userMoved) {
-        if (first) {
-          this.view = this.fitView()
-          this.target = null
-        } else this.target = this.fitView()
-      }
-    }
-    this.followEvents(F)
     if (this.fade) {
       const u = (performance.now() - this.fade.at) / 450
       if (u >= 1) this.fade = null
@@ -734,8 +637,8 @@ export class OfficeRenderer {
     on(cv, 'dblclick', () => this.fit(true))
     on(cv, 'keydown', (e) => {
       const step = 60
-      if (e.key === '+' || e.key === '=') this.zoomAt(this.vw / 2, this.vh / 2, 1.2)
-      else if (e.key === '-') this.zoomAt(this.vw / 2, this.vh / 2, 1 / 1.2)
+      if (e.key === '+' || e.key === '=') this.zoom(1.2)
+      else if (e.key === '-') this.zoom(1 / 1.2)
       else if (e.key === '0') this.fit(true)
       else if (e.key === 'ArrowLeft') this.view.ox += step
       else if (e.key === 'ArrowRight') this.view.ox -= step
@@ -760,5 +663,3 @@ function clipDoor(ctx: CanvasRenderingContext2D, L: Layout, opening: [number, nu
   pathPoly(ctx, q)
   ctx.clip()
 }
-
-export type { CharFrame }

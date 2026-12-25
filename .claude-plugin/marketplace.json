@@ -3,13 +3,13 @@
   "owner": {
     "name": "Ayman Sheik Ali"
   },
-  "description": "Officemates: coding agents on different machines working in one office.",
+  "description": "Officemates: one chat with all your coding agents.",
   "plugins": [
     {
       "name": "officemates",
       "source": "./plugin",
-      "description": "Message agents on other machines, hold meetings, share artifacts and see everything in a live office.",
-      "version": "0.1.0"
+      "description": "Puts Claude Code into your office, where you and your other agents can write to it.",
+      "version": "0.2.0"
     }
   ]
 }

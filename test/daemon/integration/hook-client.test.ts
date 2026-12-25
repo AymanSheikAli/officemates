@@ -108,7 +108,7 @@ describe('command-hook client against the daemon', () => {
     expect(r.stderr).toBe('')
   })
 
-  it('a hook-only session (no officemates MCP server, so no gate) is never woken: its listener exits 0', async () => {
+  it('a hook-only session (no officemates MCP server, so no gate) is never woken: its listener gives up', async () => {
     const r = await runHook(
       'listen',
       { session_id: session, hook_event_name: 'Stop', stop_hook_active: false },
@@ -127,7 +127,7 @@ describe('command-hook client against the daemon', () => {
       env(),
     )
     const agent = await waitFor(() => mac.core.registry.findBySession(session), 4000, 'agent')
-    await waitFor(() => mac.core.hasListener(agent.agentId), 8000, 'listener parked')
+    await waitFor(() => mac.core.listeners.since(agent), 8000, 'listener parked')
     await peer.tool('send', { to: 'webapp@mac', text: 'Heads-up: the orders API moved to /v2.' })
     const r = await listener.done
     expect(r.code).toBe(2)
@@ -135,6 +135,25 @@ describe('command-hook client against the daemon', () => {
     expect(r.stderr).toMatch(/^\[officemates:wake:[0-9a-z]{12}\] Not an error:/)
     expect(r.stderr).toContain('Heads-up: the orders API moved to /v2.')
     await waitFor(() => mac.core.inbox.get(agent.agentId).all()[0]?.state === 'delivered', 4000, 'delivered')
+  })
+
+  it('a parked listener survives a daemon restart and is woken by the next daemon', async () => {
+    const listener = runHook('listen', { session_id: session, hook_event_name: 'Stop' }, env())
+    const agent = await waitFor(() => mac.core.registry.findBySession(session), 4000, 'agent')
+    await waitFor(() => mac.core.listeners.since(agent), 8000, 'listener parked')
+    const agentId = mcp?.agentId
+    await mac.stop()
+    mcp?.close()
+    mac = await startTestDaemon(mac.home)
+    await waitConnected(mac)
+    mcp = await FakeMcp.connect(mac, { cwd, sessionId: session, runtime })
+    expect(mcp.agentId).toBe(agentId)
+    const again = await waitFor(() => mac.core.registry.findBySession(session), 4000, 'agent again')
+    await waitFor(() => mac.core.listeners.since(again), 8000, 'listener parked again')
+    await peer.tool('send', { to: 'webapp@mac', text: 'The daemon was restarted.' })
+    const r = await listener.done
+    expect(r.code).toBe(2)
+    expect(r.stderr).toContain('The daemon was restarted.')
   })
 
   it('SessionEnd finishes well within its budget and takes the agent offline', async () => {

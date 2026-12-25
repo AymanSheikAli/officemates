@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { generateKeyPair, loadPrivateKey, publicKeyFromPrivate } from '../shared/crypto'
 import { base32, newOperatorId } from '../shared/ids'
-import { ADMIN_TOKEN_KEY, setAdminToken } from './admin'
+import { type IssuedLoginLink, issueLoginLink, LOGIN_LINK_TTL_MS } from './admin'
 import type { HubIdentity } from './core'
 import type { HubDb } from './db'
 
@@ -11,6 +11,7 @@ const KEYS = {
   hubId: 'hub_id',
   name: 'hub_name',
   operatorId: 'operator_id',
+  pageKeys: 'page_keys',
 } as const
 
 export const DEFAULT_HUB_NAME = 'officemates'
@@ -23,11 +24,14 @@ export function hubIdFor(publicKey: string): string {
 
 export interface HubInit {
   identity: HubIdentity
-  /** Only set when this call created the admin token (first run). */
-  adminToken?: string
+  /**
+   * A one-time sign-in link, set when nobody could sign in otherwise: no live session and no unused
+   * link. The first start always gets one.
+   */
+  loginLink?: IssuedLoginLink
 }
 
-/** Loads the hub identity, creating the key, ids and admin token on first run. */
+/** Loads the hub identity, creating the key and ids on first run. */
 export function initHub(db: HubDb, opts: { name?: string; now: number }): HubInit {
   return db.tx(() => {
     let pem = db.getMeta(KEYS.privateKey)
@@ -50,9 +54,16 @@ export function initHub(db: HubDb, opts: { name?: string; now: number }): HubIni
       operatorId = newOperatorId()
       db.setMeta(KEYS.operatorId, operatorId)
     }
-    const adminToken =
-      db.getMeta(ADMIN_TOKEN_KEY) === undefined ? setAdminToken(db, 'hub', opts.now) : undefined
+    if (!db.getMeta(KEYS.pageKeys)) {
+      // Browsers that signed in before there were page keys have none, so their sessions are of no use.
+      db.deleteAllSessions()
+      db.setMeta(KEYS.pageKeys, '1')
+    }
+    const locked = db.countLiveSessions(opts.now) === 0 && db.countOpenLoginLinks(opts.now) === 0
+    const loginLink = locked
+      ? issueLoginLink(db, { ttlMs: LOGIN_LINK_TTL_MS, actor: 'hub', now: opts.now })
+      : undefined
     const identity: HubIdentity = { id, name, publicKey, privateKey, operatorId }
-    return adminToken ? { identity, adminToken } : { identity }
+    return loginLink ? { identity, loginLink } : { identity }
   })
 }

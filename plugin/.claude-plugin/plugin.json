@@ -1,7 +1,7 @@
 {
   "name": "officemates",
-  "version": "0.1.0",
-  "description": "Put your coding agents in one office: talk to agents on other machines, hold meetings, share artifacts and watch it all live through your own hub.",
+  "version": "0.2.0",
+  "description": "Puts Claude Code into your office: one chat with all your coding agents, whichever computer they run on.",
   "author": {
     "name": "Ayman Sheik Ali"
   },

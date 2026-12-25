@@ -39,20 +39,26 @@ export class Observable<S extends object> implements Source<S> {
   }
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && Object.getPrototypeOf(v) === Object.prototype
+
+/**
+ * Lists and plain objects are the same when everything in them is. Anything else has to be the very same
+ * value: a Map or a Set has no keys to compare, so two different ones would look alike.
+ */
 export function shallowEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true
   if (Array.isArray(a) && Array.isArray(b))
     return a.length === b.length && a.every((v, i) => Object.is(v, b[i]))
-  if (a && b && typeof a === 'object' && typeof b === 'object') {
-    const ka = Object.keys(a)
-    const kb = Object.keys(b)
-    if (ka.length !== kb.length) return false
-    return ka.every((k) => Object.is((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]))
-  }
-  return false
+  if (!isRecord(a) || !isRecord(b)) return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every((k) => k in b && Object.is(a[k], b[k]))
 }
 
-/** Re-renders only when the selected slice changes (shallow compare by default). */
+/**
+ * Re-renders only when the selected slice changes (shallow compare by default). While it does not, the very
+ * same value comes back, so it can be a dependency of a memo.
+ */
 export function useSelect<S, T>(
   src: Source<S>,
   sel: (s: S) => T,
@@ -63,19 +69,15 @@ export function useSelect<S, T>(
   selRef.current = sel
   const value = sel(src.get())
   const valRef = useRef(value)
-  valRef.current = value
+  if (!eq(value, valRef.current)) valRef.current = value
   useEffect(() => {
     const check = () => {
-      const next = selRef.current(src.get())
-      if (!eq(next, valRef.current)) {
-        valRef.current = next
-        force(0)
-      }
+      if (!eq(selRef.current(src.get()), valRef.current)) force(0)
     }
     const off = src.subscribe(check)
     // The source may have changed between render and subscribe (the fixture fast-forwards synchronously).
     check()
     return off
   }, [src])
-  return value
+  return valRef.current
 }

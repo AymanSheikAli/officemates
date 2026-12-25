@@ -97,11 +97,11 @@ async function coupon({ stage, rng }: ScenarioContext, p: number): Promise<void>
       )
       await m.say(
         'frontend',
-        'Coupon root cause: useCart computed the discount client-side from a subtotal that already had it. [DECISION] discounts come from the API only; the cart renders what POST /cart/quote returns.',
+        'Coupon root cause: useCart computed the discount client-side from a subtotal that already had it.\n[DECISION] Discounts come from the API only; the cart renders what POST /cart/quote returns.',
       )
       await m.say(
         'reviewer',
-        '[TODO] frontend: remove applyCoupon from useCart and add a regression test for double application. [TODO] backend: pin postgres:16.4 in ci/compose.yaml and gate on pg_isready.',
+        '[TODO] frontend: remove applyCoupon from useCart and add a regression test for double application.\n[TODO] backend: pin postgres:16.4 in ci/compose.yaml and gate on pg_isready.',
       )
       await m.share('frontend', {
         name: 'fix-double-coupon.diff',
@@ -123,9 +123,9 @@ async function coupon({ stage, rng }: ScenarioContext, p: number): Promise<void>
       }
       await m.say(
         'reviewer',
-        `The operator wants to hold the merge. #${pr} stays approved and green; I'll merge it after the release cut.`,
+        `The merge was declined for now. #${pr} stays approved and green; I'll merge it after the release cut.`,
       )
-      return `Coupon applied twice by useCart; discounts now come from the API only. Postgres pinned to 16.4 for e2e. Re-run green; the merge of #${pr} is on hold per the operator.`
+      return `Coupon applied twice by useCart; discounts now come from the API only. Postgres pinned to 16.4 for e2e. Re-run green; the merge of #${pr} was declined for now.`
     },
   )
 
@@ -207,7 +207,7 @@ async function orderNumbers({ stage, rng }: ScenarioContext, p: number): Promise
       )
       const decision = await m.say(
         'backend',
-        `[DECISION] order numbers come from orders_number_seq; gaps are acceptable. [TODO] db-migrator: ${migration} with the sequence, staging first.`,
+        `[DECISION] Order numbers come from orders_number_seq; gaps are acceptable.\n[TODO] db-migrator: ${migration} with the sequence, staging first.`,
       )
       await m.say(
         'reviewer',
@@ -231,9 +231,9 @@ async function orderNumbers({ stage, rng }: ScenarioContext, p: number): Promise
       if (verdict === 'deny') {
         await m.say(
           'db-migrator',
-          `Operator declined ${migration} for now. backend: wrap NextOrderNumber in an advisory lock as a stopgap. [TODO] db-migrator: re-request after the freeze.`,
+          `${migration} was declined for now. backend: wrap NextOrderNumber in an advisory lock as a stopgap.\n[TODO] db-migrator: re-request after the freeze.`,
         )
-        return 'Order numbers race on max(number) + 1. Agreed fix: a sequence (gaps allowed). The migration was declined by the operator for now; backend adds an advisory lock as a stopgap.'
+        return 'Order numbers race on max(number) + 1. Agreed fix: a sequence (gaps allowed). The migration was declined for now; backend adds an advisory lock as a stopgap.'
       }
       await stage.work(
         'db-migrator',
@@ -335,7 +335,7 @@ async function timezones({ stage, rng }: ScenarioContext, p: number): Promise<vo
       )
       await m.say(
         'frontend',
-        '[DECISION] dates render in the account timezone via Intl.DateTimeFormat with timeZone set; the zone abbreviation shows only when it differs from the browser zone.',
+        '[DECISION] Dates render in the account timezone via Intl.DateTimeFormat with timeZone set; the zone abbreviation shows only when it differs from the browser zone.',
       )
       await m.say(
         'reviewer',
@@ -364,9 +364,9 @@ async function timezones({ stage, rng }: ScenarioContext, p: number): Promise<vo
       }
       await m.say(
         'reviewer',
-        `Holding #${pr} per the operator. It stays green and approved for the next merge window.`,
+        `The merge of #${pr} was declined for now. It stays green and approved for the next merge window.`,
       )
-      return `Dates now render in the account timezone (fix in format-date-timezone.diff). Re-run green; merging #${pr} is on hold per the operator.`
+      return `Dates now render in the account timezone (fix in format-date-timezone.diff). Re-run green; the merge of #${pr} was declined for now.`
     },
   )
 

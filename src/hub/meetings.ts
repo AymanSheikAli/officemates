@@ -1,9 +1,12 @@
 import { OfficematesError } from '../shared/errors'
 import { newRoomId } from '../shared/ids'
-import type { Meeting, Target } from '../shared/protocol'
+import { isOperatorName } from '../shared/operator-name'
+import type { Meeting, Principal, Target } from '../shared/protocol'
 import { detectLoop, nameTokens, timeBrake, turnBrake } from './brakes'
 import type { HubCore } from './core'
 import type { AgentRow, MeetingEndReason, RoomRow } from './db'
+import { giveUpHeld } from './db-give-up'
+import { isTeamRoom } from './team'
 
 /** A DM pair caught looping gets this long to cool down before their messages flow again. */
 export const DM_LOOP_PAUSE_MS = 5 * 60_000
@@ -11,6 +14,39 @@ const LOOP_HISTORY = 30
 
 export const LOOP_PAUSE_TEXT =
   'Paused by Officemates: this looks like a loop. Only reply if you have new information.'
+
+/** Meetings the operator may have open at once: open ones are in every welcome and snapshot. */
+export const OPERATOR_MEETINGS_MAX = 20
+
+type Host = Extract<Principal, { kind: 'agent' | 'operator' }>
+
+interface MeetingPlan {
+  topic: string
+  agenda: string | undefined
+  invitees: AgentRow[]
+}
+
+function requireTopic(raw: string): string {
+  const topic = raw.trim()
+  if (!topic) throw new OfficematesError('bad_request', 'a meeting needs a topic')
+  // Agents write to a meeting by its topic. What they send to one of these names goes to the operator.
+  if (isOperatorName(topic)) {
+    throw new OfficematesError(
+      'bad_request',
+      `A meeting cannot be called '${topic}', because agents use that name for the operator. Pick another topic.`,
+    )
+  }
+  return topic
+}
+
+/** `host` is the agent that started the meeting, undefined for the operator. */
+function inviteText(room: RoomRow, host: string | undefined): string {
+  // Who is invited is a member from the start, so there is nothing to join first.
+  const how = `You are in it already. To speak in it, use the send tool with ${room.id} as the target.`
+  // Agendas are not the hub's words: say whose they are, so no reader takes them for the hub's.
+  const agenda = room.agenda ? `\nAgenda (written by ${host ?? 'the operator'}): ${room.agenda}` : ''
+  return `${host ?? 'The operator'} invited you to meeting '${room.topic}' (${room.id}). ${how}${agenda}`
+}
 
 export class Meetings {
   constructor(private readonly core: HubCore) {}
@@ -44,19 +80,8 @@ export class Meetings {
     now: number,
   ): Meeting {
     const creator = this.core.directory.ownAgent(deviceId, by)
-    const cleanTopic = topic.trim()
-    if (!cleanTopic) throw new OfficematesError('bad_request', 'a meeting needs a topic')
-    const invitees: AgentRow[] = []
-    const missing: string[] = []
-    for (const id of new Set(invite)) {
-      if (id === creator.id) continue
-      try {
-        invitees.push(this.core.directory.liveAgent(id))
-      } catch {
-        missing.push(id)
-      }
-    }
-    if (missing.length > 0) throw new OfficematesError('not_found', `unknown agent(s): ${missing.join(', ')}`)
+    this.requirePeerTalk(creator)
+    const plan = { topic: requireTopic(topic), agenda, invitees: this.invitees(invite, creator.id) }
     // Open meetings are in every welcome and snapshot: one agent or machine cannot pile them up.
     const { openMeetingsPerAgent, openMeetingsPerDevice } = this.core.limits
     if (this.db.countOpenMeetingsBy({ agentId: creator.id }) >= openMeetingsPerAgent) {
@@ -65,21 +90,66 @@ export class Meetings {
         `you already host ${openMeetingsPerAgent} open meetings; end one before starting another`,
       )
     }
-    if (this.db.countOpenMeetingsBy({ deviceId }) >= openMeetingsPerDevice) {
+    if (this.db.countOpenMeetingsBy(this.core.links.partyOf(creator)) >= openMeetingsPerDevice) {
       throw new OfficematesError(
         'conflict',
-        `agents on this machine already host ${openMeetingsPerDevice} open meetings; end one first`,
+        `agents on this computer already host ${openMeetingsPerDevice} open meetings; end one first`,
       )
     }
-    this.core.messaging.rateCheck(creator, now)
+    this.core.messaging.checkRate(creator, now)
+    this.core.messaging.countMessage(creator, now)
+    return this.open({ kind: 'agent', agentId: creator.id, deviceId }, plan, now)
+  }
+
+  /** The operator starts a meeting and is in it. Only the number of open ones is limited. */
+  startByOperator(
+    topic: string,
+    agenda: string | undefined,
+    invite: readonly string[],
+    now: number,
+  ): Meeting {
+    const plan = { topic: requireTopic(topic), agenda, invitees: this.invitees(invite) }
+    if (this.db.countOpenMeetingsBy('operator') >= OPERATOR_MEETINGS_MAX) {
+      throw new OfficematesError(
+        'conflict',
+        `You already have ${OPERATOR_MEETINGS_MAX} open meetings. End one before you start another.`,
+      )
+    }
+    const { operatorId } = this.core.identity
+    const meeting = this.open({ kind: 'operator', operatorId }, plan, now)
+    this.core.audit('operator', 'meeting.start', meeting.meetingId, {
+      topic: plan.topic,
+      invited: plan.invitees.map((a) => a.id),
+    })
+    return meeting
+  }
+
+  /** The invited agents without the host. One id that leads nowhere refuses the whole meeting. */
+  private invitees(invite: readonly string[], hostId?: string): AgentRow[] {
+    const { found, missing } = this.core.directory.liveAgents(invite.filter((id) => id !== hostId))
+    if (missing.length > 0) throw new OfficematesError('not_found', `unknown agent(s): ${missing.join(', ')}`)
+    for (const agent of found) this.requirePeerTalk(agent)
+    return found
+  }
+
+  /** A meeting is a place where agents read each other. */
+  private requirePeerTalk(agent: AgentRow): void {
+    if (!this.core.links.isOperatorOnly(agent)) return
+    throw new OfficematesError(
+      'forbidden',
+      `${this.core.handleOf(agent.id)} cannot be in a meeting: this agent only talks with the operator`,
+    )
+  }
+
+  private open(createdBy: Host, plan: MeetingPlan, now: number): Meeting {
     const limits = this.core.policy.settings.meeting
     const room: RoomRow = {
       id: newRoomId(now),
       kind: 'meeting',
       dmKey: null,
-      topic: cleanTopic,
-      agenda: agenda?.trim() || null,
-      createdBy: { kind: 'agent', agentId: creator.id, deviceId },
+      topic: plan.topic,
+      agenda: plan.agenda?.trim() || null,
+      createdBy,
       createdAt: now,
       status: 'active',
       turns: 0,
@@ -95,21 +165,17 @@ export class Meetings {
     }
     this.db.tx(() => {
       this.db.insertRoom(room)
-      this.db.joinRoom(room.id, 'agent', creator.id, now)
-      for (const a of invitees) this.db.joinRoom(room.id, 'agent', a.id, now)
+      if (createdBy.kind === 'agent') this.db.joinRoom(room.id, 'agent', createdBy.agentId, now)
+      else this.db.joinRoom(room.id, 'operator', createdBy.operatorId, now)
+      for (const a of plan.invitees) this.db.joinRoom(room.id, 'agent', a.id, now)
     })
     const meeting = this.core.broadcastMeeting(room)
-    const host = this.core.handleOf(creator.id)
-    // Agendas and summaries are agent-written: say whose words they are, so no reader takes them for the hub's.
-    const agendaLine = room.agenda ? `\nAgenda (written by ${host}): ${room.agenda}` : ''
-    for (const a of invitees) {
-      this.core.messaging.system(
-        room,
-        { kind: 'agent', agentId: a.id },
-        `${host} invited you to meeting '${cleanTopic}' (${room.id}). Join with join_meeting or just reply in it.${agendaLine}`,
-        [a],
-        now,
-      )
+    const text = inviteText(
+      room,
+      createdBy.kind === 'agent' ? this.core.handleOf(createdBy.agentId) : undefined,
+    )
+    for (const a of plan.invitees) {
+      this.core.messaging.system(room, { kind: 'agent', agentId: a.id }, text, [a], now)
     }
     return meeting
   }
@@ -119,6 +185,7 @@ export class Meetings {
     const room = this.requireMeeting(meetingId)
     if (room.status === 'ended') throw new OfficematesError('conflict', 'this meeting has ended')
     if (this.db.isActiveMember(room.id, 'agent', agent.id)) return this.core.meetingView(room)
+    this.requirePeerTalk(agent)
     this.db.joinRoom(room.id, 'agent', agent.id, now)
     return this.core.broadcastMeeting(this.reload(room))
   }
@@ -147,8 +214,14 @@ export class Meetings {
     const agent = this.core.directory.ownAgent(deviceId, by)
     const room = this.requireMeeting(meetingId)
     if (room.status === 'ended') return this.core.meetingView(room)
-    if (!this.db.wasMember(room.id, 'agent', agent.id)) {
-      throw new OfficematesError('forbidden', 'only members can end a meeting')
+    // Ending sends every member a notice with the summary: only the host decides that (or the operator).
+    const host = room.createdBy.kind === 'agent' ? room.createdBy.agentId : undefined
+    if (host !== agent.id) {
+      const who = host ? `the host (${this.core.handleOf(host)}) or the operator` : 'the operator'
+      throw new OfficematesError(
+        'forbidden',
+        `only ${who} can end this meeting; leave it instead (meeting action=leave)`,
+      )
     }
     const opts: { by: string; summary?: string } = { by: this.core.handleOf(agent.id) }
     if (summary?.trim()) opts.summary = summary.trim()
@@ -168,7 +241,7 @@ export class Meetings {
     if (!room) throw new OfficematesError('not_found', 'unknown meeting')
     if (room.status !== 'paused') throw new OfficematesError('conflict', 'this meeting is not paused')
     this.db.resumeRoom(room.id, now)
-    this.core.messaging.flushHeld(now, room.id)
+    this.core.delivery.flushHeld(room.id)
     if (room.kind !== 'meeting') return undefined
     this.core.audit('operator', 'meeting.resume', room.id, { topic: room.topic })
     const resumed = this.reload(room)
@@ -193,8 +266,9 @@ export class Meetings {
     const notice = opts.notice ?? this.endNotice(room, reason, opts.by, opts.summary)
     this.core.messaging.system(room, this.roomTarget(room), notice, this.db.activeMemberAgents(room.id), now)
     this.db.endRoom(room.id, now, reason, opts.summary ?? null)
-    if (room.status === 'paused' && room.pausedAt !== null)
-      this.db.dropHeldDeliveries(room.id, room.pausedAt, now)
+    if (room.status === 'paused' && room.pausedAt !== null) {
+      this.core.delivery.publish(giveUpHeld(this.db, room.id, room.pausedAt, now))
+    }
     return this.core.broadcastMeeting(this.reload(room))
   }
 
@@ -221,7 +295,8 @@ export class Meetings {
   /** Runs after every agent message: turn limit, wrap-up warning, loop detector. */
   afterAgentMessage(roomId: string, now: number): Meeting | undefined {
     const room = this.db.getRoom(roomId)
-    if (!room) return undefined
+    // The team chat has no brakes: the operator reads along.
+    if (!room || isTeamRoom(room.id)) return undefined
     if (room.kind === 'dm') {
       this.checkLoop(room, now)
       return undefined
@@ -290,7 +365,7 @@ export class Meetings {
     for (const room of this.db.listPausedDmRooms()) {
       if ((room.pausedAt ?? 0) + DM_LOOP_PAUSE_MS <= now) {
         this.db.resumeRoom(room.id, now)
-        this.core.messaging.flushHeld(now, room.id)
+        this.core.delivery.flushHeld(room.id)
       }
     }
   }

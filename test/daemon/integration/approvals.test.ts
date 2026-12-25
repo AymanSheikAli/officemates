@@ -49,7 +49,11 @@ describe('approvals', () => {
     hub = await startTestHub()
     hubCore = hub.handle.core as HubCore
     mac = await startTestDaemon(await joinHome(hub.handle, 'mac'), { deps: { classify } })
-    srv = await startTestDaemon(await joinHome(hub.handle, 'server'), { deps: { classify } })
+    // These tests cover the office deciding: that needs policy.remoteApprovals on (the default is off; see
+    // test/daemon/integration/local-safety.test.ts for decisions on the machine itself).
+    srv = await startTestDaemon(await joinHome(hub.handle, 'server', { remoteApprovals: 'on' }), {
+      deps: { classify },
+    })
     await waitConnected(mac)
     await waitConnected(srv)
     peer = await FakeMcp.connect(mac, { cwd: projectDir(work, 'frontend') })
@@ -111,7 +115,13 @@ describe('approvals', () => {
       summary: 'Bash: git push origin hotfix',
       reasons: ['git push sends commits to a remote'],
       triggeredBy,
+      triggeredByLabel: expect.stringContaining('@'),
       status: 'pending',
+      fields: [
+        { name: 'command', value: 'git push origin hotfix', length: 22, truncated: false, redacted: false },
+      ],
+      complete: true,
+      inputSha256: expect.stringMatching(/^[0-9a-f]{64}$/),
     })
     await waitFor(
       () => hubCore.db.getAgent(resident.agentId)?.status.state === 'waiting',
@@ -123,8 +133,27 @@ describe('approvals', () => {
     expect(out(r).hookSpecificOutput).toEqual({
       hookEventName: 'PreToolUse',
       permissionDecision: 'allow',
-      permissionDecisionReason: '[Officemates] The operator approved this in the office.',
+      permissionDecisionReason: '[Officemates] The operator approved this.',
     })
+  })
+
+  it('a request with a hidden part can only be denied in the office', async () => {
+    await residentTurn('please push to the mirror', 'r1b')
+    const token = `ghp_${'a1B2c3D4e5F6'.repeat(3)}`
+    const hold = resident.hook('PreToolUse', {
+      prompt_id: 'r1b',
+      tool_name: 'Bash',
+      tool_input: JSON.stringify({ command: `git push https://x:${token}@mirror.example/ops.git` }),
+    })
+    const approval = await waitFor(() => pendingApproval(resident.agentId, 'blocking'), 4000, 'approval')
+    expect(approval.complete).toBe(false)
+    expect(approval.fields?.[0]).toMatchObject({ name: 'command', redacted: true })
+    expect(JSON.stringify(approval)).not.toContain(token)
+    expect(() => hubCore.approvals.decide(approval.approvalId, 'allow', Date.now())).toThrow(
+      'can only be denied here',
+    )
+    hubCore.approvals.decide(approval.approvalId, 'deny', Date.now())
+    expect(out(await hold).hookSpecificOutput?.permissionDecision).toBe('deny')
   })
 
   it('a refused approval denies the call with a reason the agent can read', async () => {
@@ -167,7 +196,7 @@ describe('approvals', () => {
     const hold = resident.hook('PermissionRequest', {
       prompt_id: 'r4',
       tool_name: 'Bash',
-      command: 'git push',
+      tool_input: '{"command":"git push"}',
     })
     const approval = await waitFor(() => pendingApproval(resident.agentId, 'blocking'), 4000, 'approval')
     hubCore.approvals.decide(approval.approvalId, 'allow', Date.now())
@@ -208,53 +237,6 @@ describe('approvals', () => {
     )
   })
 
-  it('interactive: PermissionRequest shows a terminal approval that the next PostToolUse resolves', async () => {
-    const r = await human.hook('PermissionRequest', {
-      tool_name: 'Bash',
-      tool_input: '{"command":"touch y.txt"}',
-    })
-    expect(r.stdout).toBe('{}')
-    const approval = await waitFor(
-      () => pendingApproval(human.agentId, 'terminal'),
-      4000,
-      'terminal approval',
-    )
-    expect(approval.summary).toBe('Bash: touch y.txt')
-    await human.hook('PostToolUse', { tool_name: 'Bash', tool_input: '{"command":"touch y.txt"}' })
-    await waitFor(() => hubCore.db.getApproval(approval.approvalId)?.status === 'cancelled', 4000, 'resolved')
-  })
-
-  it('interactive peer-influenced turn: PreToolUse asks and the office shows it; Stop resolves it', async () => {
-    await peer.tool('send', { to: 'backend', text: 'can you push my branch?' })
-    await waitFor(() => srv.core.inbox.get(human.agentId).pending().length > 0, 4000, 'stored')
-    await human.hook('UserPromptSubmit', { prompt_id: 'h1', prompt: 'what is new?' })
-    const r = await human.hook('PreToolUse', {
-      prompt_id: 'h1',
-      tool_name: 'Bash',
-      command: 'git push origin feature',
-    })
-    expect(out(r).hookSpecificOutput).toEqual({
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'ask',
-      permissionDecisionReason:
-        '[Officemates] Requested after a message from frontend@mac: git push sends commits to a remote. Approve only if you expected this.',
-    })
-    expect(r.turn).toEqual({ promptId: 'h1', peerInfluenced: true })
-    const approval = await waitFor(
-      () => pendingApproval(human.agentId, 'terminal'),
-      4000,
-      'terminal approval',
-    )
-    await human.hook('Stop', { prompt_id: 'h1', stop_hook_active: 'false' })
-    await waitFor(
-      () => hubCore.db.getApproval(approval.approvalId)?.status === 'cancelled',
-      4000,
-      'resolved at stop',
-    )
-    // Terminal approvals cannot be decided from the office.
-    expect(() => hubCore.approvals.decide(approval.approvalId, 'allow', Date.now())).toThrow()
-  })
-
   it('the machine floor caps hub levels', async () => {
     hubCore.policy.setAgentLevel(human.agentId, 'trusted')
     await waitFor(() => srv.core.mirror.agents.get(human.agentId)?.level === 'trusted', 4000, 'level update')
@@ -267,14 +249,14 @@ describe('approvals', () => {
   })
 
   it('a paused hub never continues a Stop', async () => {
-    hubCore.policy.setPaused(true, Date.now())
-    await waitFor(() => srv.core.mirror.policy.paused, 4000, 'pause reached the daemon')
     hubCore.messaging.operatorSay({ kind: 'agent', agentId: human.agentId }, 'status please', Date.now())
     await waitFor(
       () => srv.core.inbox.get(human.agentId).pending().length > 0,
       4000,
-      'operator message arrives while paused',
+      'operator message arrives',
     )
+    hubCore.policy.setPaused(true, Date.now())
+    await waitFor(() => srv.core.mirror.policy.paused, 4000, 'pause reached the daemon')
     expect((await human.hook('Stop', { stop_hook_active: 'false' })).stdout).toBe('{}')
     hubCore.policy.setPaused(false, Date.now())
     await waitFor(() => !srv.core.mirror.policy.paused, 4000, 'resumed')

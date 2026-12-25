@@ -1,16 +1,26 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import WebSocket from 'ws'
 import { dbPath, HubDb } from '../../src/hub/db'
-import { hostAllowlist, hostnameOf, isLoopbackBind, isSecureRequest, selfOrigin } from '../../src/hub/http'
+import {
+  clientIp,
+  hostAllowlist,
+  hostnameOf,
+  isLoopbackBind,
+  isSecureRequest,
+  selfOrigin,
+} from '../../src/hub/http'
 import { databaseClass, loadSqlite } from '../../src/hub/sqlite'
+import { UI_PROTOCOL } from '../../src/shared/protocol'
 import {
   authedRawSocket,
   closeCode,
   login,
+  pageKeyFor,
   rawDeviceSocket,
   startTestHub,
   TestDevice,
@@ -53,9 +63,14 @@ function get(
 }
 
 /** Status of a WebSocket upgrade attempt: 101 when it opened, else the HTTP status the hub answered. */
-function upgradeStatus(url: string, headers: Record<string, string>, origin?: string): Promise<number> {
+function upgradeStatus(
+  url: string,
+  headers: Record<string, string>,
+  origin?: string,
+  protocols: string[] = [],
+): Promise<number> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers, ...(origin ? { origin } : {}) })
+    const ws = new WebSocket(url, protocols, { headers, ...(origin ? { origin } : {}) })
     ws.once('open', () => {
       ws.close()
       resolve(101)
@@ -88,18 +103,25 @@ describe('Host allowlist (DNS rebinding)', () => {
     const evil = `http://attacker.example:${port}`
     expect(await upgradeStatus(`${ws}/ws/ui`, { cookie, host: `attacker.example:${port}` }, evil)).toBe(403)
     expect(await upgradeStatus(`${ws}/ws/device`, { host: `attacker.example:${port}` })).toBe(403)
-    expect(await upgradeStatus(`${ws}/ws/ui`, { cookie }, hub.url)).toBe(101)
+    const protocols = [UI_PROTOCOL, pageKeyFor(hub, cookie)]
+    expect(await upgradeStatus(`${ws}/ws/ui`, { cookie }, hub.url, protocols)).toBe(101)
   })
 
-  it('also accepts the public URL’s host, and anything when bound to all interfaces', async () => {
+  it('also accepts the public URL’s host, and keeps checking names when bound to all interfaces', async () => {
     hub = await startTestHub({ publicUrl: 'https://office.example.com' })
     const port = new URL(hub.url).port
     expect((await get(hub.url, '/healthz', { host: 'office.example.com' })).status).toBe(200)
     expect((await get(hub.url, '/healthz', { host: `other.example:${port}` })).status).toBe(403)
     await hub.stop()
 
-    hub = await startTestHub({ host: '0.0.0.0' })
-    expect((await get(hub.url, '/healthz', { host: 'anything.example' })).status).toBe(200)
+    // A rebinding page sends its own domain name; addresses typed as such cannot be rebound.
+    hub = await startTestHub({ host: '0.0.0.0', publicUrl: 'https://office.example.com' })
+    expect((await get(hub.url, '/api/session', { host: 'rebind.attacker.example' })).status).toBe(403)
+    expect((await get(hub.url, '/healthz', { host: 'office.example.com' })).status).toBe(200)
+    expect((await get(hub.url, '/healthz', { host: `192.168.1.5:${port}` })).status).toBe(200)
+    expect((await get(hub.url, '/healthz', { host: `localhost:${port}` })).status).toBe(200)
+    const ws = `${hub.url.replace(/^http/, 'ws')}/ws/device`
+    expect(await upgradeStatus(ws, { host: 'rebind.attacker.example' })).toBe(403)
   })
 
   it('parses Host headers and bind addresses', () => {
@@ -114,8 +136,15 @@ describe('Host allowlist (DNS rebinding)', () => {
     expect(isLoopbackBind('localhost')).toBe(true)
     expect(isLoopbackBind('0.0.0.0')).toBe(false)
     expect(isLoopbackBind('192.168.1.5')).toBe(false)
-    expect(hostAllowlist('0.0.0.0', undefined)).toBeUndefined()
-    const ok = hostAllowlist('127.0.0.1', 'https://[fd00::1]:8443/office') ?? (() => false)
+    const any = hostAllowlist('0.0.0.0', 'http://hub.tail1234.ts.net:7777')
+    expect(any('hub.tail1234.ts.net:7777')).toBe(true)
+    expect(any('100.101.102.103:7777')).toBe(true)
+    expect(any('[fd7a:115c:a1e0::5]:7777')).toBe(true)
+    expect(any('other.tail1234.ts.net:7777')).toBe(false)
+    expect(any('rebind.attacker.example')).toBe(false)
+    expect(any('2130706433')).toBe(false)
+    expect(hostAllowlist('127.0.0.1', undefined)('192.168.1.5')).toBe(false)
+    const ok = hostAllowlist('127.0.0.1', 'https://[fd00::1]:8443/office')
     expect(ok('[fd00::1]:8443')).toBe(true)
     expect(ok('127.0.0.2:7777')).toBe(true)
     expect(ok(undefined)).toBe(true)
@@ -171,14 +200,43 @@ describe('X-Forwarded-Proto', () => {
 
   it('counts only when it comes from a trusted proxy', () => {
     const https = { 'x-forwarded-proto': 'https', host: 'office.example.com' }
-    expect(isSecureRequest(fakeReq('127.0.0.1', https))).toBe(true)
+    // Without a public URL the hub has no proxy, and nobody is trusted, loopback included (hub-internet F4).
+    expect(isSecureRequest(fakeReq('127.0.0.1', https))).toBe(false)
+    expect(isSecureRequest(fakeReq('127.0.0.1', https), true)).toBe(true)
     expect(isSecureRequest(fakeReq('203.0.113.9', https))).toBe(false)
     expect(isSecureRequest(fakeReq('203.0.113.9', https), true)).toBe(false)
     // The bundled Caddy container talks to the hub from a private address; trusted behind a public URL only.
     expect(isSecureRequest(fakeReq('172.18.0.3', https))).toBe(false)
     expect(isSecureRequest(fakeReq('172.18.0.3', https), true)).toBe(true)
     expect(selfOrigin(fakeReq('203.0.113.9', https))).toBe('http://office.example.com')
-    expect(selfOrigin(fakeReq('::ffff:127.0.0.1', https))).toBe('https://office.example.com')
+    expect(selfOrigin(fakeReq('::ffff:127.0.0.1', https))).toBe('http://office.example.com')
+    expect(selfOrigin(fakeReq('::ffff:127.0.0.1', https), true)).toBe('https://office.example.com')
+  })
+})
+
+describe('X-Forwarded-For (hub-internet F4)', () => {
+  const fakeReq = (remoteAddress: string, xff?: string) =>
+    ({
+      socket: { remoteAddress },
+      headers: xff === undefined ? {} : { 'x-forwarded-for': xff },
+    }) as unknown as IncomingMessage
+
+  it('is ignored without a public URL, even from loopback (a local tunnel would let clients pick addresses)', () => {
+    expect(clientIp(fakeReq('127.0.0.1', '198.51.100.7'), false)).toBe('127.0.0.1')
+    expect(clientIp(fakeReq('172.18.0.3', '198.51.100.7'), false)).toBe('172.18.0.3')
+  })
+
+  it('takes the last hop, the one the proxy appended, behind a public URL', () => {
+    expect(clientIp(fakeReq('172.18.0.3', '1.1.1.1, 198.51.100.7'), true)).toBe('198.51.100.7')
+    expect(clientIp(fakeReq('127.0.0.1', '2001:db8::1'), true)).toBe('2001:db8::1')
+    // Public peers are clients, whatever they claim.
+    expect(clientIp(fakeReq('203.0.113.9', '198.51.100.7'), true)).toBe('203.0.113.9')
+  })
+
+  it('falls back to the peer when the last hop is not an address', () => {
+    expect(clientIp(fakeReq('172.18.0.3', '198.51.100.7, unknown'), true)).toBe('172.18.0.3')
+    expect(clientIp(fakeReq('172.18.0.3', '198.51.100.7:4711'), true)).toBe('172.18.0.3')
+    expect(clientIp(fakeReq('172.18.0.3'), true)).toBe('172.18.0.3')
   })
 })
 
@@ -232,5 +290,37 @@ describe('node:sqlite portability', () => {
     }
     // Opening it again (or from a second process) leaves it as it is.
     HubDb.open(dir, { create: false }).close()
+  })
+})
+
+describe('a request that is answered before its body has arrived', () => {
+  /** Announces a body and never sends it. Resolves with what came back once the hub closed the socket. */
+  function neverFinish(url: string, path: string, headers: string[]): Promise<string> {
+    const { hostname, port, host } = new URL(url)
+    return new Promise((resolve, reject) => {
+      const socket = connect(Number(port), hostname)
+      let answer = ''
+      socket.on('data', (c) => {
+        answer += c.toString()
+      })
+      socket.on('error', reject)
+      socket.on('close', () => resolve(answer))
+      socket.write(
+        [`POST ${path} HTTP/1.1`, `Host: ${host}`, 'Content-Length: 100000', ...headers, '', ''].join('\r\n'),
+      )
+    })
+  }
+
+  it.each([
+    ['/mcp', ['Authorization: Bearer wrong'], 401],
+    ['/mcp', ['Origin: https://evil.example'], 403],
+    ['/api/links', ['Origin: https://evil.example'], 403],
+    ['/api/no-such-route', [], 404],
+  ])('does not hold a socket: %s %j', async (path, headers, status) => {
+    hub = await startTestHub()
+    const started = Date.now()
+    expect(await neverFinish(hub.url, path, headers)).toMatch(new RegExp(`^HTTP/1.1 ${status} `))
+    // Before the hub's own limit for sending a request, and before an idle connection is closed.
+    expect(Date.now() - started).toBeLessThan(4000)
   })
 })

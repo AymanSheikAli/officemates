@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createInviteInDataDir } from '../../src/hub'
 import { generateKeyPair, handshakePayload, loadPrivateKey, signBytes } from '../../src/shared/crypto'
+import { UNPROVEN_OFFICE } from '../../src/shared/device-link'
 import { OfficematesError } from '../../src/shared/errors'
 import { pairDevice, pairStatus } from '../../src/shared/pair-client'
 import type { MachineInfo } from '../../src/shared/protocol'
@@ -287,7 +288,7 @@ describe('device authentication', () => {
     await setup()
     const dev = await device('pinned')
     await dev.connect({ hubPublicKey: generateKeyPair().publicKey, until: 'fatal' })
-    expect(dev.fatal?.message).toMatch(/hub key mismatch/)
+    expect(dev.fatal?.message).toBe(UNPROVEN_OFFICE)
     expect(dev.connected).toBe(false)
   })
 

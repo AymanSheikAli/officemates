@@ -1,5 +1,10 @@
 export const LIMITS = {
   TEXT_MAX: 16_384,
+  /** One decoded tool-input field on an approval card (the command, a file's content, ...). */
+  APPROVAL_FIELD_MAX: 16_000,
+  APPROVAL_FIELDS_MAX: 20,
+  /** All approval fields together; past this the card is marked incomplete and cannot be allowed. */
+  APPROVAL_FIELDS_TOTAL_MAX: 64_000,
   ARTIFACT_MAX: 1_048_576,
   /** Largest frame a machine may send the hub. */
   FRAME_MAX: 2_097_152,
@@ -24,6 +29,13 @@ export const LIMITS = {
   INVITE_TTL_DEFAULT_MS: 15 * 60 * 1000,
   INVITE_TTL_MAX_MS: 7 * 24 * 60 * 60 * 1000,
   APPROVAL_TTL_DEFAULT_MS: 5 * 60 * 1000,
+  /**
+   * How long the office can answer what a session also asks in its own window. The session waits there anyway,
+   * so this may take as long as a person is away.
+   */
+  WINDOW_APPROVAL_TTL_MS: 12 * 60 * 60 * 1000,
+  /** How long the hub keeps messages, and tries to deliver one to an agent that is not there. */
+  MESSAGE_KEEP_MS: 30 * 24 * 60 * 60_000,
   HEARTBEAT_MS: 25_000,
   HEARTBEAT_TIMEOUT_MS: 60_000,
 } as const

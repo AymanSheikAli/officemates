@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { buildClaudeSettings, buildMcpConfig } from '../cli/claude-config'
 import { startDaemonDetached } from '../cli/daemon-control'
 import { type LockHandle, lockOwner, tryAcquireLock } from '../cli/lock'
-import { type InstallPlan, installPlan, withoutSessionEnv } from '../cli/self'
+import { type InstallPlan, installPlan } from '../cli/self'
+import { readStopMarker, STOP_COMMAND } from '../cli/stop-marker'
 import { writeJsonAtomic } from '../shared/config'
 import { errorMessage } from '../shared/errors'
 import type { AgentRegisterParams, AgentRegisterResult } from '../shared/ipc'
@@ -12,6 +13,7 @@ import type { Logger } from '../shared/log'
 import { homePaths } from '../shared/paths'
 import { VERSION } from '../shared/version'
 import { ClaudeProcess, type ExitInfo, type StreamEvent } from './claude-process'
+import { residentEnv } from './env'
 import { batchText, ResidentWaitResultSchema, syntheticUserLine } from './format'
 import { residentSystemPrompt } from './prompt'
 import {
@@ -36,6 +38,13 @@ export interface ResidentOptions {
   maxBudgetUsd?: number
   maxTurns?: number
   permissionMode?: string
+  /**
+   * bypassPermissions turns Claude Code's own checks off, so nothing is left once the Officemates gate stops
+   * (its MCP server dies, for example). Refused unless this is set.
+   */
+  allowBypassPermissions?: boolean
+  /** More variables claude may see, by name (`--env`). It gets only what it needs otherwise. */
+  passEnv?: string[]
   /** Start a new conversation instead of resuming the saved one. */
   newSession?: boolean
   /** Handle one batch of messages, then exit (tests, cron-style use). */
@@ -52,6 +61,14 @@ export interface ResidentOptions {
 }
 
 const REDELIVERED = '(Delivered again: the agent restarted before finishing this.)'
+
+/** Claude Code's mode that skips its own permission checks (also what --dangerously-skip-permissions sets). */
+export function isBypassMode(mode: string | undefined): boolean {
+  return mode !== undefined && mode.trim().toLowerCase() === 'bypasspermissions'
+}
+
+export const BYPASS_REFUSED =
+  "--permission-mode bypassPermissions turns Claude Code's own permission checks off. If the Officemates gate stops (for example when its MCP server dies), a message from another agent could then run anything on this computer"
 /** `once` gives up after this many starts in a row that die within seconds without finishing a turn. */
 const MAX_QUICK_FAILURES = 5
 
@@ -124,6 +141,8 @@ export class ResidentRunner {
   /** Runs until stop() (or one handled batch with `once`). */
   async run(): Promise<void> {
     const { opts } = this
+    if (isBypassMode(opts.permissionMode) && !opts.allowBypassPermissions)
+      throw new Error(`${BYPASS_REFUSED}. Pass --allow-bypass-permissions to run it anyway.`)
     if (!existsSync(opts.cwd) || !statSync(opts.cwd).isDirectory())
       throw new Error(`${opts.cwd} is not a directory`)
     mkdirSync(this.dir, { recursive: true, mode: 0o700 })
@@ -190,11 +209,21 @@ export class ResidentRunner {
   }
 
   private async ensureRegistered(): Promise<void> {
-    if (Date.now() - this.lastDaemonStart > 30_000) {
+    // `officemates daemon stop` is the owner's brake: a resident waits for `daemon start` instead.
+    const stopped = readStopMarker(this.opts.home)
+    if (!stopped && Date.now() - this.lastDaemonStart > 30_000) {
       this.lastDaemonStart = Date.now()
       await startDaemonDetached(this.opts.home, { env: this.env })
     }
-    const ipc = await this.connect()
+    let ipc: IpcClient
+    try {
+      ipc = await this.connect()
+    } catch (e) {
+      if (!stopped) throw e
+      throw new Error(
+        `the daemon was stopped with \`officemates daemon stop\`, and residents do not start it again. Start it with: ${STOP_COMMAND}`,
+      )
+    }
     let reg: AgentRegisterResult
     try {
       reg = await ipc.call<AgentRegisterResult>(
@@ -311,16 +340,24 @@ export class ResidentRunner {
     if (opts.model) args.push(`--model=${opts.model}`)
     if (opts.maxBudgetUsd !== undefined) args.push(`--max-budget-usd=${opts.maxBudgetUsd}`)
     if (opts.maxTurns !== undefined) args.push(`--max-turns=${opts.maxTurns}`)
-    if (opts.permissionMode) args.push(`--permission-mode=${opts.permissionMode}`)
+    // Always given: a default mode in the user's settings, even bypassPermissions, is not meant for an agent
+    // that acts on messages from others.
+    args.push(`--permission-mode=${opts.permissionMode ?? 'default'}`)
     return args
   }
 
   childEnv(): NodeJS.ProcessEnv {
-    // The resident is its own session: nothing of a session that launched the runner leaks in.
-    const env = withoutSessionEnv(this.env)
+    // What Claude Code needs and nothing else; nothing of a session that launched the runner leaks in.
+    const { env } = residentEnv(this.env, this.opts.passEnv)
     env.OFFICEMATES_HOME = this.opts.home
     if (this.state.agentId) env.OFFICEMATES_AGENT_ID = this.state.agentId
+    else delete env.OFFICEMATES_AGENT_ID
     return env
+  }
+
+  /** Names of the variables claude does not get (for the start-up note; never values). */
+  droppedEnv(): string[] {
+    return residentEnv(this.env, this.opts.passEnv).dropped
   }
 
   private spawnClaude(): void {

@@ -1,6 +1,7 @@
 import type { z } from 'zod'
 import { OfficematesError } from '../shared/errors'
 import { DEFAULT_POLICY, type Level, type PolicyBundle, PolicyBundleSchema } from '../shared/protocol'
+import { CHAT_VERSION, isAtLeast } from '../shared/version'
 import type { HubCore } from './core'
 
 const StoredPolicySchema = PolicyBundleSchema.omit({ agents: true })
@@ -44,6 +45,14 @@ export class PolicyService {
     }
   }
 
+  /**
+   * What one machine is told. Machines on 0.1 have no trust setting of their own to put a limit on the
+   * office's, so to them the operator is always a peer.
+   */
+  forMachine(version: string, policy = this.get()): PolicyBundle {
+    return isAtLeast(version, CHAT_VERSION) ? policy : { ...policy, operatorTrust: 'peer' }
+  }
+
   /** Policy without the per-agent overrides (no database read). */
   get settings(): Readonly<StoredPolicy> {
     return this.base
@@ -59,7 +68,9 @@ export class PolicyService {
 
   private broadcast(): PolicyBundle {
     const policy = this.get()
-    this.core.toDevices({ t: 'policy', policy })
+    for (const conn of this.core.devices.values()) {
+      conn.send({ t: 'policy', policy: this.forMachine(conn.info.version, policy) })
+    }
     this.core.toUis({ t: 'policy', policy })
     return policy
   }
@@ -81,15 +92,30 @@ export class PolicyService {
     return this.broadcast()
   }
 
+  /**
+   * Pause holds every message to agents (see Delivery.isHeld) and denies the risky actions still waiting
+   * for the office: nothing that was pending can be allowed later by mistake, or by whoever else holds a
+   * session. Resume sends what was held.
+   */
   setPaused(paused: boolean, now: number, actor = 'operator'): PolicyBundle {
     if (this.base.paused === paused) return this.get()
     this.base = { ...this.base, paused }
     this.save()
-    this.core.audit(actor, paused ? 'hub.pause' : 'hub.resume', null)
+    const denied = paused ? this.core.approvals.denyAllPending(now) : 0
+    this.core.audit(
+      actor,
+      paused ? 'hub.pause' : 'hub.resume',
+      null,
+      paused ? { deniedApprovals: denied } : {},
+    )
     this.core.toDevices({ t: 'control', action: paused ? 'pause' : 'resume' })
     const policy = this.broadcast()
-    this.core.toast('info', paused ? 'All agents paused.' : 'Agents resumed.')
-    if (!paused) this.core.messaging.flushHeld(now)
+    const deniedText = denied > 0 ? ` Denied ${denied} waiting approval${denied === 1 ? '' : 's'}.` : ''
+    this.core.toast(
+      'info',
+      paused ? `All agents paused. Messages to them wait until you resume.${deniedText}` : 'Agents resumed.',
+    )
+    if (!paused) this.core.delivery.flushHeld()
     return policy
   }
 

@@ -3,12 +3,18 @@
 
 import {
   HubToUiFrameSchema,
+  NO_PAGE_KEY,
+  PAGE_KEY_HEADER,
+  UI_PROTOCOL,
   type UiToHubFrame,
   UiToHubFrameSchema,
   WS_PATHS,
 } from '../../../src/shared/protocol'
+import { olderOf, VERSION } from '../../../src/shared/version'
+import { isRecord } from '../app/storage'
 import type { Clock } from '../office/clock'
 import type { Store } from '../state/store'
+import { pageKey } from './page-key'
 import type { RestResult, Transport } from './transport'
 
 export interface LiveOptions {
@@ -27,12 +33,29 @@ export function wsUrl(path: string = WS_PATHS.ui): string {
   return `${proto}//${location.host}${path}`
 }
 
+/** What a person can do about it, when the hub itself gave no reason. */
+function statusText(status: number): string {
+  if (status === 413) return 'That is too large.'
+  if (status === 429) return 'Too many requests. Wait a minute and try again.'
+  if (status >= 502 && status <= 504) return 'The office does not answer right now. Try again in a moment.'
+  return `The office could not do that (HTTP ${status}).`
+}
+
+/** Read before the rest of a snapshot, because the one of a newer office may not fit this page any more. */
+function officeVersion(frame: unknown): string | null {
+  if (!isRecord(frame) || frame.t !== 'snapshot' || !isRecord(frame.hub)) return null
+  return typeof frame.hub.version === 'string' ? frame.hub.version : null
+}
+
 export async function rest<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<RestResult<T>> {
   try {
     const res = await fetch(path, {
       method,
       credentials: 'same-origin',
-      headers: body !== undefined ? { 'content-type': 'application/json' } : {},
+      headers: {
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        [PAGE_KEY_HEADER]: pageKey() ?? NO_PAGE_KEY,
+      },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
     const type = res.headers.get('content-type') ?? ''
@@ -43,7 +66,7 @@ export async function rest<T>(method: 'GET' | 'POST', path: string, body?: unkno
         status: res.status,
         data: null,
         text,
-        error: res.ok ? null : { code: 'http', message: `HTTP ${res.status}` },
+        error: res.ok ? null : { code: 'http', message: statusText(res.status) },
       }
     }
     const json = (await res.json()) as unknown
@@ -53,16 +76,16 @@ export async function rest<T>(method: 'GET' | 'POST', path: string, body?: unkno
         ok: false,
         status: res.status,
         data: null,
-        error: { code: e?.code ?? 'http', message: e?.message ?? `HTTP ${res.status}` },
+        error: { code: e?.code ?? 'http', message: e?.message ?? statusText(res.status) },
       }
     }
     return { ok: true, status: res.status, data: json as T, error: null }
-  } catch (e) {
+  } catch {
     return {
       ok: false,
       status: 0,
       data: null,
-      error: { code: 'network', message: e instanceof Error ? e.message : 'network error' },
+      error: { code: 'network', message: 'The office does not answer. Check that it is running.' },
     }
   }
 }
@@ -96,9 +119,10 @@ export class LiveTransport implements Transport {
     if (this.stopped) return
     const { store, clock } = this.opts
     store.setConn(store.get().ready ? 'reconnecting' : 'connecting')
+    const key = pageKey()
     let ws: WebSocket
     try {
-      ws = new WebSocket(wsUrl())
+      ws = new WebSocket(wsUrl(), key ? [UI_PROTOCOL, key] : [UI_PROTOCOL])
     } catch {
       this.retry()
       return
@@ -115,6 +139,8 @@ export class LiveTransport implements Transport {
       } catch {
         return
       }
+      const version = officeVersion(raw)
+      if (version) store.setOutdated(olderOf(VERSION, version))
       const parsed = HubToUiFrameSchema.safeParse(raw)
       if (!parsed.success) {
         this.invalid++

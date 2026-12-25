@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from 'node:path'
 import { LIMITS } from '../shared/limits'
+import { isOperatorName } from '../shared/operator-name'
 import type { Activity } from '../shared/protocol'
 import { OFFICEMATES_TOOLS } from './policy/classify'
 
@@ -37,7 +38,7 @@ function hostOf(url: string): string {
   }
 }
 
-function oneLine(s: string, max: number): string {
+export function oneLine(s: string, max: number): string {
   const flat = s.replace(/\s+/g, ' ').trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
@@ -46,7 +47,7 @@ function oneLine(s: string, max: number): string {
 export function activityFor(toolName: string, input: Record<string, unknown>, cwd: string): Activity {
   const ours = officematesToolName(toolName)
   if (ours) {
-    const to = str(input.to)
+    const to = isOperatorName(str(input.to) ?? '') ? 'the operator' : str(input.to)
     switch (ours) {
       case 'ask':
         return { kind: 'message', label: to ? `asking ${to}` : 'asking a colleague' }
@@ -101,6 +102,15 @@ export function activityFor(toolName: string, input: Record<string, unknown>, cw
   const mcp = /^mcp__(.+?)__(.+)$/.exec(toolName)
   if (mcp?.[1] && mcp[2]) return { kind: 'tool', label: `${mcp[1].replace(/^plugin_/, '')}.${mcp[2]}` }
   return { kind: 'tool', label: toolName }
+}
+
+/** One line about a call for the person who decides about it: a path, the start of a command, a question. */
+export function callSummary(toolName: string, input: Record<string, unknown>, cwd: string): string {
+  if (toolName !== 'AskUserQuestion') return activityFor(toolName, input, cwd).label
+  const first: unknown = Array.isArray(input.questions) ? input.questions[0] : undefined
+  const question =
+    typeof first === 'object' && first !== null && 'question' in first ? first.question : undefined
+  return str(question) ?? ''
 }
 
 /**

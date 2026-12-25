@@ -32,7 +32,7 @@ function params(
   return {
     vendor: 'claude-code',
     event,
-    payload: { hook_event_name: event, session_id: 'sess-1', ...payload },
+    payload: { hook_event_name: event, session_id: 'sess-1', permission_mode: 'default', ...payload },
     via: 'mcp_tool',
     ...(agentId ? { agentId } : {}),
     pid: 1000,
@@ -143,7 +143,7 @@ describe('finding: interactive prompts containing -p are taken for claude -p', (
       u.conn,
     )
     await new Promise((r) => setTimeout(r, 20))
-    expect(u.core.hasListener(a.agentId)).toBe(true)
+    expect(u.core.listeners.since(a)).toBeDefined()
     await listening
   })
 
@@ -165,7 +165,7 @@ describe('finding: interactive prompts containing -p are taken for claude -p', (
     )
     expect(r).toEqual({ exitCode: 0 })
     expect(Date.now() - t0).toBeLessThan(1000)
-    expect(u.core.hasListener(a.agentId)).toBe(false)
+    expect(u.core.listeners.since(a)).toBeUndefined()
   })
 })
 

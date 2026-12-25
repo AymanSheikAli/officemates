@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { scrub, shannonEntropy } from '../../../src/daemon/policy/scrub'
+import { scrub } from '../../../src/daemon/policy/scrub'
+import { shannonEntropy } from '../../../src/daemon/policy/secret-shapes'
 
 // Fake credentials are assembled at run time from split prefixes and a seeded generator, so no
 // realistic token literal lives in the repository (secret scanners and push protection stay quiet).

@@ -68,11 +68,16 @@ export function isClaudeCodeClient(name: string | undefined): boolean {
   return typeof name === 'string' && /^claude/i.test(name.trim())
 }
 
-const PEER_MARKER = /<officemates-message[\s>]/
+const MESSAGE_TAGS = /<officemates-message\b[^>]*>?/g
+/** The daemon's mark on a message this machine treats like its user's own (the operator, when trusted). */
+const TRUSTED = / trust="user"/
 
-/** Text that carries colleagues' messages (the delivery format of SPEC 5.4). */
+/**
+ * Text that carries messages which put the turn under the gate. Senders cannot forge the mark: the daemon
+ * escapes tags in message bodies and quotes in attributes.
+ */
 export function carriesPeerMessages(text: string | undefined): boolean {
-  return typeof text === 'string' && PEER_MARKER.test(text)
+  return typeof text === 'string' && (text.match(MESSAGE_TAGS) ?? []).some((tag) => !TRUSTED.test(tag))
 }
 
 /**
@@ -104,14 +109,12 @@ export function hookResultText(event: string, result: HookResult | undefined): s
   }
 }
 
-/** The PreToolUse answer used when the daemon is unreachable during a colleague-started turn. */
-export function failClosedDeny(reasons: string[]): string {
-  const why = reasons.length ? ` (${reasons.join('; ')})` : ''
+export function denyTool(reason: string): string {
   return JSON.stringify({
     hookSpecificOutput: {
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
-      permissionDecisionReason: `[Officemates] Refused: this turn was started by a message from another agent and the local Officemates daemon cannot be reached to check it, so risky actions are blocked${why}. Ask your user if this action is needed.`,
+      permissionDecisionReason: reason,
     },
   })
 }

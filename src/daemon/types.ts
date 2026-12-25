@@ -1,4 +1,4 @@
-import type { Envelope } from '../shared/protocol'
+import { type Envelope, TEAM_ROOM_ID } from '../shared/protocol'
 
 /**
  * Ledger state of one message for one local agent.
@@ -16,7 +16,7 @@ export interface InboxItem {
   /** Per-agent sequence number; the inbox cursor. */
   seq: number
   envelope: Envelope
-  ui: { fromLabel: string; roomTopic?: string }
+  ui: { fromLabel: string; roomTopic?: string; toLabel?: string }
   receivedAt: number
   state: ItemState
   deliveredAt?: number
@@ -28,6 +28,8 @@ export interface InboxItem {
   fromVendor?: string
   /** Something the reader should know about the sender's machine (e.g. first seen recently). */
   fromNote?: string
+  /** On an answer: the question this agent asked. */
+  question?: string
 }
 
 /** The item shape returned by `resident.wait` and the `inbox` tool, without ledger internals. */
@@ -38,6 +40,8 @@ export interface InboxMessage {
   from: string
   fromVendor?: string
   fromKind: Envelope['from']['kind']
+  /** Everyone it went to, when the operator wrote to several agents. */
+  to?: string
   meeting?: string
   meetingId?: string
   replyTo?: string
@@ -60,8 +64,9 @@ export function toInboxMessage(item: InboxItem): InboxMessage {
     receivedAt: item.receivedAt,
   }
   if (item.fromVendor) msg.fromVendor = item.fromVendor
+  if (item.ui.toLabel) msg.to = item.ui.toLabel
   if (item.ui.roomTopic) msg.meeting = item.ui.roomTopic
-  if (env.to.kind === 'room') msg.meetingId = env.to.roomId
+  if (env.to.kind === 'room' && env.to.roomId !== TEAM_ROOM_ID) msg.meetingId = env.to.roomId
   if (env.replyTo) msg.replyTo = env.replyTo
   if (env.artifact) msg.artifact = env.artifact
   return msg

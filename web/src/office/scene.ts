@@ -1,26 +1,15 @@
 // The live office model behind the renderer. It listens to store events (each stamped with the scene time it
 // was applied at), keeps the floor plan in sync with the machines, moves characters through the director's
-// placements and records the short-lived effects: speech bubbles, envelopes, chip changes, approval cards.
+// placements and records what happens for a moment: something was said, a message flies, a decision was made.
 // frameAt(t) evaluates everything at a moment. Pure (no DOM), so tests can drive it with fixture frames.
 
-import type { AgentInfo, Approval, HubToUiFrame, UiMessage } from '../../../src/shared/protocol'
+import { type AgentInfo, type HubToUiFrame, TEAM_ROOM_ID, type UiMessage } from '../../../src/shared/protocol'
 import type { OfficeState } from '../state/reducer'
 import { activeAgentMembers, isDozing, isPresent, liveMeetings, pendingApprovalFor } from '../state/selectors'
 import type { FrameEvent } from '../state/store'
-import { type Look, lookFor } from './appearance'
+import { type Look, lookFor, strangerLook } from './appearance'
 import { Director, type Placement, STAGGER } from './director'
-import type {
-  Act,
-  Bubble,
-  CardState,
-  CharFrame,
-  Chip,
-  EnvelopeFrame,
-  Frame,
-  HuddleFrame,
-  MonitorState,
-  RoomFrame,
-} from './frame'
+import type { Act, CharFrame, EnvelopeFrame, Frame, MonitorState, RoomFrame, Speech } from './frame'
 import { buildLayout, type Layout, layoutMachines, type Room, roomCount, seatOwnerKey } from './layout'
 import { clamp, smooth, type Vec2 } from './math'
 import { Motion, type MotionCtx, type Spot } from './motion'
@@ -28,13 +17,26 @@ import { buildNav, type Nav, pathAt } from './nav'
 
 export const ENVELOPE_FLIGHT = 1.9
 export const ENVELOPE_TAIL = 0.6
-export const CARD_LINGER = 1.8
+/** Seconds a mark for something said stays up. */
+export const SPEECH_S = 2.6
+/** Seconds the ring stays green or red after a decision. */
+const DECIDED_S = 1.4
+/** A message to the whole office leaves one after the other, this many seconds apart. */
+const FAN_OUT_S = 0.09
 export const APPROVED_HAND = 0.8
 export const WAKE_STRETCH = 0.9
 /** People going through a meeting room's glass door pass at least this many seconds apart. */
 export const DOOR_GAP = 0.75
 
+/**
+ * The moment at which a still office stands, in seconds: whatever comes and goes has settled, and nobody is
+ * in the middle of a blink.
+ */
+export const STILL_S = 5.3
+
 const NEG = Number.NEGATIVE_INFINITY
+
+export const minuteOf = (wall: number): number => Math.floor(wall / 60_000) * 60_000
 
 interface CharRt {
   id: string
@@ -42,13 +44,11 @@ interface CharRt {
   placement: Placement | null
   look: Look
   agent: AgentInfo
-  chip: Chip | null
-  prevChip: Chip | null
-  chipAt: number
   statusAt: number
   wakeAt: number
-  approvedAt: number
-  bubble: Bubble | null
+  /** The last decision about something this agent wanted to do. */
+  decided: { ok: boolean; at: number } | null
+  speech: Speech | null
 }
 
 interface RoomHist {
@@ -103,15 +103,13 @@ export function doorCrossing(
 
 interface EnvelopeRt {
   key: string
-  from: string | 'operator'
+  from: string
   to: string
-  kind: 'ask' | 'answer' | 'chat'
+  kind: Speech['kind']
   at: number
 }
 
-export function bubbleDuration(text: string): number {
-  return clamp(2.3 + text.length * 0.045, 2.6, 6.5)
-}
+const kindOf = (m: UiMessage): Speech['kind'] => (m.type === 'ask' || m.type === 'answer' ? m.type : 'chat')
 
 export class Scene {
   layout: Layout
@@ -121,16 +119,17 @@ export class Scene {
   private readonly chars = new Map<string, CharRt>()
   private envelopes: EnvelopeRt[] = []
   private readonly approvalSeen = new Map<string, number>()
-  private readonly approvalSettled = new Map<string, number>()
   private readonly roomHist = new Map<number, RoomHist>()
-  private readonly roomArt = new Map<string, { name: string; version: number; at: number }>()
-  private readonly roomBubble = new Map<string, Bubble>()
-  private roomLines = new Map<string, { who: string; text: string; color: string }[]>()
+  /** Meeting id -> when a file was last shared there. */
+  private readonly roomArt = new Map<string, number>()
   private seatAgent = new Map<string, string>()
   /** Door passing times already promised per room door ('in:0', 'out:2'), so later walkers keep a gap. */
   private readonly doorSlots = new Map<string, number[]>()
   private maxRooms = 1
   private snapshots = 0
+  private still = false
+  /** Counts what happened, so that a still office is drawn again only then. */
+  rev = 0
   /** Selected and hovered agents (renderer UI state). */
   selected: string | null = null
   hovered: string | null = null
@@ -146,8 +145,30 @@ export class Scene {
     return this.state?.ready ?? false
   }
 
+  get isStill(): boolean {
+    return this.still
+  }
+
+  /** For people who asked for less motion: everybody is in place at once, and nothing walks, flies or bobs. */
+  setStill(still: boolean, now: number): void {
+    if (still === this.still) return
+    this.still = still
+    this.rev++
+    this.envelopes = []
+    for (const rt of this.chars.values()) {
+      rt.speech = null
+      if (still) rt.motion.place(rt.motion.target, now)
+    }
+  }
+
+  /** Seconds since `at`; in a still office always long enough for everything to be over. */
+  private since(at: number, t: number): number {
+    return this.still ? STILL_S : t - at
+  }
+
   /** Store listener. */
   onEvent(state: OfficeState, ev: FrameEvent | null, now: number): void {
+    this.rev++
     const prev = this.state
     this.state = state
     const at = ev?.at ?? now
@@ -170,7 +191,6 @@ export class Scene {
           const rt = this.chars.get(a.agentId)
           if (rt) this.noteStatus(rt, rt.agent, a, at)
         }
-        this.recomputeLines(state)
         return
       case 'agent.update':
       case 'agent.status': {
@@ -185,22 +205,20 @@ export class Scene {
         const a = f.approval
         if (a.status === 'pending') {
           if (!this.approvalSeen.has(a.approvalId)) this.approvalSeen.set(a.approvalId, at)
-        } else if (!this.approvalSettled.has(a.approvalId)) {
-          this.approvalSettled.set(a.approvalId, at)
-          if (a.status === 'allowed') {
-            const rt = this.chars.get(a.agentId)
-            if (rt) rt.approvedAt = at
-          }
+          return
         }
+        this.approvalSeen.delete(a.approvalId)
+        const rt = this.chars.get(a.agentId)
+        const before = prev?.approvals.get(a.approvalId)?.status
+        if (rt && before === 'pending' && (a.status === 'allowed' || a.status === 'denied'))
+          rt.decided = { ok: a.status === 'allowed', at }
         return
       }
       case 'message':
         this.onMessage(f.message, at)
-        this.recomputeLines(state)
         return
       case 'artifact.update':
-        if (f.artifact.roomId)
-          this.roomArt.set(f.artifact.roomId, { name: f.artifact.name, version: f.artifact.version, at })
+        if (f.artifact.roomId) this.roomArt.set(f.artifact.roomId, at)
         return
       default:
         return
@@ -211,89 +229,33 @@ export class Scene {
     const s0 = before.status
     const s1 = after.status
     if (s0.since !== s1.since || s0.state !== s1.state) rt.statusAt = at
-    const chip0 = rt.chip
-    const chip1: Chip | null =
-      s1.state === 'working' && s1.activity && s1.activity.kind !== 'think'
-        ? { kind: s1.activity.kind, label: s1.activity.label }
-        : null
-    if ((chip0?.kind ?? '') !== (chip1?.kind ?? '') || (chip0?.label ?? '') !== (chip1?.label ?? '')) {
-      rt.prevChip = chip0
-      rt.chip = chip1
-      rt.chipAt = at
-    }
     const wasDozing = isDozing(before, this.wallOf(at) - 1)
     if (wasDozing && s1.state !== 'idle' && s1.state !== 'offline') rt.wakeAt = at
     rt.agent = after
   }
 
   private onMessage(m: UiMessage, at: number): void {
-    const from = m.from
-    if (m.to.kind === 'room') {
-      const roomId = m.to.roomId
-      if (from.kind === 'agent') {
-        const rt = this.chars.get(from.agentId)
-        if (!rt) return
-        const cur = rt.bubble
-        if (m.type === 'artifact' && m.artifact && cur && at < cur.t1) {
-          cur.artifact = { name: m.artifact.name, version: m.artifact.version }
-          cur.artT = at
-          cur.t1 = Math.max(cur.t1, at + 3.2)
-          return
-        }
-        const kind =
-          m.type === 'artifact'
-            ? 'artifact'
-            : m.type === 'ask'
-              ? 'ask'
-              : m.type === 'answer'
-                ? 'answer'
-                : 'chat'
-        const bubble: Bubble = { key: m.id, text: m.text, t0: at, t1: at + bubbleDuration(m.text), kind }
-        if (m.artifact) {
-          bubble.artifact = { name: m.artifact.name, version: m.artifact.version }
-          bubble.artT = at
-        }
-        rt.bubble = bubble
-      } else {
-        this.roomBubble.set(roomId, {
-          key: m.id,
-          text: m.text,
-          t0: at,
-          t1: at + bubbleDuration(m.text),
-          kind: from.kind === 'operator' ? 'operator' : 'system',
-        })
-      }
+    const { from, to } = m
+    if (from.kind === 'system' || this.still) return
+    if (to.kind === 'agent') {
+      this.fly(m, from.kind === 'agent' ? from.agentId : 'operator', to.agentId, at)
       return
     }
-    // Direct message: an envelope flies from the sender to the recipient.
-    if (from.kind === 'system') return
-    const kind = m.type === 'ask' ? 'ask' : m.type === 'answer' ? 'answer' : 'chat'
-    this.envelopes.push({
-      key: m.id,
-      from: from.kind === 'agent' ? from.agentId : 'operator',
-      to: m.to.agentId,
-      kind,
-      at,
-    })
-    this.envelopes = this.envelopes.filter((e) => at - e.at < ENVELOPE_FLIGHT + ENVELOPE_TAIL + 1)
+    if (to.roomId === TEAM_ROOM_ID) {
+      if (from.kind === 'agent') this.fly(m, from.agentId, 'operator', at)
+      else
+        for (const [i, r] of (m.recipients ?? []).entries())
+          this.fly(m, 'operator', r.agentId, at + i * FAN_OUT_S)
+      return
+    }
+    // In a meeting people talk to the room.
+    const rt = from.kind === 'agent' ? this.chars.get(from.agentId) : undefined
+    if (rt) rt.speech = { kind: kindOf(m), t0: at, t1: at + SPEECH_S }
   }
 
-  private recomputeLines(state: OfficeState): void {
-    const live = new Set(liveMeetings(state).map((m) => m.meetingId))
-    const lines = new Map<string, { who: string; text: string; color: string }[]>()
-    for (let i = state.messages.length - 1; i >= 0; i--) {
-      const m = state.messages[i] as UiMessage
-      if (m.to.kind !== 'room' || !live.has(m.to.roomId)) continue
-      const list = lines.get(m.to.roomId) ?? []
-      if (list.length >= 3) continue
-      const who =
-        m.from.kind === 'agent' ? (state.agents.get(m.from.agentId)?.name ?? m.fromLabel) : m.fromLabel
-      const color =
-        m.from.kind === 'agent' ? (this.chars.get(m.from.agentId)?.look.color ?? '#9fd6ff') : '#f2c063'
-      list.unshift({ who, text: m.text, color })
-      lines.set(m.to.roomId, list)
-    }
-    this.roomLines = lines
+  private fly(m: UiMessage, from: string, to: string, at: number): void {
+    this.envelopes = this.envelopes.filter((e) => at - e.at < ENVELOPE_FLIGHT + ENVELOPE_TAIL + 1)
+    this.envelopes.push({ key: `${m.id}:${to}`, from, to, kind: kindOf(m), at })
   }
 
   // ---------- layout + placements ----------
@@ -375,21 +337,20 @@ export class Scene {
           placement: teleport ? pl : null,
           look: lookFor(podIndex.get(agent.deviceId) ?? 0, agent.seat),
           agent,
-          chip: null,
-          prevChip: null,
-          chipAt: NEG,
           statusAt: at,
           wakeAt: NEG,
-          approvedAt: NEG,
-          bubble: null,
+          decided: null,
+          speech: null,
         }
-        const act = agent.status.activity
-        if (agent.status.state === 'working' && act && act.kind !== 'think')
-          rt.chip = { kind: act.kind, label: act.label }
         this.chars.set(id, rt)
         if (teleport) continue
       }
       rt.agent = agent
+      if (this.still) {
+        rt.motion.place(pl.spot, at)
+        rt.placement = pl
+        continue
+      }
       const prevPl = rt.placement
       if ((pl.spot?.id ?? null) === (rt.motion.target?.id ?? null)) {
         rt.placement = pl
@@ -460,7 +421,8 @@ export class Scene {
 
   frameAt(t: number): Frame {
     const s = this.state
-    const wall = this.wallOf(t)
+    // The hands of a still clock move once a minute.
+    const wall = this.still ? minuteOf(this.wallOf(t)) : this.wallOf(t)
     const chars: CharFrame[] = []
     const byId = new Map<string, CharFrame>()
     let door = 0
@@ -517,13 +479,12 @@ export class Scene {
       monitors.set(f.owner, { state, color: rt?.look.color ?? '#9fe0ff', idx: rt?.look.idx ?? 0 })
     }
     return {
-      t,
+      t: this.still ? STILL_S : t,
       wall,
       chars,
       byId,
       monitors,
       rooms: this.roomFrames(t, byId),
-      huddles: this.huddleFrames(byId),
       envelopes: this.envelopeFrames(t),
       door,
       paused: s?.policy?.paused ?? false,
@@ -538,42 +499,38 @@ export class Scene {
     wall: number,
     s: OfficeState | null,
   ): CharFrame {
-    const ownDesk = `desk:${agent.deviceId}:${agent.seat}`
-    const atDesk = pose.seated?.id === ownDesk
+    const atDesk = pose.seated?.id === `desk:${agent.deviceId}:${agent.seat}`
     const spotId = pose.spot ?? ''
     const inMeeting = spotId.startsWith('room:') || spotId.startsWith('stand:')
     const st = agent.status
-    const card = s ? this.cardFor(rt, agent, t, s) : null
-    const bubble = rt.bubble && t >= rt.bubble.t0 && t < rt.bubble.t1 + 0.3 ? rt.bubble : null
+    const need = s ? this.needOf(rt, agent, t, s) : null
+    const speech = rt.speech && t >= rt.speech.t0 && t < rt.speech.t1 + 0.3 ? rt.speech : null
+    const moving = pose.walking || pose.hop
+    const sinceDecision = rt.decided ? this.since(rt.decided.at, t) : Number.POSITIVE_INFINITY
     let act: Act = 'idle'
     let actU = 0
-    const moving = pose.walking || pose.hop
     if (pose.walking) act = 'walk'
     else if (pose.hop) act = 'hop'
-    else if (card && (card.status === 'pending' || card.status === 'waiting')) {
+    else if (need) {
       act = 'raise'
-      actU = t - card.t0
-    } else if (t - rt.approvedAt < APPROVED_HAND) {
+      actU = this.since(need.at, t)
+    } else if (rt.decided?.ok && sinceDecision < APPROVED_HAND) {
       act = 'approved'
-      actU = t - rt.approvedAt
-    } else if (inMeeting) act = bubble && t < bubble.t1 ? 'talk' : 'listen'
+      actU = sinceDecision
+    } else if (inMeeting) act = speech && t < speech.t1 ? 'talk' : 'listen'
     else if (atDesk) {
-      if (t - rt.wakeAt < WAKE_STRETCH) {
+      if (this.since(rt.wakeAt, t) < WAKE_STRETCH) {
         act = 'wake'
-        actU = t - rt.wakeAt
+        actU = this.since(rt.wakeAt, t)
       } else if (st.state === 'working') {
         const k = st.activity?.kind
         act = k === 'think' ? 'think' : k === 'read' || k === 'search' || k === 'web' ? 'read' : 'type'
       } else if (st.state === 'idle' && isDozing(agent, wall)) act = 'sleep'
-      else act = 'idle'
     } else if (!pose.seated) act = 'stand'
-    if (bubble && !moving && act === 'listen') act = 'talk'
     let ring: CharFrame['ring'] = null
-    if (card && (card.status === 'pending' || card.status === 'waiting'))
-      ring = { kind: card.quiet ? 'wait' : 'pending', u: t - card.t0 }
-    else if (card?.settledAt != null && t - card.settledAt < 1.4 && card.status !== 'cancelled')
-      ring = { kind: card.status === 'allowed' ? 'ok' : 'deny', u: t - card.settledAt }
-    const chipVisible = rt.chip && atDesk && !moving && !card
+    if (need) ring = { kind: need.kind === 'approval' ? 'pending' : 'wait', u: this.since(need.at, t) }
+    else if (rt.decided && sinceDecision < DECIDED_S)
+      ring = { kind: rt.decided.ok ? 'ok' : 'deny', u: sinceDecision }
     return {
       id: rt.id,
       agent,
@@ -583,13 +540,11 @@ export class Scene {
       actU,
       atDesk,
       inMeeting,
-      bubble,
-      thinking: !moving && st.state === 'working' && st.activity?.kind === 'think' && !card,
-      chip: chipVisible && rt.chip ? { cur: rt.chip, prev: rt.prevChip, u: t - rt.chipAt } : null,
-      card,
+      speech,
+      thinking: !moving && st.state === 'working' && st.activity?.kind === 'think' && !need,
+      needs: need?.kind ?? null,
       ring,
       sleepy: act === 'sleep',
-      note: st.note?.trim() ? st.note.trim() : null,
       selected: this.selected === rt.id,
       hovered: this.hovered === rt.id,
       inDoorway: pose.x < 0.34,
@@ -599,74 +554,19 @@ export class Scene {
     }
   }
 
-  private cardFor(rt: CharRt, agent: AgentInfo, t: number, s: OfficeState): CardState | null {
+  private needOf(
+    rt: CharRt,
+    agent: AgentInfo,
+    t: number,
+    s: OfficeState,
+  ): { kind: 'approval' | 'input'; at: number } | null {
     const pending = pendingApprovalFor(s, agent.agentId)
-    if (pending) return this.cardOf(pending, 'pending', this.approvalSeen.get(pending.approvalId) ?? t, null)
-    // A decision lingers in green or red for a moment.
-    let best: Approval | null = null
-    let bestAt = NEG
-    for (const [id, at] of this.approvalSettled) {
-      if (t - at >= CARD_LINGER || t < at) continue
-      const a = s.approvals.get(id)
-      if (!a || a.agentId !== agent.agentId) continue
-      if (at > bestAt) {
-        best = a
-        bestAt = at
-      }
-    }
-    if (best && best.status !== 'pending')
-      return this.cardOf(best, best.status, this.approvalSeen.get(best.approvalId) ?? bestAt, bestAt)
-    if (agent.status.state === 'waiting') {
-      const label = agent.status.activity?.label ?? agent.status.note ?? 'Waiting for input'
+    if (pending)
       return {
-        key: `wait:${agent.agentId}:${agent.status.since}`,
-        status: 'waiting',
-        approval: null,
-        command: label,
-        detail: label,
-        tool: agent.status.activity?.kind ?? '',
-        summary: 'Waiting for an answer in its terminal',
-        blocking: false,
-        quiet: true,
-        t0: rt.statusAt,
-        settledAt: null,
+        kind: pending.kind === 'blocking' ? 'approval' : 'input',
+        at: this.approvalSeen.get(pending.approvalId) ?? t,
       }
-    }
-    return null
-  }
-
-  private cardOf(a: Approval, status: CardState['status'], t0: number, settledAt: number | null): CardState {
-    // The whole detail travels to the card (newlines kept, outer blank lines dropped): an operator must be
-    // able to read every line of a command before allowing it.
-    const detail = (a.detail || a.summary).replace(/^\s*\n/, '').trimEnd()
-    const command = detail.split('\n').find((l) => l.trim()) ?? a.summary
-    return {
-      key: a.approvalId,
-      status,
-      approval: a,
-      command: command.trim(),
-      detail,
-      tool: a.tool,
-      summary: a.summary,
-      blocking: a.kind === 'blocking',
-      quiet: a.kind !== 'blocking',
-      t0,
-      settledAt,
-    }
-  }
-
-  /** Live meetings that got no room: the members stay at their desks and a badge links them. */
-  private huddleFrames(byId: Map<string, CharFrame>): HuddleFrame[] {
-    const s = this.state
-    if (!s) return []
-    const out: HuddleFrame[] = []
-    for (const m of liveMeetings(s)) {
-      if (this.director.roomOf.has(m.meetingId)) continue
-      const members = activeAgentMembers(m).filter((id) => byId.has(id))
-      if (!members.length) continue
-      out.push({ meetingId: m.meetingId, topic: m.topic, status: m.status, members })
-    }
-    return out
+    return agent.status.state === 'waiting' ? { kind: 'input', at: rt.statusAt } : null
   }
 
   private roomFrames(t: number, byId: Map<string, CharFrame>): RoomFrame[] {
@@ -678,10 +578,10 @@ export class Scene {
       let power = 0
       let badge = 0
       if (hist) {
-        const on = hist.onAt === NEG ? 1 : smooth((t - hist.onAt) / 0.6)
-        const off = 1 - smooth((t - hist.offAt) / 0.9)
-        power = Math.max(0, Math.min(on, off))
-        badge = Math.max(0, Math.min(on, 1 - smooth((t - hist.offAt - 1.8) / 0.6)))
+        const over = hist.offAt === Number.POSITIVE_INFINITY ? NEG : this.since(hist.offAt, t)
+        const on = hist.onAt === NEG ? 1 : smooth(this.since(hist.onAt, t) / 0.6)
+        power = Math.max(0, Math.min(on, 1 - smooth(over / 0.9)))
+        badge = Math.max(0, Math.min(on, 1 - smooth((over - 1.8) / 0.6)))
       }
       let members = 0
       for (const cf of byId.values()) {
@@ -689,17 +589,13 @@ export class Scene {
         if (sp.startsWith(`room:${room.index}:`) || sp.startsWith(`stand:${room.index}:`)) members++
       }
       const art = hist ? this.roomArt.get(hist.meetingId) : undefined
-      const rb = hist ? this.roomBubble.get(hist.meetingId) : undefined
       out.push({
         index: room.index,
         meeting,
         power,
         badge,
         members,
-        artU: art && t >= art.at ? t - art.at : -1,
-        artifact: art ? { name: art.name, version: art.version } : null,
-        bubble: rb && t >= rb.t0 && t < rb.t1 + 0.3 ? rb : null,
-        lines: hist ? (this.roomLines.get(hist.meetingId) ?? []) : [],
+        artU: art !== undefined && t >= art ? this.since(art, t) : -1,
       })
     }
     return out
@@ -734,8 +630,10 @@ export class Scene {
   }
 
   /** Body colour of an agent's character (panels reuse it for avatars). */
-  colorOf(agentId: string): string | null {
-    return this.chars.get(agentId)?.look.color ?? null
+  /** The looks of an agent, also while it is not in the office. */
+  lookOf(agent: AgentInfo): Look {
+    const pod = this.layout.pods.find((p) => p.deviceId === agent.deviceId)
+    return pod ? lookFor(pod.index, agent.seat) : strangerLook(agent.agentId)
   }
 
   motionOf(agentId: string): Motion | undefined {

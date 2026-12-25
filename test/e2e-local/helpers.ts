@@ -10,6 +10,9 @@ import {
   type HubToUiFrame,
   HubToUiFrameSchema,
   type Meeting,
+  NO_PAGE_KEY,
+  PAGE_KEY_HEADER,
+  UI_PROTOCOL,
   type UiMessage,
   type UiToHubFrame,
 } from '../../src/shared/protocol'
@@ -189,7 +192,22 @@ export class AgentSession {
     return new AgentSession(client, opts.sessionId, opts.cwd)
   }
 
+  /**
+   * A model call of one of our tools. Like Claude Code, the PreToolUse hook runs first: the daemon hands
+   * colleague text only to calls whose hook it saw.
+   */
   async tool(name: string, args: Record<string, unknown> = {}): Promise<ToolText> {
+    if (name !== '_hook') {
+      await this.hook('PreToolUse', {
+        tool_name: `mcp__officemates__${name}`,
+        tool_use_id: `toolu_${Math.random().toString(36).slice(2)}`,
+        tool_input: args,
+      })
+    }
+    return this.rawTool(name, args)
+  }
+
+  private async rawTool(name: string, args: Record<string, unknown>): Promise<ToolText> {
     const r = (await this.client.callTool({ name, arguments: args })) as {
       content?: { text?: string }[]
       isError?: boolean
@@ -212,7 +230,7 @@ export class AgentSession {
       agent_type: '',
     }
     for (const [k, v] of Object.entries(fields)) input[k] = typeof v === 'string' ? v : JSON.stringify(v)
-    const r = await this.tool('_hook', input)
+    const r = await this.rawTool('_hook', input)
     if (r.isError) throw new Error(`_hook ${event} failed: ${r.text}`)
     return JSON.parse(r.text) as Record<string, unknown>
   }
@@ -249,7 +267,8 @@ export class Operator {
 
   private constructor(
     readonly url: string,
-    readonly cookie: string,
+    /** The headers a signed-in browser sends. */
+    private readonly session: Record<string, string>,
     private readonly ws: WebSocket,
   ) {
     ws.on('message', (data) => {
@@ -267,18 +286,22 @@ export class Operator {
   static async login(url: string, token: string): Promise<Operator> {
     const res = await fetch(new URL('/api/login', url), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: url },
+      headers: { 'content-type': 'application/json', origin: url, [PAGE_KEY_HEADER]: NO_PAGE_KEY },
       body: JSON.stringify({ token }),
     })
     if (res.status !== 200) throw new Error(`login failed: ${res.status} ${await res.text()}`)
     const cookie = (res.headers.getSetCookie()[0] ?? '').split(';')[0] ?? ''
-    const ws = new WebSocket(`${url.replace(/^http/, 'ws')}/ws/ui`, { headers: { cookie }, origin: url })
+    const { pageKey } = (await res.json()) as { pageKey: string }
+    const ws = new WebSocket(`${url.replace(/^http/, 'ws')}/ws/ui`, [UI_PROTOCOL, pageKey], {
+      headers: { cookie },
+      origin: url,
+    })
     await new Promise<void>((resolveOpen, reject) => {
       ws.once('open', () => resolveOpen())
       ws.once('unexpected-response', (_req, r) => reject(new Error(`ui upgrade refused: ${r.statusCode}`)))
       ws.once('error', reject)
     })
-    const op = new Operator(url, cookie, ws)
+    const op = new Operator(url, { cookie, [PAGE_KEY_HEADER]: pageKey }, ws)
     await waitFor(() => op.frames.some((f) => f.t === 'snapshot'), 5_000, 'ui snapshot')
     return op
   }
@@ -327,7 +350,7 @@ export class Operator {
 
   /** A REST call as the logged-in browser. */
   async rest(path: string, init: { method?: string; body?: unknown } = {}): Promise<Response> {
-    const headers: Record<string, string> = { cookie: this.cookie }
+    const headers: Record<string, string> = { ...this.session }
     if (init.body !== undefined) headers['content-type'] = 'application/json'
     if ((init.method ?? 'GET') !== 'GET') headers.origin = this.url
     return fetch(new URL(path, this.url), {

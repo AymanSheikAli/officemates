@@ -24,6 +24,7 @@ export interface DaemonSessionOptions {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const AUTOSTART_EVERY_MS = 30_000
+const PING_MS = 5_000
 
 export class DaemonSession {
   state: SessionState = 'starting'
@@ -32,10 +33,14 @@ export class DaemonSession {
   lastError: string | undefined
   private ipc: IpcClient | undefined
   private params: AgentRegisterParams | undefined
+  /** The id of the last registration, kept while the daemon is away. */
+  private lastAgentId: string | undefined
   private readonly waiters = new Set<() => void>()
   private lastAutostart = 0
   private attempt = 0
   private wake: (() => void) | undefined
+  /** Called when the daemon knows this session (again), before anybody else can use the connection. */
+  onReady: (() => void) | undefined
 
   constructor(private readonly opts: DaemonSessionOptions) {}
 
@@ -55,6 +60,11 @@ export class DaemonSession {
       void this.run(resolve)
     })
     return first
+  }
+
+  /** The session's current id as its hooks report it: /clear and resume change it. */
+  noteSession(sessionId: string): void {
+    if (this.params) this.params = { ...this.params, sessionId }
   }
 
   /** Waits until registered, up to timeoutMs. */
@@ -86,6 +96,34 @@ export class DaemonSession {
   }
 
   /**
+   * A call that the daemon answers at once if it is well. When it does not, it hangs: the connection is given up,
+   * so that every later call fails right away until the daemon answers again. Closing it also tells the daemon
+   * that nobody reads the answer any more.
+   */
+  async callQuick<T>(method: string, params: unknown, timeoutMs: number): Promise<T> {
+    const ipc = this.ipc
+    try {
+      return await this.call<T>(method, params, timeoutMs)
+    } catch (e) {
+      if (e instanceof IpcCallError && e.code === 'timeout') {
+        this.opts.log.warn('the daemon does not answer; going on without it', { method })
+        ipc?.close()
+      }
+      throw e
+    }
+  }
+
+  /** Whether the daemon answers. */
+  async ping(): Promise<boolean> {
+    try {
+      await this.callQuick('hello', { client: 'mcp', version: VERSION }, PING_MS)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * A call on its own connection, for long waits: closing that connection is the only way to tell the
    * daemon a waiting call was abandoned (the client cancelled or timed out), so nothing is consumed
    * on behalf of a caller that is gone.
@@ -113,7 +151,7 @@ export class DaemonSession {
   unavailableReason(): string {
     switch (this.state) {
       case 'not-joined':
-        return 'This machine has not joined an Officemates hub yet. Your user can run `officemates join <hub-url> <invite-code>`.'
+        return 'This computer has not joined an office yet. Your user can run `officemates` to open one here, or `officemates join <address> <code>` to join one.'
       case 'refused':
         return `The Officemates daemon declined to register this session: ${this.lastError ?? 'no reason given'}.`
       case 'closed':
@@ -143,7 +181,10 @@ export class DaemonSession {
     if (this.state === 'closed') return
     this.state = state
     if (error !== undefined) this.lastError = error
-    if (state === 'ready') this.lastError = undefined
+    if (state === 'ready') {
+      this.lastError = undefined
+      this.onReady?.()
+    }
     for (const w of [...this.waiters]) w()
   }
 
@@ -198,13 +239,18 @@ export class DaemonSession {
       if (!ipc) return false
       const params = this.params
       if (!params) throw new Error('no registration parameters')
-      const registration = await ipc.call<AgentRegisterResult>('agent.register', params, 10_000)
+      const registration = await ipc.call<AgentRegisterResult>(
+        'agent.register',
+        this.lastAgentId && !params.agentId ? { ...params, previousAgentId: this.lastAgentId } : params,
+        10_000,
+      )
       if (this.state === 'closed') {
         ipc.close()
         return false
       }
       this.ipc = ipc
       this.registration = registration
+      this.lastAgentId = registration.agentId
       log.info('registered', { agentId: registration.agentId, handle: registration.handle })
       this.setState('ready')
       return true
@@ -221,22 +267,26 @@ export class DaemonSession {
   private async connect(): Promise<IpcClient | undefined> {
     const { home, env, log } = this.opts
     const socket = homePaths(home).socket
+    let hangs = false
     const tryConnect = async (): Promise<IpcClient | undefined> => {
+      const ipc = await IpcClient.connect(socket, 1500).catch(() => undefined)
+      if (!ipc) return undefined
       try {
-        const ipc = await IpcClient.connect(socket, 1500)
-        try {
-          this.hello = await ipc.call<HelloResult>('hello', { client: 'mcp', version: VERSION }, 3000)
-          return ipc
-        } catch (e) {
-          ipc.close()
-          throw e
-        }
-      } catch {
+        this.hello = await ipc.call<HelloResult>('hello', { client: 'mcp', version: VERSION }, 3000)
+        return ipc
+      } catch (e) {
+        hangs = e instanceof IpcCallError && e.code === 'timeout'
+        ipc.close()
         return undefined
       }
     }
     const direct = await tryConnect()
     if (direct) return direct
+    if (hangs) {
+      // It holds the socket, so a second one could not start.
+      this.setState('unavailable', 'the daemon does not answer')
+      return undefined
+    }
     if (this.opts.autostart === false || Date.now() - this.lastAutostart < AUTOSTART_EVERY_MS) {
       this.setState('unavailable', 'daemon not running')
       return undefined

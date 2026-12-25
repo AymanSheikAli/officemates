@@ -2,6 +2,9 @@
 // `officemates claude`, the resident settings and `officemates setup claude` are all built from here, so the
 // daemon always receives the same payload fields whichever way Officemates was installed.
 
+import { GUARD_SCRIPT, GUARD_TAG } from '../hooks/gate-file'
+import { LIMITS } from '../shared/limits'
+
 /** Hot-path events answered by our own MCP server's `_hook` tool (no process spawn, already correlated). */
 export const MCP_TOOL_HOOK_EVENTS = [
   'UserPromptSubmit',
@@ -27,6 +30,13 @@ export const PLUGIN_MCP_SERVER = `plugin:${PLUGIN_NAME}:${MCP_SERVER_NAME}`
 export const HOOK_TOOL = '_hook'
 /** The idle listener's argument to the hook client. */
 export const LISTEN_EVENT = 'listen'
+/** The guard's argument to the hook client (see src/hooks/gate-file.ts). */
+export const GUARD_EVENT = 'guard'
+/**
+ * Hooks after which a session may sit idle, or may be left idle without a further hook (Esc). Each starts a
+ * listener; the daemon keeps the newest one of a session and ends the others.
+ */
+const LISTEN_ON = new Set<string>(['SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure'])
 
 /** Permission rule prefix for our tools when registered as `officemates` (mcp-config or `claude mcp add`). */
 export const TOOL_PREFIX = `mcp__${MCP_SERVER_NAME}__`
@@ -36,14 +46,17 @@ export const DENY_HOOK_RULE = `${TOOL_PREFIX}${HOOK_TOOL}`
 
 const TOOL_EVENTS = new Set<string>(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest'])
 
-/** Seconds. Approvals for resident agents hold PreToolUse/PermissionRequest for up to 5 minutes. */
+/**
+ * Seconds. Approvals of resident agents hold PreToolUse for up to 5 minutes. A PermissionRequest holds nothing:
+ * Claude Code shows its own question meanwhile, and the hook brings the answer if the office has it first.
+ */
 const TIMEOUTS: Record<McpToolHookEvent | (typeof COMMAND_HOOK_EVENTS)[number], number> = {
   UserPromptSubmit: 30,
   PreToolUse: 600,
   PostToolUse: 30,
   PostToolUseFailure: 30,
   PostToolBatch: 30,
-  PermissionRequest: 600,
+  PermissionRequest: LIMITS.WINDOW_APPROVAL_TTL_MS / 1000 + 60,
   Stop: 300,
   StopFailure: 10,
   SubagentStart: 30,
@@ -52,8 +65,8 @@ const TIMEOUTS: Record<McpToolHookEvent | (typeof COMMAND_HOOK_EVENTS)[number], 
   // Claude Code gives SessionEnd hooks a shared 1.5 s budget; the client gives up after ~1.2 s.
   SessionEnd: 3,
 }
-/** The listener long-polls the daemon until a colleague's message arrives (default hook timeout is 600 s). */
-export const LISTENER_TIMEOUT_SECONDS = 86_400
+/** The listener long-polls the daemon until a message arrives: a session may sit at its prompt for a week. */
+export const LISTENER_TIMEOUT_SECONDS = 604_800
 
 export interface CommandSpec {
   command: string
@@ -88,7 +101,7 @@ export interface HookConfigOptions {
   /** Exec-form command that runs the command-hook client for an event ('SessionStart', 'listen', ...). */
   hookCommand: (event: string) => CommandSpec
   /**
-   * The asyncRewake Stop listener that wakes an idle interactive session when a message lands.
+   * The asyncRewake listeners that wake an idle interactive session when a message lands.
    * Residents are woken through stdin instead, so they leave it out.
    */
   listener: boolean
@@ -167,7 +180,19 @@ export function buildClaudeHooks(opts: HookConfigOptions): HooksConfig {
     const spec = opts.hookCommand(event)
     return { type: 'command', command: spec.command, args: spec.args, timeout: 30, ...extra }
   }
-  hooks.SessionStart = [{ hooks: [command('SessionStart', { timeout: TIMEOUTS.SessionStart })] }]
+  const guard = (): CommandHandler => {
+    const spec = opts.hookCommand(GUARD_EVENT)
+    const args = ['-c', GUARD_SCRIPT, GUARD_TAG, spec.command, ...spec.args]
+    return { type: 'command', command: '/bin/sh', args, timeout: 30 }
+  }
+  // Different arguments than the other handlers, so Claude Code does not collapse them.
+  const listeners = (event: string): HookHandler[] =>
+    opts.listener && LISTEN_ON.has(event)
+      ? [command(LISTEN_EVENT, { timeout: LISTENER_TIMEOUT_SECONDS, async: true, asyncRewake: true })]
+      : []
+  hooks.SessionStart = [
+    { hooks: [command('SessionStart', { timeout: TIMEOUTS.SessionStart }), ...listeners('SessionStart')] },
+  ]
   hooks.SessionEnd = [{ hooks: [command('SessionEnd', { timeout: TIMEOUTS.SessionEnd })] }]
   for (const event of MCP_TOOL_HOOK_EVENTS) {
     const handler: McpToolHandler = {
@@ -177,30 +202,24 @@ export function buildClaudeHooks(opts: HookConfigOptions): HooksConfig {
       input: hookInput(event),
       timeout: TIMEOUTS[event],
     }
-    const group: HookGroup = TOOL_EVENTS.has(event)
-      ? { matcher: '*', hooks: [handler] }
-      : { hooks: [handler] }
-    if (event === 'Stop' && opts.listener) {
-      // A separate handler (different args) so Claude Code does not collapse it with anything else.
-      group.hooks.push(
-        command(LISTEN_EVENT, { timeout: LISTENER_TIMEOUT_SECONDS, async: true, asyncRewake: true }),
-      )
-    }
-    hooks[event] = [group]
+    const handlers = [handler, ...(event === 'PreToolUse' ? [guard()] : []), ...listeners(event)]
+    hooks[event] = [TOOL_EVENTS.has(event) ? { matcher: '*', hooks: handlers } : { hooks: handlers }]
   }
   return hooks
+}
+
+/** Whether a command line starts one of our programs, told by the path it is installed at. */
+export function startsOfficemates(parts: unknown[]): boolean {
+  return parts.some(
+    (p) => typeof p === 'string' && /officemates/i.test(p) && /(hook\.mjs|cli\.mjs|main\.ts)/.test(p),
+  )
 }
 
 /** Marker test used by setup/uninstall: a handler Officemates owns. */
 export function isOfficematesHandler(h: unknown, mcpServer: string = MCP_SERVER_NAME): boolean {
   if (typeof h !== 'object' || h === null) return false
   const r = h as Record<string, unknown>
+  if (r.type === 'command' && Array.isArray(r.args) && r.args[2] === GUARD_TAG) return true
   if (r.type === 'mcp_tool') return r.server === mcpServer && r.tool === HOOK_TOOL
-  if (r.type === 'command') {
-    const parts = [r.command, ...(Array.isArray(r.args) ? r.args : [])].filter((x) => typeof x === 'string')
-    return parts.some(
-      (p) => /officemates/i.test(p as string) && /(hook\.mjs|cli\.mjs|main\.ts)/.test(p as string),
-    )
-  }
-  return false
+  return r.type === 'command' && startsOfficemates([r.command, ...(Array.isArray(r.args) ? r.args : [])])
 }

@@ -328,8 +328,11 @@ async function main() {
     office.statusLog.push({ at: Date.now() - started, handle, ...status })
   }
 
-  async function operatorSocket(url, cookie, onFrame) {
-    const ws = new WebSocket(`${url.replace(/^http/, 'ws')}/ws/ui`, { headers: { cookie }, origin: url })
+  async function operatorSocket(url, { cookie, pageKey }, onFrame) {
+    const ws = new WebSocket(`${url.replace(/^http/, 'ws')}/ws/ui`, ['officemates-ui', pageKey], {
+      headers: { cookie },
+      origin: url,
+    })
     sockets.push(ws)
     ws.on('message', (data) => onFrame(JSON.parse(String(data))))
     await new Promise((resolve, reject) => {
@@ -343,13 +346,14 @@ async function main() {
   async function operatorLogin(url, token) {
     const res = await fetch(new URL('/api/login', url), {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: url },
+      headers: { 'content-type': 'application/json', origin: url, 'x-officemates-page': 'none' },
       body: JSON.stringify({ token }),
     })
     if (res.status !== 200) throw new Error(`operator login failed: ${res.status}`)
     const cookie = (res.headers.getSetCookie()[0] ?? '').split(';')[0]
+    const session = { cookie, pageKey: (await res.json()).pageKey }
     let operator
-    operator = await operatorSocket(url, cookie, (f) => {
+    operator = await operatorSocket(url, session, (f) => {
       if (f.t === 'snapshot') {
         for (const a of f.agents) office.agents.set(a.agentId, a)
         office.messages.push(...f.messages)
@@ -377,15 +381,15 @@ async function main() {
         }
       }
     })
-    return cookie
+    return session
   }
 
   /** A second operator socket, opened at the end: the snapshot a browser would load now. */
-  async function freshSnapshot(url, cookie) {
+  async function freshSnapshot(url, session) {
     let ws
     const snap = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('no snapshot within 10 s')), 10_000)
-      operatorSocket(url, cookie, (f) => {
+      operatorSocket(url, session, (f) => {
         if (f.t !== 'snapshot') return
         clearTimeout(timer)
         resolve(f)
@@ -445,12 +449,13 @@ async function main() {
     const hub = start('hub', [cli, 'hub', '--port', '0', '--host', '127.0.0.1', '--data-dir', hubData], {
       env: cleanEnv(),
     })
-    const adminToken = decodeURIComponent(
-      (await waitOut(hub, /\/login#t=(\S+)/, 20_000, 'hub login link'))[1],
+    // The first start prints a one-time sign-in link; the script spends it on its own operator session.
+    const signInToken = decodeURIComponent(
+      (await waitOut(hub, /\/login#t=(\S+)/, 20_000, 'hub sign-in link'))[1],
     )
     const hubUrl = (await waitOut(hub, /running at (http:\/\/127\.0\.0\.1:\d+)/, 5_000, 'hub url'))[1]
     say('hub', hubUrl)
-    const cookie = await operatorLogin(hubUrl, adminToken)
+    const session = await operatorLogin(hubUrl, signInToken)
 
     const machine = (name, agent, role) => {
       const home = homeOf(work, name)
@@ -458,7 +463,7 @@ async function main() {
       mkdirSync(project, { recursive: true })
       writeFileSync(join(project, '.officemates.json'), `${JSON.stringify({ name: agent, role }, null, 2)}\n`)
       const env = cleanEnv({ OFFICEMATES_HOME: home })
-      const invite = runSync([cli, 'invite', '--data-dir', hubData], env)
+      const invite = runSync([cli, 'invite', '--auto-approve', '--data-dir', hubData], env)
       const code = /Invite code: (\S+)/.exec(invite)?.[1]
       runSync([cli, 'join', hubUrl, code, '--name', name, '--no-setup'], env)
       say('joined', name)
@@ -562,7 +567,7 @@ async function main() {
         : approvals.map((ap) => `${ap.status}: ${ap.summary} (${ap.reasons.join('; ')})`).join(' | '),
     )
 
-    const snap = await freshSnapshot(hubUrl, cookie)
+    const snap = await freshSnapshot(hubUrl, session)
     const snapAgent = (h) => snap.agents.find((x) => x.handle === h)
     const snapAsk = ask && snap.messages.find((m) => m.id === ask.id)
     const snapAnswer = answer && snap.messages.find((m) => m.id === answer.id)

@@ -70,6 +70,11 @@ export class FakeDaemon {
     return this
   }
 
+  /** Open client connections. */
+  get connections(): number {
+    return this.sockets.size
+  }
+
   /** Simulates a daemon restart: every client connection drops, the socket stays. */
   dropConnections(): void {
     for (const s of this.sockets) s.destroy()

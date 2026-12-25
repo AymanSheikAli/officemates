@@ -1,7 +1,52 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { DeviceIdSchema, LevelSchema, NameSchema, PublicKeySchema } from './protocol'
+import { DeviceIdSchema, LevelSchema, type LocalPolicy, NameSchema, PublicKeySchema } from './protocol'
+
+/**
+ * Safety settings this machine enforces on itself, whatever the hub says. A config file written before a
+ * setting existed gets the safe value. Loosening one is a local, explicit `officemates allow` or `config set`.
+ */
+export const DEFAULT_LOCAL_POLICY: Readonly<LocalPolicy> = Object.freeze({
+  maxLevel: 'observe',
+  operatorTrust: 'peer',
+  remoteApprovals: 'off',
+})
+
+/** `officemates allow`: the two combinations of these settings that people choose between. */
+export type AllowMode = 'read' | 'work'
+export const ALLOW_POLICIES: Readonly<Record<AllowMode, Readonly<LocalPolicy>>> = Object.freeze({
+  /** Agents read and answer. Whatever else a message leads to is decided on this machine first. */
+  read: DEFAULT_LOCAL_POLICY,
+  /** What the operator writes counts as typed by the user. Colleagues' messages stay gated. */
+  work: Object.freeze({ maxLevel: 'collaborate', operatorTrust: 'user', remoteApprovals: 'on' }),
+})
+
+export function samePolicy(a: LocalPolicy, b: LocalPolicy): boolean {
+  return (
+    a.maxLevel === b.maxLevel &&
+    a.operatorTrust === b.operatorTrust &&
+    a.remoteApprovals === b.remoteApprovals
+  )
+}
+
+/** Which mode a policy is, or 'custom' for any other combination. */
+export function allowModeOf(policy: LocalPolicy): AllowMode | 'custom' {
+  if (samePolicy(policy, ALLOW_POLICIES.read)) return 'read'
+  if (samePolicy(policy, ALLOW_POLICIES.work)) return 'work'
+  return 'custom'
+}
+
+const LocalPolicyConfigSchema = z
+  .object({
+    /** The hub can tighten levels but never raise an agent above this. */
+    maxLevel: LevelSchema.default(DEFAULT_LOCAL_POLICY.maxLevel),
+    /** 'peer': operator messages are handled like a colleague's (their turns are gated). */
+    operatorTrust: z.enum(['user', 'peer']).default(DEFAULT_LOCAL_POLICY.operatorTrust),
+    /** 'off': risky actions of residents are allowed or denied only on this machine (`officemates approvals`). */
+    remoteApprovals: z.enum(['on', 'off']).default(DEFAULT_LOCAL_POLICY.remoteApprovals),
+  })
+  .strict()
 
 /** ~/.officemates/config.json, written by `officemates join`, read by the daemon. */
 export const MachineConfigSchema = z
@@ -14,11 +59,8 @@ export const MachineConfigSchema = z
     deviceId: DeviceIdSchema,
     name: NameSchema,
     pairedAt: z.number().int().nonnegative(),
-    /** Local policy floor: the hub can tighten levels but never raise an agent above this. */
-    policy: z
-      .object({ maxLevel: LevelSchema.default('collaborate') })
-      .strict()
-      .default({ maxLevel: 'collaborate' }),
+    /** Machine-local safety settings (see DEFAULT_LOCAL_POLICY). */
+    policy: LocalPolicyConfigSchema.default(() => ({ ...DEFAULT_LOCAL_POLICY })),
     /** How much tool activity detail leaves this machine for the office view. */
     shareActivity: z.enum(['full', 'kind-only', 'off']).default('full'),
     /** 'all': every session on this machine joins. 'marked': only projects with a .officemates.json. */
@@ -28,6 +70,14 @@ export const MachineConfigSchema = z
   })
   .strict()
 export type MachineConfig = z.infer<typeof MachineConfigSchema>
+
+/** The stricter of two operator trust settings: 'peer' (gated) wins. */
+export function stricterOperatorTrust(
+  a: LocalPolicy['operatorTrust'],
+  b: LocalPolicy['operatorTrust'],
+): LocalPolicy['operatorTrust'] {
+  return a === 'user' && b === 'user' ? 'user' : 'peer'
+}
 
 /** Per-project file: .officemates.json (searched from cwd up to the git root or home). */
 export const ProjectConfigSchema = z

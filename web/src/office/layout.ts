@@ -124,11 +124,8 @@ export type Furniture =
       a1: number
       postA: number
       postB: number
-      label: boolean
       room: number
     })
-
-export type FurnitureKind = Furniture['kind']
 
 export interface Pod {
   deviceId: string
@@ -141,7 +138,6 @@ export interface Pod {
   span: number
   /** Mat: x0, x1, y0, y1 */
   zone: [number, number, number, number]
-  label: Vec2
   /** Seat ids by seat index. */
   seats: string[]
 }
@@ -654,7 +650,6 @@ export function buildLayout(input: LayoutInput): Layout {
       capacity: cap,
       span,
       zone: [cx0, cx0 + zoneW, cy0, cy0 + 5.75],
-      label: [cx0 + 0.35, cy0 + 5.43],
       seats: podSeats,
     })
   })
@@ -885,7 +880,6 @@ export function buildLayout(input: LayoutInput): Layout {
         a1,
         postA: a0 === 0 ? 0.09 : 0.03,
         postB: a1 >= BACK_D - 0.01 ? 0.09 : 0,
-        label: false,
         room: i,
         box: box3(rx - 0.04, a0, 0.08, a1 - a0, 0, GH),
         block: true,
@@ -904,7 +898,6 @@ export function buildLayout(input: LayoutInput): Layout {
         a1,
         postA: isLeft ? 0.09 : afterDoor ? 0.1 : 0.03,
         postB: a1 === door[0] ? 0.1 : a1 >= x1 - 0.01 ? 0.09 : 0,
-        label: afterDoor,
         room: i,
         box: box3(a0, BACK_D - 0.04, a1 - a0, 0.08, 0, GH),
         block: true,
@@ -921,7 +914,6 @@ export function buildLayout(input: LayoutInput): Layout {
           a1,
           postA: a0 === 0 ? 0.09 : 0.03,
           postB: a1 >= BACK_D - 0.01 ? 0.09 : 0,
-          label: false,
           room: i,
           box: box3(x1 - 0.04, a0, 0.08, a1 - a0, 0, GH),
           block: true,

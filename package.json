@@ -1,7 +1,7 @@
 {
   "name": "officemates",
-  "version": "0.1.0",
-  "description": "Put your coding agents in one office. Claude Code and Codex agents on different machines message each other, hold meetings and hand off work, and you watch it live.",
+  "version": "0.2.0",
+  "description": "One chat with all your coding agents, whichever computer they run on. You host it yourself.",
   "type": "module",
   "bin": {
     "officemates": "dist/cli.mjs"
@@ -27,7 +27,10 @@
     "test:watch": "vitest",
     "e2e": "playwright test -c e2e/playwright.config.ts",
     "demo": "node dist/cli.mjs demo",
-    "test:perf": "OFFICEMATES_STRICT_PERF=1 vitest run test/daemon/policy"
+    "test:perf": "OFFICEMATES_STRICT_PERF=1 vitest run test/daemon/policy",
+    "package": "npm run build && node scripts/package.mjs",
+    "package:test": "node scripts/smoke-package.mjs",
+    "pictures": "npm run build && node scripts/pictures.mjs"
   },
   "keywords": [
     "ai-agents",
@@ -44,13 +47,14 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Buddycoo/officemates.git"
+    "url": "git+https://github.com/AymanSheikAli/officemates.git"
   },
-  "homepage": "https://github.com/Buddycoo/officemates#readme",
+  "homepage": "https://github.com/AymanSheikAli/officemates#readme",
   "bugs": {
-    "url": "https://github.com/Buddycoo/officemates/issues"
+    "url": "https://github.com/AymanSheikAli/officemates/issues"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@biomejs/biome": "^2.6.6",
     "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0",

@@ -38,6 +38,30 @@ function cleanEnv(): Record<string, string> {
 const text = (r: unknown) =>
   ((r as { content?: { text?: string }[] }).content ?? []).map((c) => c.text ?? '').join('')
 
+let toolUse = 0
+/**
+ * A model call of one of our tools, driven like Claude Code drives it: the PreToolUse mcp_tool hook (a
+ * `_hook` call without _meta) runs first. The daemon hands colleague text only to calls whose hook it saw.
+ */
+async function call(m: Machine, name: string, args: Record<string, unknown> = {}) {
+  await m.client.callTool({
+    name: '_hook',
+    arguments: {
+      hook_event_name: 'PreToolUse',
+      session_id: '',
+      prompt_id: '',
+      cwd: m.project,
+      permission_mode: 'default',
+      agent_id: '',
+      agent_type: '',
+      tool_name: `mcp__officemates__${name}`,
+      tool_use_id: `toolu_${++toolUse}`,
+      tool_input: JSON.stringify(args),
+    },
+  })
+  return m.client.callTool({ name, arguments: args })
+}
+
 interface Machine {
   home: string
   project: string
@@ -53,7 +77,7 @@ async function machine(name: string, agent: string): Promise<Machine> {
   const home = join(root, `${name}-home`)
   const project = join(root, name, agent)
   mkdirSync(project, { recursive: true })
-  await joinHub({ home, hubUrl: hub.url, code: hub.createInvite().display, name })
+  await joinHub({ home, hubUrl: hub.url, code: hub.createInvite({ autoApprove: true }).display, name })
   const daemon = await startDaemon({ home, logger: silentLogger, tunables: TUNABLES })
   const deadline = Date.now() + 8000
   while (!(await probeDaemon(home))?.connected) {
@@ -102,12 +126,12 @@ afterAll(async () => {
 describe('hub + daemons + officemates mcp', () => {
   it('knows who it is and who else is online', async () => {
     const mac = machines.mac as Machine
-    const who = text(await mac.client.callTool({ name: 'whoami', arguments: {} }))
+    const who = text(await call(mac, 'whoami'))
     expect(who).toContain('frontend@macbook')
     expect(mac.client.getInstructions()).toContain('frontend@macbook')
     let colleagues = ''
     for (let i = 0; i < 50 && !colleagues.includes('backend@server'); i++) {
-      colleagues = text(await mac.client.callTool({ name: 'colleagues', arguments: {} }))
+      colleagues = text(await call(mac, 'colleagues'))
       await sleep(100)
     }
     expect(colleagues).toContain('backend@server')
@@ -116,32 +140,26 @@ describe('hub + daemons + officemates mcp', () => {
   it('delivers a message and round-trips an ask with its reply', async () => {
     const mac = machines.mac as Machine
     const srv = machines.srv as Machine
-    const sent = await mac.client.callTool({
-      name: 'send',
-      arguments: { to: 'backend', text: 'Heads up: orders now carry currency.' },
-    })
+    const sent = await call(mac, 'send', { to: 'backend', text: 'Heads up: orders now carry currency.' })
     expect(sent.isError).toBeFalsy()
-    const inbox = text(await srv.client.callTool({ name: 'inbox', arguments: { wait_seconds: 10 } }))
+    const inbox = text(await call(srv, 'inbox', { wait_seconds: 10 }))
     expect(inbox).toContain('Heads up: orders now carry currency.')
     expect(inbox).toContain('from="frontend@macbook"')
 
-    const asking = mac.client.callTool({
-      name: 'ask',
-      arguments: {
-        to: 'backend@server',
-        question: 'Which fields does GET /orders/:id return?',
-        wait_seconds: 20,
-      },
+    const asking = call(mac, 'ask', {
+      to: 'backend@server',
+      question: 'Which fields does GET /orders/:id return?',
+      wait_seconds: 20,
     })
     let askId: string | undefined
     for (let i = 0; i < 20 && !askId; i++) {
-      const box = text(await srv.client.callTool({ name: 'inbox', arguments: { wait_seconds: 5 } }))
+      const box = text(await call(srv, 'inbox', { wait_seconds: 5 }))
       askId = /<officemates-message id="(m_[0-9a-z]{26})"[^>]*type="ask"/.exec(box)?.[1]
     }
     expect(askId).toBeDefined()
-    const replied = await srv.client.callTool({
-      name: 'reply',
-      arguments: { message_id: askId as string, text: 'id, total, currency, items' },
+    const replied = await call(srv, 'reply', {
+      message_id: askId as string,
+      text: 'id, total, currency, items',
     })
     expect(replied.isError).toBeFalsy()
     const answer = text(await asking)

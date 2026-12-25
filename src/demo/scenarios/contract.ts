@@ -112,7 +112,7 @@ async function money({ stage, rng }: ScenarioContext, p: number): Promise<void> 
       )
       const decision = await m.say(
         'backend',
-        '[DECISION] total, items[].unitPrice and lineTotal are Money {amount, currency}; total_cents is deprecated and goes away in API v2. [TODO] db-migrator: add orders.currency on staging today.',
+        '[DECISION] total, items[].unitPrice and lineTotal are Money {amount, currency}; total_cents is deprecated and goes away in API v2.\n[TODO] db-migrator: add orders.currency on staging today.',
       )
       if (withReviewer) {
         await m.say(
@@ -133,7 +133,7 @@ async function money({ stage, rng }: ScenarioContext, p: number): Promise<void> 
       )
       await m.say(
         'db-migrator',
-        `${migration}.sql is ready. It changes the staging schema, so it waits for operator approval before it runs.`,
+        `${migration}.sql is ready. It changes the staging schema, so it needs an OK before it runs.`,
       )
       const verdict = await stage.approval('db-migrator', {
         tool: 'Bash',
@@ -161,9 +161,9 @@ async function money({ stage, rng }: ScenarioContext, p: number): Promise<void> 
       }
       await m.say(
         'db-migrator',
-        `The operator declined the ALTER, so staging is unchanged. backend: serve currency from config until it runs. [TODO] db-migrator: bring ${migration} to tonight's maintenance window.`,
+        `The ALTER was declined, so staging is unchanged. backend: serve currency from config until it runs.\n[TODO] db-migrator: bring ${migration} to tonight's maintenance window.`,
       )
-      return `Totals become Money {amount, currency}; total_cents is deprecated until API v2. OpenAPI v${v} shared. The orders.currency migration was declined by the operator and moves to the maintenance window; until then backend serves currency from config.`
+      return `Totals become Money {amount, currency}; total_cents is deprecated until API v2. OpenAPI v${v} shared. The orders.currency migration was declined and moves to the maintenance window; until then backend serves currency from config.`
     },
   )
 
@@ -246,7 +246,7 @@ async function tracking({ stage, rng }: ScenarioContext, p: number): Promise<voi
       )
       const decision = await m.say(
         'backend',
-        '[DECISION] fulfillment is always present (pending until shipped); trackingUrl is built from config/carriers.yaml and stored on shipments. [TODO] db-migrator: add shipments.tracking_url on staging and backfill open shipments.',
+        '[DECISION] fulfillment is always present (pending until shipped); trackingUrl is built from config/carriers.yaml and stored on shipments.\n[TODO] db-migrator: add shipments.tracking_url on staging and backfill open shipments.',
       )
       await m.say(
         'frontend',
@@ -285,9 +285,9 @@ async function tracking({ stage, rng }: ScenarioContext, p: number): Promise<voi
       }
       await m.say(
         'db-migrator',
-        `Operator held the ALTER on shipments. backend: build the link on the fly from carrier and tracking_number until it's approved. [TODO] db-migrator: re-request ${migration} after the release freeze.`,
+        `The ALTER on shipments was declined for now. backend: build the link on the fly from carrier and tracking_number until it's approved.\n[TODO] db-migrator: re-request ${migration} after the release freeze.`,
       )
-      return `Order gets an always-present fulfillment block. The tracking_url column was held by the operator, so backend builds the link on the fly for now. OpenAPI v${v} shared; frontend builds the tracking block.`
+      return `Order gets an always-present fulfillment block. The tracking_url column was declined for now, so backend builds the link on the fly for now. OpenAPI v${v} shared; frontend builds the tracking block.`
     },
   )
 
@@ -376,7 +376,7 @@ async function pagination({ stage, rng }: ScenarioContext, p: number): Promise<v
       )
       const decision = await m.say(
         'backend',
-        '[DECISION] keyset pagination with an opaque cursor, limit 1 to 100 (default 50), nextCursor null on the last page. [TODO] db-migrator: build the index on staging first.',
+        '[DECISION] Keyset pagination with an opaque cursor, limit 1 to 100 (default 50), nextCursor null on the last page.\n[TODO] db-migrator: build the index on staging first.',
       )
       await m.say(
         'frontend',
@@ -413,9 +413,9 @@ async function pagination({ stage, rng }: ScenarioContext, p: number): Promise<v
       }
       await m.say(
         'db-migrator',
-        "The operator held the index build. The cursor query still works without it, just slowly for the largest accounts. [TODO] db-migrator: re-request the build for tonight's low-traffic window.",
+        "The index build was declined for now. The cursor query still works without it, just slowly for the largest accounts.\n[TODO] db-migrator: re-request the build for tonight's low-traffic window.",
       )
-      return `GET /orders gets keyset pagination (limit, opaque cursor, nextCursor null on the last page). The index build was held by the operator and is planned for the low-traffic window. OpenAPI v${v} shared.`
+      return `GET /orders gets keyset pagination (limit, opaque cursor, nextCursor null on the last page). The index build was declined for now and is planned for the low-traffic window. OpenAPI v${v} shared.`
     },
   )
 

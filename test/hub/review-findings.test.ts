@@ -42,10 +42,13 @@ afterEach(async () => {
   hub = undefined
 })
 
-async function freshHub(): Promise<TestHub> {
-  hub = await startTestHub()
+async function freshHub(opts: Parameters<typeof startTestHub>[0] = {}): Promise<TestHub> {
+  hub = await startTestHub(opts)
   return hub
 }
+
+/** A hub behind a proxy: it takes the client address from X-Forwarded-For, as behind the bundled Caddy. */
+const PROXIED = { publicUrl: 'https://office.example.com' }
 
 async function device(h: TestHub, name: string): Promise<TestDevice> {
   const d = await TestDevice.online(h, name)
@@ -340,7 +343,7 @@ describe('finding: one usage frame breaks the operator console', () => {
 
 describe('finding: anonymous pre-auth device sockets', () => {
   it('limits unauthenticated sockets per client address', async () => {
-    const h = await freshHub()
+    const h = await freshHub(PROXIED)
     const statuses: number[] = []
     for (let i = 0; i < 12; i++) {
       const r = await openDeviceSocket(h, { 'x-forwarded-for': '203.0.113.7' })
@@ -362,7 +365,7 @@ describe('finding: anonymous pre-auth device sockets', () => {
   })
 
   it('rate-limits device socket attempts per client address', async () => {
-    const h = await freshHub()
+    const h = await freshHub(PROXIED)
     let refused = 0
     for (let i = 0; i < 160 && refused === 0; i++) {
       const r = await openDeviceSocket(h, { 'x-forwarded-for': '198.51.100.9' })
@@ -450,7 +453,7 @@ describe('finding: a large redelivery backlog disconnects the machine forever', 
         }
         const env: Envelope = { ...unsigned, sig: signObject(from.key, unsigned) }
         h.core.db.insertMessage(env, null, now + i)
-        h.core.db.insertDelivery(env.id, to.deviceId, to.agentId, now + i)
+        h.core.db.insertDelivery(env.id, { id: to.agentId, deviceId: to.deviceId }, now + i, false)
       }
     })
   }
@@ -673,7 +676,7 @@ describe('finding: per-machine budgets and retention', () => {
     }
     const env = h.core.signEnvelope(unsigned)
     h.core.db.insertMessage(env, null, old)
-    h.core.db.insertDelivery(env.id, dev.deviceId, a.agentId, old)
+    h.core.db.insertDelivery(env.id, { id: a.agentId, deviceId: dev.deviceId }, old, false)
     h.core.housekeeping(Date.now(), true)
     expect(h.core.db.getArtifact('notes.md', 1)).toBeUndefined()
     expect(h.core.db.getArtifact('notes.md', keep + 2)).toBeDefined()

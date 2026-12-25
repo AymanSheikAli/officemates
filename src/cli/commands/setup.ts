@@ -1,19 +1,25 @@
+import { REPO } from '../../shared/install'
 import { officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
+import { PLUGIN_NAME } from '../claude-hooks'
+import { runClaudeWith } from '../claude-mcp'
 import { claudeBin, codexBin } from '../detect'
 import { installPlan } from '../self'
-import { applyClaudeSetup, describeClaudeSetup, planClaudeSetup, runClaudeWith } from '../setup-claude'
+import { applyClaudeSetup, describeClaudeSetup, planClaudeSetup } from '../setup-claude'
 import { applyCodexSetup, describeCodexSetup, planCodexSetup } from '../setup-codex'
+import { withSetupLock } from '../setup-lock'
 import { CliError, confirm, isInteractive, out, style, tildify, UsageError } from '../ui'
 
-const HELP = `Usage: officemates setup claude [--yes] [--no-allow] [--scope user]
+const HELP = `Usage: officemates setup claude [--yes] [--no-allow]
        officemates setup codex [--yes]          (experimental)
 
 Adds Officemates to every session of Claude Code or Codex by changing their user configuration.
 You see the exact changes first; \`officemates uninstall claude|codex\` reverts them.
 
-For Claude Code, the plugin (/plugin marketplace add, then /plugin install officemates) or
-\`officemates claude\` (per session, no config changes) are alternatives.
+For Claude Code there are two alternatives:
+  \`officemates claude\` connects only the session it starts and changes no settings.
+  The plugin, from inside Claude Code: /plugin marketplace add ${REPO}
+                                       /plugin install ${PLUGIN_NAME}@${PLUGIN_NAME}
 
 Options:
   --yes        do not ask for confirmation
@@ -48,26 +54,30 @@ export async function setupClaude(opts: { yes: boolean; allowTools: boolean }): 
       ),
     )
   }
-  const p = planClaudeSetup({ plan, home, allowTools: opts.allowTools })
+  const planNow = () => planClaudeSetup({ plan, home, allowTools: opts.allowTools })
+  const p = planNow()
   if (p.previous) out(style.dim('Officemates is already set up for Claude Code; this refreshes it.\n'))
   if (!(await consent(describeClaudeSetup(p, tildify), opts.yes))) {
     out('Nothing changed.')
     return 1
   }
-  const result = await applyClaudeSetup(p, home, runClaudeWith(bin))
+  const result = await withSetupLock(home, () => applyClaudeSetup(planNow(), home, runClaudeWith(bin)))
   if (result.backupPath) out(`Backup: ${tildify(result.backupPath)}`)
   out(
     result.updated
       ? `Updated ${tildify(p.settingsPath)}.`
       : `${tildify(p.settingsPath)} was already up to date.`,
   )
-  if (result.mcpRegistered) out('MCP server registered for all projects (user scope).')
-  if (result.mcpNote) out(style.yellow(result.mcpNote))
+  if (!result.mcpRegistered) {
+    const why = result.mcpNote ?? 'The MCP server could not be registered.'
+    throw new CliError(`setup is not finished. ${why}`, 1, 'Then run again: officemates setup claude')
+  }
+  out('MCP server registered for all projects (user scope).')
   out('')
   out(
     `${style.green('Done.')} New Claude Code sessions join the office. Open sessions pick it up after a restart.`,
   )
-  return result.mcpNote && !result.mcpRegistered ? 1 : 0
+  return 0
 }
 
 async function setupCodex(opts: { yes: boolean }): Promise<number> {
@@ -78,7 +88,7 @@ async function setupCodex(opts: { yes: boolean }): Promise<number> {
     out('Nothing changed.')
     return 1
   }
-  applyCodexSetup(p, home)
+  await withSetupLock(home, async () => applyCodexSetup(p, home))
   out(`${style.green('Done.')} Start Codex, open /hooks once and trust the officemates hooks.`)
   return 0
 }

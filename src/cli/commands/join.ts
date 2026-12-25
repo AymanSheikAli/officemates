@@ -1,40 +1,155 @@
+import { ALLOW_POLICIES, type AllowMode } from '../../shared/config'
 import { homePaths, officematesHome } from '../../shared/paths'
+import { CHAT_VERSION, isAtLeast } from '../../shared/version'
 import { parseCommandArgs } from '../args'
-import { PLUGIN_NAME } from '../claude-hooks'
-import { isJoined, startDaemonDetached, stopDaemon } from '../daemon-control'
-import { claudeBin, codexBin, versionOf } from '../detect'
-import { forgetHubState, joinHub, waitForApproval } from '../join'
-import { readManifest } from '../setup-claude'
-import { CliError, confirm, err, isInteractive, out, style, tildify, UsageError } from '../ui'
-import { setupClaude } from './setup'
+import { claudeInstall, isConnected, needsSetup } from '../claude-install'
+import { claudeBin } from '../detect'
+import {
+  checkHubUrl,
+  checkJoin,
+  type JoinRequest,
+  type JoinResult,
+  type Membership,
+  membershipAt,
+  waitForApproval,
+} from '../join'
+import { ALLOW_MEANING, allowCommand } from '../local-policy'
+import { connectClaudeRow, joinAndStart, linkRow, nextSteps, row, SEE_WHY } from '../onboarding'
+import { withSetupLock } from '../setup-lock'
+import { readStopMarker } from '../stop-marker'
+import { ask, CliError, confirm, isInteractive, out, style, tildify, UsageError } from '../ui'
+import { parseAllowMode } from './allow'
 
-/** Where the plugin marketplace lives (`/plugin marketplace add <repo>`). */
-export const MARKETPLACE_REPO = 'Buddycoo/officemates'
+const HELP = `Usage: officemates join <address> <code> [options]
 
-const HELP = `Usage: officemates join <hub-url> <invite-code> [options]
-
-Joins this machine to an Officemates hub. Get the code by running \`officemates invite\` on the hub.
+Joins this computer to an office that runs elsewhere. Get the code in the office (Connect an AI) or with
+\`officemates invite\` on the computer the office runs on.
 
 Options:
-  --name <name>    how this machine appears in the office (default: its hostname)
-  --insecure       allow plain http:// to a public address (not recommended)
-  --yes            also set up Claude Code for every session without asking
-  --no-setup       do not offer to set up Claude Code
-  --no-wait        do not wait for the operator's approval
-  --force          join again with a new device key (this machine already joined a hub)`
+  --allow <mode>   what messages from the office may do here (default read, change it any time with
+                   \`officemates allow\`)
+                     read  ${ALLOW_MEANING.read}
+                     work  ${ALLOW_MEANING.work}
+  --name <name>    how this computer appears in the office (default: its hostname)
+  --yes            do not ask; also adds Officemates to Claude Code for every session
+  --no-setup       leave Claude Code alone
+  --no-wait        do not wait until somebody lets this computer in
+  --insecure       allow plain http:// where others can read it (not recommended)
+  --force          join again with a new key (this computer already joined an office)`
 
 const APPROVAL_WAIT_MS = 15 * 60 * 1000
+
+async function askAllow(): Promise<AllowMode> {
+  out('What may messages from this office do on this computer?')
+  out(`  read   ${ALLOW_MEANING.read}`)
+  out(`  work   ${ALLOW_MEANING.work}`)
+  for (;;) {
+    const answer = await ask('read or work? [read] ')
+    if (answer === undefined) throw new CliError('stopped; nothing was changed')
+    if (answer === '') return 'read'
+    try {
+      return parseAllowMode(answer, 'join')
+    } catch {
+      out('Please type read or work.')
+    }
+  }
+}
+
+/** The claude executable to connect, once the person agreed (or passed --yes). */
+async function claudeToConnect(home: string, yes: boolean): Promise<string | undefined> {
+  const bin = claudeBin()
+  if (!bin || !needsSetup(claudeInstall(home))) return undefined
+  if (yes) return bin
+  const question =
+    'Add Officemates to Claude Code for every session (hooks, permission rules, an MCP server)?'
+  return (await confirm(question, true)) ? bin : undefined
+}
+
+function report(result: JoinResult, mode: AllowMode, home: string): void {
+  const { config, hub } = result
+  row('Office', `'${config.hubName ?? config.hubId}' at ${config.hubUrl}`)
+  row('', style.dim('this computer remembers its key and refuses any other office at this address'))
+  row('This computer', `joined as ${style.bold(config.name)}`)
+  row(
+    '',
+    style.dim(`fingerprint ${result.deviceFingerprint}, settings in ${tildify(homePaths(home).config)}`),
+  )
+  const other = mode === 'read' ? 'work' : 'read'
+  row('Messages', `${mode}. To change it: ${allowCommand(other)}`)
+  if (config.insecure)
+    row('', style.yellow('Plain http: others on the network can read and change the traffic.'))
+  if (!isAtLeast(hub.version, CHAT_VERSION)) {
+    row(
+      '',
+      style.yellow(`The office runs ${hub.version}, which cannot show you what agents answer. Update it.`),
+    )
+  }
+}
+
+/** Waits for the person in the office, who compares the fingerprint before letting the computer in. */
+async function awaitApproval(result: JoinResult, wait: boolean): Promise<void> {
+  const { config } = result
+  out()
+  out(
+    `${style.yellow('Waiting for approval.')} In the office, let '${config.name}' in: Settings, then Computers.`,
+  )
+  out(`First check that it shows the fingerprint ${style.bold(result.deviceFingerprint)}.`)
+  if (!wait) {
+    out(style.dim('Not waiting for it (--no-wait). This computer connects once it is approved.'))
+    return
+  }
+  out(style.dim('You can stop waiting with Ctrl-C. This computer connects once it is approved.'))
+  const abort = new AbortController()
+  const onInt = () => abort.abort()
+  process.once('SIGINT', onInt)
+  const outcome = await waitForApproval(config.hubUrl, config.deviceId, result.key, {
+    timeoutMs: APPROVAL_WAIT_MS,
+    signal: abort.signal,
+  })
+  process.off('SIGINT', onInt)
+  if (outcome === 'revoked') throw new CliError('the office turned this computer away')
+  out(
+    outcome === 'approved'
+      ? `${style.green('Approved.')} This computer connects in a few seconds.`
+      : style.dim('Not approved yet.'),
+  )
+}
+
+/** For somebody who runs the command in the office this computer is in already. Changes nothing. */
+function alreadyIn({ config, status }: Membership, home: string): number {
+  if (status === 'revoked') {
+    throw new CliError(
+      'this office does not let this computer in any more',
+      1,
+      'To join it again, as a new computer, run the same command with --force.',
+    )
+  }
+  if (status === 'pending') {
+    out(`This computer has joined this office already, as '${config.name}', and waits to be let in.`)
+    out('In the office, open Settings, then Computers.')
+    return 0
+  }
+  const connected = isConnected(claudeInstall(home))
+  const next = connected ? ' Start Claude Code in a project, and it shows up there.' : ''
+  out(`This computer is already in this office.${next}`)
+  if (status === 'unreachable') out('The office does not answer right now. If it runs here: officemates up')
+  else if (readStopMarker(home)) out('It is disconnected right now. To connect it again: officemates up')
+  if (!connected) nextSteps(false)
+  return 0
+}
 
 export async function run(argv: string[]): Promise<number> {
   const { values, positionals, help } = parseCommandArgs(
     'join',
     argv,
     {
+      allow: { type: 'string' },
       name: { type: 'string' },
       insecure: { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
       'no-setup': { type: 'boolean' },
       'no-wait': { type: 'boolean' },
+      // For tests: pair only.
       'no-daemon': { type: 'boolean' },
       force: { type: 'boolean' },
     },
@@ -44,127 +159,47 @@ export async function run(argv: string[]): Promise<number> {
     out(HELP)
     return 0
   }
-  if (positionals.length < 2) throw new UsageError('join needs the hub URL and the invite code', 'join')
+  if (positionals.length < 2)
+    throw new UsageError('join needs the address of the office and the code', 'join')
   const [hubUrl = '', code = ''] = positionals
   const home = officematesHome()
-  const result = await joinHub({
+  const yes = values.yes === true
+  const request: JoinRequest = {
     home,
     hubUrl,
     code,
     ...(values.name ? { name: values.name } : {}),
     insecure: values.insecure === true,
     force: values.force === true,
-  })
-  const { config } = result
-  out(
-    `${style.green('Joined')} hub '${config.hubName ?? config.hubId}' at ${config.hubUrl} as machine ${style.bold(config.name)}.`,
-  )
-  out(
-    `  Hub key fingerprint:   ${result.hubFingerprint}  ${style.dim('(pinned: a different key is refused)')}`,
-  )
-  out(`  This machine's key:    ${result.deviceFingerprint}`)
-  out(`  Settings:              ${tildify(homePaths(home).config)}`)
-  if (config.insecure) out(style.yellow('  Plain http to a public address: traffic is not encrypted.'))
-
-  // A daemon started for the replaced config still holds the old identity in memory.
-  let stopped: Awaited<ReturnType<typeof stopDaemon>> = 'not-running'
-  if (result.replaced) {
-    try {
-      stopped = await stopDaemon(home)
-    } catch (e) {
-      err(style.yellow(`Could not stop the running daemon: ${e instanceof Error ? e.message : String(e)}`))
-      stopped = 'still-running'
-    }
-    if (stopped === 'still-running') {
-      err(
-        style.yellow(
-          'The running daemon did not stop and still uses the old identity. Run: officemates daemon stop, then officemates daemon start',
-        ),
-      )
-    } else if (result.replaced.hubId !== config.hubId) {
-      forgetHubState(home)
-    }
   }
-
-  if (values['no-daemon'] !== true && isJoined(home)) {
-    try {
-      const started = await startDaemonDetached(home)
-      const status =
-        stopped === 'stopped'
-          ? 'restarted with the new identity'
-          : started.status === 'started'
-            ? 'started'
-            : 'running'
-      out(`  Daemon:                ${status}`)
-      if (stopped === 'stopped')
-        out(style.dim('  Agent sessions that were connected reconnect on their own.'))
-    } catch (e) {
-      err(style.yellow(`The daemon did not start: ${e instanceof Error ? e.message : String(e)}`))
-      err(style.yellow('Agents start it when they need it; `officemates doctor` shows what is wrong.'))
-    }
+  if (!request.force) {
+    const membership = await membershipAt(home, checkHubUrl(hubUrl, request.insecure === true).url)
+    if (membership) return alreadyIn(membership, home)
   }
+  checkJoin(request)
 
-  if (result.status === 'pending') {
-    out('')
-    out(`${style.yellow('Waiting for approval.')} In the office, open Machines and approve '${config.name}'.`)
-    out(`Check that the fingerprint shown there is ${style.bold(result.deviceFingerprint)}.`)
-    if (values['no-wait'] === true) {
-      out(style.dim('Not waiting (--no-wait). The daemon connects once you approve.'))
-    } else {
-      out(style.dim('Ctrl-C stops waiting; the daemon keeps trying in the background.'))
-      const abort = new AbortController()
-      const onInt = () => abort.abort()
-      process.once('SIGINT', onInt)
-      const outcome = await waitForApproval(config.hubUrl, config.deviceId, result.key, {
-        timeoutMs: APPROVAL_WAIT_MS,
-        signal: abort.signal,
-      })
-      process.off('SIGINT', onInt)
-      if (outcome === 'approved') out(style.green('Approved.'))
-      else if (outcome === 'revoked') throw new CliError('the operator rejected this machine')
-      else out(style.dim('Still waiting; the daemon connects once you approve.'))
-    }
-  }
+  // All questions come first, so nobody has to sit through the rest.
+  const asks = isInteractive() && !yes
+  let mode: AllowMode = 'read'
+  if (values.allow !== undefined) mode = parseAllowMode(values.allow, 'join')
+  else if (asks) mode = await askAllow()
+  const claude = values['no-setup'] === true ? undefined : await claudeToConnect(home, yes)
+  let claudeConnected = false
+  if (asks) out()
 
-  out('')
-  await nextSteps({ yes: values.yes === true, offerSetup: values['no-setup'] !== true, home })
-  return 0
-}
-
-async function nextSteps(opts: { yes: boolean; offerSetup: boolean; home: string }): Promise<void> {
-  const claude = claudeBin()
-  const codex = codexBin()
-  const [claudeVersion, codexVersion] = await Promise.all([
-    claude ? versionOf(claude) : Promise.resolve(undefined),
-    codex ? versionOf(codex) : Promise.resolve(undefined),
-  ])
-  out(style.bold('Next: start an agent'))
-  if (claude) {
-    out(`  Claude Code found${claudeVersion ? ` (${claudeVersion.replace(/\s*\(Claude Code\)/, '')})` : ''}:`)
-    out(`    officemates claude                       this session only, no config changes`)
-    out(`    /plugin marketplace add ${MARKETPLACE_REPO}   inside Claude Code, then`)
-    out(`    /plugin install ${PLUGIN_NAME}@${PLUGIN_NAME}           (every session, recommended)`)
-    out(`    officemates setup claude                 or every session through your user settings`)
-  } else {
-    out(
-      '  Claude Code was not found. Install it from https://code.claude.com, then run `officemates claude`.',
+  const result = await withSetupLock(home, async () => {
+    const joined = await joinAndStart(
+      { ...request, policy: ALLOW_POLICIES[mode] },
+      { startDaemon: values['no-daemon'] !== true },
     )
-  }
-  if (codex)
-    out(`  Codex found${codexVersion ? ` (${codexVersion})` : ''}: officemates setup codex   (experimental)`)
-  out('  Always-on agent on a server:')
-  out('    officemates resident --name backend --cwd /srv/api --role "Owns the Orders API"')
-  if (!claude || !opts.offerSetup || readManifest(opts.home)) return
-  if (opts.yes) {
-    out('')
-    await setupClaude({ yes: true, allowTools: true })
-    return
-  }
-  if (isInteractive()) {
-    out('')
-    if (await confirm('Set up Claude Code for every session now (officemates setup claude)?')) {
-      out('')
-      await setupClaude({ yes: false, allowTools: true })
-    }
-  }
+    report(joined, mode, home)
+    claudeConnected = claude ? await connectClaudeRow(home, claude) : isConnected(claudeInstall(home))
+    return joined
+  })
+  if (result.status === 'pending') await awaitApproval(result, values['no-wait'] !== true)
+  else if (values['no-daemon'] !== true && (await linkRow('Connection', home)) !== 'connected')
+    row('', SEE_WHY)
+  out()
+  nextSteps(claudeConnected)
+  return 0
 }

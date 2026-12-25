@@ -1,0 +1,11 @@
+# The workflows name every action by commit, so that a moved tag cannot change what runs. This keeps those
+# commits up to date.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

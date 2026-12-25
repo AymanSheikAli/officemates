@@ -1,0 +1,467 @@
+/* The writing box with everything around it, and the card for a decision. */
+
+.composer {
+  position: relative;
+  flex: none;
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 0 24px 18px;
+
+  .narrow & {
+    padding: 0 10px 10px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  .write {
+    border: 1px solid var(--edge);
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: 0 2px 10px rgba(80, 55, 30, 0.07);
+
+    &:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+  }
+
+  .box {
+    display: flex;
+    gap: 4px;
+    align-items: flex-end;
+    padding: 6px 7px 7px 6px;
+  }
+
+  /* The text sits twice in the same place: once to give the box its height and to color the tags, once in
+     the field itself. Both have to break their lines the same way. */
+  .grow {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    max-height: 38vh;
+    overflow-y: auto;
+  }
+
+  textarea,
+  .behind {
+    grid-area: 1 / 1;
+    min-width: 0;
+    margin: 0;
+    padding: 7px 10px;
+    border: 0;
+    font: 15px / 1.5 var(--font);
+    letter-spacing: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+    white-space: pre-wrap;
+    word-break: normal;
+
+    /* Every line of its own direction, in both the same. */
+    unicode-bidi: plaintext;
+  }
+
+  textarea {
+    overflow: hidden;
+    outline: none;
+    background: transparent;
+    resize: none;
+
+    &::placeholder {
+      overflow: hidden;
+      color: var(--muted);
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .behind {
+    color: transparent;
+    pointer-events: none;
+
+    /* No padding and no bold here: it would move the text away from the field in front of it. */
+    .tag {
+      padding: 0;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+      color: transparent;
+      font-weight: inherit;
+    }
+  }
+
+  .tools {
+    display: flex;
+    gap: 2px;
+  }
+}
+
+@media (pointer: coarse) {
+  .composer :is(textarea, .behind) {
+    font-size: 16px;
+  }
+}
+
+.recipients {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 9px 14px 0 16px;
+  font-size: 13px;
+
+  .label {
+    color: var(--muted);
+  }
+}
+
+/* The computer of an agent that shares its name with another one. */
+.at {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.chip {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 13px;
+  background: var(--accent-soft);
+  font-weight: 600;
+
+  .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .avatar {
+    width: 18px;
+    height: 18px;
+    margin-left: -5px;
+  }
+
+  button {
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    margin-right: -6px;
+    border-radius: 50%;
+    color: var(--muted);
+
+    &:hover {
+      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      color: var(--ink);
+    }
+
+    .icon {
+      width: 12px;
+      height: 12px;
+    }
+  }
+
+  &.off {
+    background: var(--hover);
+  }
+}
+
+.replying {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 8px 0 16px;
+  color: var(--muted);
+
+  > .icon {
+    width: 16px;
+    height: 16px;
+  }
+
+  .quote {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+}
+
+.tag-menu {
+  position: absolute;
+  z-index: 10;
+  right: 24px;
+  bottom: calc(100% - 4px);
+  left: 24px;
+  max-height: min(320px, 46vh);
+  padding: 6px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: var(--shadow);
+
+  .narrow & {
+    right: 10px;
+    left: 10px;
+  }
+
+  .option {
+    --ring: var(--card);
+
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    min-height: 38px;
+    padding: 4px 10px;
+    border-radius: 9px;
+    font-size: 14px;
+    cursor: pointer;
+
+    &[aria-selected="true"] {
+      --ring: var(--hover);
+
+      background: var(--hover);
+    }
+  }
+
+  b {
+    flex: none;
+    font-weight: 600;
+  }
+
+  .hint {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.obstacle {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  margin-bottom: 8px;
+  padding: 9px 14px;
+  border-radius: var(--radius);
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  font-size: 14px;
+
+  > .icon {
+    margin-top: 2px;
+  }
+
+  > span {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    align-items: center;
+    min-width: 0;
+    min-height: 22px;
+  }
+
+  .hint {
+    color: inherit;
+  }
+
+  .avatar {
+    width: 18px;
+    height: 18px;
+    margin-left: -3px;
+  }
+}
+
+/* ---------- a decision ---------- */
+
+.pinned {
+  flex: none;
+  width: 100%;
+  max-width: 800px;
+  max-height: 60vh;
+  margin: 0 auto;
+  padding: 2px 24px 12px;
+  overflow-y: auto;
+
+  .narrow & {
+    padding: 2px 10px 8px;
+  }
+
+  .more {
+    padding: 0 4px 6px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+}
+
+.approval {
+  --ring: var(--card);
+
+  overflow: hidden;
+  border: 2px solid var(--amber);
+  border-radius: 16px;
+  background: var(--card);
+
+  > header {
+    display: flex;
+    gap: 9px;
+    align-items: center;
+    padding: 6px 14px;
+    background: var(--amber);
+    color: var(--on-amber);
+
+    h3 {
+      flex: 1;
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .left {
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+  }
+
+  &.elsewhere {
+    border-width: 1px;
+
+    > header {
+      background: var(--amber-soft);
+      color: var(--amber-text);
+    }
+  }
+
+  .body {
+    display: grid;
+    gap: 11px;
+    padding: 12px 16px 14px;
+  }
+
+  .who {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+
+    b {
+      font-weight: 650;
+    }
+  }
+
+  .why {
+    display: grid;
+    gap: 2px;
+    padding-left: 18px;
+    color: var(--muted);
+    font-size: 14px;
+    list-style: disc;
+
+    b {
+      color: var(--ink);
+      font-weight: 600;
+    }
+  }
+
+  .blocked {
+    color: var(--amber-text);
+    font-size: 14px;
+  }
+
+  .actions {
+    display: flex;
+    gap: 8px;
+
+    .btn {
+      min-width: 104px;
+    }
+  }
+}
+
+.fields {
+  display: grid;
+  gap: 8px;
+
+  .field {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 4px 10px;
+    align-items: baseline;
+
+    &.block {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .name {
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .missing {
+    grid-column: 1 / -1;
+    color: var(--amber-text);
+    font-size: 13px;
+
+    .icon {
+      width: 15px;
+      height: 15px;
+      margin-right: 5px;
+      vertical-align: -3px;
+    }
+  }
+}
+
+.exact {
+  max-height: 260px;
+  padding: 8px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--code);
+  counter-reset: line;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+
+  /* The text goes on below the edge. */
+  &.more {
+    box-shadow: inset 0 -16px 14px -14px var(--more);
+  }
+
+  .field:not(.block) & {
+    padding: 2px 8px;
+  }
+
+  mark {
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--amber);
+    color: var(--on-amber);
+    font-size: 11px;
+    font-weight: 700;
+  }
+
+  &.numbered .line {
+    display: block;
+    padding-left: 38px;
+    text-indent: -38px;
+
+    &::before {
+      display: inline-block;
+      width: 26px;
+      margin-right: 12px;
+      color: var(--muted);
+      content: counter(line);
+      counter-increment: line;
+      text-align: right;
+      text-indent: 0;
+      user-select: none;
+    }
+  }
+}

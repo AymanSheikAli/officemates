@@ -2,16 +2,27 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { OfficematesError } from '../shared/errors'
+import { hubExposure, insecureExposureMessage } from '../shared/hosts'
 import { DEFAULTS } from '../shared/limits'
 import { createLogger, type Logger } from '../shared/log'
 import { WS_PATHS } from '../shared/protocol'
 import { VERSION } from '../shared/version'
-import type { IssuedInvite } from './admin'
+import { type IssuedInvite, issueLoginLink, LOGIN_LINK_TTL_MS } from './admin'
 import { HubCore } from './core'
 import { HubDb } from './db'
 import { DeviceSockets } from './device-ws'
-import { clientIp, HOST_REFUSED, hostAllowlist, originAllowed, securityHeaders, sendJson } from './http'
+import {
+  clientIp,
+  dropUnfinishedRequest,
+  HOST_REFUSED,
+  hostAllowlist,
+  originAllowed,
+  securityHeaders,
+  sendJson,
+} from './http'
 import { initHub } from './identity'
+import { McpEndpoint } from './mcp-endpoint'
+import { socketCredentials } from './operator-auth'
 import { createRequestHandler } from './routes'
 import { defaultWebDir, StaticFiles } from './static'
 import { UiSockets } from './ui-ws'
@@ -24,11 +35,23 @@ export interface StartHubOptions {
   dataDir: string
   /** External URL (behind a proxy or TLS terminator). Used for Origin checks, HSTS and join commands. */
   publicUrl?: string
+  /**
+   * Allow plain http where other machines can read it: a non-loopback bind without an https public URL
+   * or a Tailscale address, and sign-ins over plain http from any address. Off by default.
+   */
+  insecure?: boolean
   name?: string
   demo?: boolean
   logger?: Logger
   /** Built UI directory; defaults to dist/web of this package. */
   webDir?: string
+}
+
+/** `<base>/login#t=<token>`: the token travels in the fragment so proxies never log it. */
+export interface LoginLink {
+  url: string
+  token: string
+  expiresAt: number
 }
 
 export interface HubHandle {
@@ -37,13 +60,18 @@ export interface HubHandle {
   port: number
   hubId: string
   hubPublicKey: string
-  /** Set only when this run created the admin token (first run). Print it once, never log it. */
-  adminToken?: string
+  /**
+   * A one-time sign-in link, set when this start found no live session and no unused link, as on the
+   * first start. Print it once, never log it.
+   */
+  loginLink?: LoginLink
+  /** The base of sign-in links: the public URL, or localhost when the hub listens there. */
+  loginBase: string
+  /** A new one-time sign-in link (60 minutes unless `ttlMs` says otherwise). */
+  createLoginLink(opts?: { ttlMs?: number }): LoginLink
   createInvite(opts?: { autoApprove?: boolean; ttlMs?: number }): IssuedInvite
   approveDevice(deviceId: string): void
   revokeDevice(deviceId: string): void
-  /** `<base>/login#t=<token>`: the token travels in the fragment so proxies never log it. */
-  operatorLoginUrl(token?: string): string
   close(): Promise<void>
   /** Internal hub state (HubCore), exposed for tests and the demo. */
   core: unknown
@@ -95,12 +123,17 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
   const host = opts.host ?? DEFAULTS.HUB_HOST
   const publicUrl = opts.publicUrl ? new URL(opts.publicUrl).toString().replace(/\/+$/, '') : undefined
   const publicOrigin = publicUrl ? new URL(publicUrl).origin.toLowerCase() : undefined
+  const exposure = hubExposure(host, publicUrl)
+  if (!exposure.ok) {
+    if (!opts.insecure) throw new OfficematesError('forbidden', insecureExposureMessage(exposure.reason))
+    log.warn('plain http exposure allowed by --insecure', { reason: exposure.reason })
+  }
   const db = HubDb.open(opts.dataDir, { create: true })
   let server: Server | undefined
   let uiSockets: UiSockets | undefined
   try {
     const now = Date.now()
-    const { identity, adminToken } = initHub(db, opts.name === undefined ? { now } : { name: opts.name, now })
+    const { identity, loginLink } = initHub(db, opts.name === undefined ? { now } : { name: opts.name, now })
     // Nobody is connected yet, whatever the last run left behind.
     db.setAllAgentsOffline(now)
     const core = new HubCore({
@@ -110,16 +143,28 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
       version: VERSION,
       demo: opts.demo ?? false,
     })
+    core.links.sync()
+    const mcp = new McpEndpoint(core, {
+      ...(publicOrigin !== undefined ? { publicOrigin } : {}),
+      ...(opts.insecure ? { insecure: true } : {}),
+    })
     const statics = new StaticFiles(opts.webDir ?? defaultWebDir())
     const deviceSockets = new DeviceSockets(core)
     const uiClients = new UiSockets(core)
     uiSockets = uiClients
     const upgradeHeaders = securityHeaders(publicOrigin?.startsWith('https:') ?? false)
 
-    const handler = createRequestHandler({ core, statics, ...(publicUrl ? { publicUrl } : {}) })
+    const handler = createRequestHandler({
+      core,
+      statics,
+      mcp,
+      ...(publicUrl ? { publicUrl } : {}),
+      ...(opts.insecure ? { insecure: true } : {}),
+    })
     const hostOk = hostAllowlist(host, publicUrl)
     server = createServer((req, res) => {
-      if (hostOk && !hostOk(req.headers.host)) {
+      dropUnfinishedRequest(req, res)
+      if (!hostOk(req.headers.host)) {
         sendJson(res, 403, { error: { code: 'forbidden', message: HOST_REFUSED } }, upgradeHeaders)
         return
       }
@@ -131,8 +176,7 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
       // Before anything else: an oversized or broken handshake must not surface as an unhandled error.
       socket.on('error', () => socket.destroy())
       try {
-        if (hostOk && !hostOk(req.headers.host))
-          return rejectUpgrade(socket, 403, 'Forbidden', upgradeHeaders)
+        if (!hostOk(req.headers.host)) return rejectUpgrade(socket, 403, 'Forbidden', upgradeHeaders)
         const path = new URL(req.url ?? '/', 'http://hub.invalid').pathname
         if (path === WS_PATHS.device) {
           // Machines are not browsers. A web page must not open device sockets: each one would hold an
@@ -150,10 +194,14 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
           return
         }
         if (path === WS_PATHS.ui) {
-          // Cross-site WebSocket hijacking guard: Origin first, then the session cookie.
+          // Cross-site WebSocket hijacking guard: Origin first, then the session.
           if (!originAllowed(req, publicOrigin))
             return rejectUpgrade(socket, 403, 'Forbidden', upgradeHeaders)
-          const session = core.auth.session(req.headers.cookie)
+          // The address is recorded on the session: audit rows for this socket's frames name it.
+          const session = core.auth.session(socketCredentials(req.headers), {
+            ip: clientIp(req, publicOrigin !== undefined),
+            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+          })
           if (!session) return rejectUpgrade(socket, 401, 'Unauthorized', upgradeHeaders)
           uiClients.handleUpgrade(req, socket, head, session.idHash)
           return
@@ -192,6 +240,7 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
         core.closed = true
         uiClients.closeAll()
         deviceSockets.closeAll()
+        await mcp.close()
         await new Promise<void>((resolve) => {
           httpServer.close(() => resolve())
           httpServer.closeAllConnections()
@@ -202,11 +251,19 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
       return closing
     }
 
+    const toLink = (l: { token: string; expiresAt: number }): LoginLink => ({
+      url: `${loginBase}/login#t=${encodeURIComponent(l.token)}`,
+      token: l.token,
+      expiresAt: l.expiresAt,
+    })
     const handle: HubHandle = {
       url,
       port,
       hubId: identity.id,
       hubPublicKey: identity.publicKey,
+      loginBase,
+      createLoginLink: (o = {}) =>
+        toLink(issueLoginLink(db, { ttlMs: o.ttlMs ?? LOGIN_LINK_TTL_MS, actor: 'cli', now: core.now() })),
       createInvite: (o = {}) => core.directory.createInvite(o, 'cli'),
       approveDevice: (deviceId) => {
         core.directory.approve(deviceId, 'cli')
@@ -214,14 +271,10 @@ export async function startHub(opts: StartHubOptions): Promise<HubHandle> {
       revokeDevice: (deviceId) => {
         core.directory.revoke(deviceId, 'cli')
       },
-      operatorLoginUrl: (token) => {
-        const t = token ?? adminToken
-        return t ? `${loginBase}/login#t=${encodeURIComponent(t)}` : `${loginBase}/login`
-      },
       close,
       core,
     }
-    if (adminToken) handle.adminToken = adminToken
+    if (loginLink) handle.loginLink = toLink(loginLink)
     return handle
   } catch (e) {
     uiSockets?.closeAll()

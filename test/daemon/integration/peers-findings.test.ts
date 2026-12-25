@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { ENVELOPE_MAX_AGE_MS } from '../../../src/daemon/seen-ids'
 import type { HubCore } from '../../../src/hub/core'
 import {
   deviceIdFor,
@@ -161,14 +162,12 @@ describe('finding: agent identity is pinned to its machine; old and replayed mes
     expect(item?.fromNote).toMatch(/first seen/)
   })
 
-  it('refuses a genuine but old envelope (older than the retention window)', async () => {
+  it('refuses a genuine envelope that is older than anything the hub still delivers', async () => {
     const env = signed(
       macKey,
       { kind: 'agent', agentId: fe.agentId, deviceId: mac.handle.deviceId },
       'old news',
-      {
-        ts: Date.now() - 8 * 24 * 60 * 60_000,
-      },
+      { ts: Date.now() - ENVELOPE_MAX_AGE_MS - 60_000 },
     )
     inject({ t: 'msg.deliver', envelope: env, ui: { fromLabel: 'frontend@mac' } })
     await sleep(100)

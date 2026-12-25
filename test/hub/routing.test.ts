@@ -259,7 +259,7 @@ describe('rate limit and pause', () => {
     expect(e.details?.retryAfterMs).toBeGreaterThan(0)
   })
 
-  it('holds agent messages while paused, still delivers the operator, and flushes on resume', async () => {
+  it('holds every message while paused, the operator’s too, and flushes on resume', async () => {
     const { a, b, fe, be } = await office()
     hub.core.policy.setPaused(true, Date.now())
     await b.frames.wait((f) => f.t === 'control' && f.action === 'pause')
@@ -267,20 +267,26 @@ describe('rate limit and pause', () => {
     const held: SendOk = await a.say(fe.agentId, to(be), 'held back')
     expect(held).toEqual({ deliveredTo: 0, queued: 1 })
 
-    hub.core.messaging.operatorSay(to(be), 'operator still gets through', Date.now())
-    const op = await b.waitDeliver((f) => f.envelope.from.kind === 'operator')
-    expect(op.ui.fromLabel).toBe('operator')
-    expect(verifyObject(hub.handle.hubPublicKey, op.envelope)).toBe(true)
+    // a stolen operator session must not steer agents through a pause.
+    hub.core.messaging.operatorSay(to(be), 'operator waits too', Date.now())
+    await new Promise((r) => setTimeout(r, 100))
+    expect(b.delivered().some((f) => f.envelope.from.kind === 'operator')).toBe(false)
     expect(b.delivered().some((f) => f.envelope.text === 'held back')).toBe(false)
+    // Nor do they count as stalled while the pause holds them on purpose.
+    expect(hub.core.db.markStalledDeliveries(Date.now() + 60 * 60_000, Date.now(), true)).toEqual([])
 
-    // A machine reconnecting during the pause does not get the held message either.
+    // A machine reconnecting during the pause does not get the held messages either.
     await b.disconnect()
     await b.connect()
     expect(b.delivered().some((f) => f.envelope.text === 'held back')).toBe(false)
+    expect(b.delivered().some((f) => f.envelope.from.kind === 'operator')).toBe(false)
 
     hub.core.policy.setPaused(false, Date.now())
     await b.frames.wait((f) => f.t === 'control' && f.action === 'resume')
     await b.waitDeliver((f) => f.envelope.text === 'held back')
+    const op = await b.waitDeliver((f) => f.envelope.from.kind === 'operator')
+    expect(op.ui.fromLabel).toBe('operator')
+    expect(verifyObject(hub.handle.hubPublicKey, op.envelope)).toBe(true)
     const actions = hub.core.db.listAudit(50).map((r) => r.action)
     expect(actions).toEqual(expect.arrayContaining(['hub.pause', 'hub.resume']))
   })

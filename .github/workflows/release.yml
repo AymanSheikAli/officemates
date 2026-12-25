@@ -1,0 +1,84 @@
+name: Release
+
+# Builds the package for a version tag and attaches it to the release as officemates.tgz. The install command
+# (src/shared/install.ts) points at that file in the release marked as latest.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  package:
+    name: Build and test the package
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag matches the version in package.json
+        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:plugin
+      # Claude Code installs the plugin straight from git, so the committed bundle has to be this version.
+      - name: The committed plugin is up to date
+        run: git diff --exit-code --stat -- plugin .claude-plugin
+      - run: node scripts/package.mjs release
+      - run: node scripts/smoke-package.mjs release/officemates.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: release/
+          if-no-files-found: error
+
+  # The only job that may write to the repository runs nothing that came from a dependency.
+  publish:
+    name: Attach it to the release
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # One at a time: which version is the newest depends on the releases that are already there.
+    concurrency: publish-release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+      - run: sha256sum -c officemates.tgz.sha256
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          files="officemates.tgz officemates.tgz.sha256"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # A release somebody wrote by hand gets its files. Files that are there already stay: people have
+            # installed them, so this fails, and a changed package needs a new version.
+            gh release upload "$TAG" $files
+            exit
+          fi
+          # Everybody installs the release marked as latest. That is the highest version, not the newest
+          # tag: a fix for an older version must not take its place, and neither must v1.2.0-beta.1.
+          released=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')
+          highest=$(printf '%s\n' $released "$TAG" | sort -V | tail -n 1)
+          case "$TAG" in
+            *-*) mark=--prerelease ;;
+            "$highest") mark=--latest ;;
+            *) mark=--latest=false ;;
+          esac
+          gh release create "$TAG" $files --verify-tag --generate-notes --title "$TAG" "$mark"

@@ -17,6 +17,7 @@ export interface DebugHandle {
   /** Operator frames sent by the fixture transport. */
   sent(): unknown[]
   frameMs(): number
+  /** The page has its data and, where it shows the office, has drawn it. */
   ready(): boolean
   /** Floor plan summary (pods, rooms, size) for layout tests. */
   layout(): { pods: string[]; rooms: number; W: number; D: number; meetingsInRooms: number }
@@ -33,15 +34,16 @@ export function installDebugHooks(ctl: Controller): void {
   window.__officemates = {
     mode: ctl.transport.mode,
     setTime(t) {
-      const clock = ctl.clock
+      const { clock } = ctl
       if (!(clock instanceof SimClock)) return
       if (t < clock.now()) throw new Error('the fixture clock only moves forward; reload with ?t= to go back')
       clock.set(t)
+      ctl.simulation?.pump(t)
       ctl.renderer?.renderAt(t)
     },
     now: () => ctl.clock.now(),
     pause(paused) {
-      ctl.clock.paused = paused
+      if (ctl.clock instanceof SimClock) ctl.clock.paused = paused
     },
     agentAt(name) {
       const id = idOf(name)
@@ -52,9 +54,12 @@ export function installDebugHooks(ctl: Controller): void {
       const c = id ? ctl.renderer?.frame?.byId.get(id) : undefined
       return c ? { x: c.pose.x, y: c.pose.y, act: c.act, walking: c.pose.walking } : null
     },
-    sent: () => (ctl.feed ? [...ctl.feed.sent] : []),
+    sent: () => [...(ctl.simulation?.sent ?? [])],
     frameMs: () => ctl.renderer?.frameMs ?? 0,
-    ready: () => ctl.store.get().ready && !!ctl.renderer,
+    ready: () => {
+      if (!ctl.store.get().ready || !document.querySelector('main')) return false
+      return !document.querySelector('.scene') || (ctl.renderer?.frame ?? null) !== null
+    },
     layout: () => {
       const L = ctl.scene.layout
       return {

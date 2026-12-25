@@ -1,34 +1,37 @@
-import { execFile } from 'node:child_process'
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { canonicalJson } from '../shared/canonical'
+import { join } from 'node:path'
 import { writeJsonAtomic } from '../shared/config'
 import { homePaths } from '../shared/paths'
+import { ALLOW_RULE, buildClaudeHooks, DENY_HOOK_RULE, type HookGroup, MCP_SERVER_NAME } from './claude-hooks'
 import {
-  ALLOW_RULE,
-  buildClaudeHooks,
-  DENY_HOOK_RULE,
-  type HookGroup,
-  isOfficematesHandler,
-  MCP_SERVER_NAME,
-} from './claude-hooks'
+  REMOVE_COMMAND,
+  type RunClaude,
+  registerServer,
+  type ServerOwner,
+  serverOwner,
+  unregisterServer,
+} from './claude-mcp'
+import {
+  type Added,
+  backUp,
+  CONTAINERS,
+  hasHooks,
+  isOurGroup,
+  isRecord,
+  missingContainers,
+  readSettings,
+  removeFile,
+  same,
+  stripOurs,
+  writeFileAtomic,
+} from './claude-settings'
 import type { InstallPlan } from './self'
-import { CliError } from './ui'
 
 // `officemates setup claude` / `uninstall claude`: the opt-in global install. Hooks and permission rules
 // go into the user's Claude Code settings.json (backed up first, written atomically), the MCP server is
 // registered with `claude mcp add --scope user`, and a manifest records exactly what was added so the
-// uninstall removes that and nothing else.
+// uninstall removes that and nothing else. Callers hold the setup lock (setup-lock.ts).
 
 export const MANIFEST_VERSION = 1
 
@@ -71,52 +74,6 @@ export function readManifest(home: string): ClaudeManifest | undefined {
   }
 }
 
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v)
-/** Deep equality that ignores key order (settings files get reformatted by hand and by tools). */
-function same(a: unknown, b: unknown): boolean {
-  try {
-    return canonicalJson(a ?? null) === canonicalJson(b ?? null)
-  } catch {
-    return JSON.stringify(a) === JSON.stringify(b)
-  }
-}
-
-function readSettings(path: string): { text?: string; json: Record<string, unknown> } {
-  if (!existsSync(path)) return { json: {} }
-  const text = readFileSync(path, 'utf8')
-  if (!text.trim()) return { text, json: {} }
-  let json: unknown
-  try {
-    json = JSON.parse(text)
-  } catch (e) {
-    throw new CliError(
-      `${path} is not valid JSON (${e instanceof Error ? e.message : String(e)}); fix it before running setup`,
-    )
-  }
-  if (!isRecord(json))
-    throw new CliError(`${path} does not contain a JSON object; fix it before running setup`)
-  return { text, json }
-}
-
-/** Writes through a temp file + rename, keeping the original file mode. */
-export function writeFileAtomic(path: string, text: string, fallbackMode = 0o644): void {
-  let mode = fallbackMode
-  try {
-    mode = statSync(path).mode & 0o777
-  } catch {}
-  mkdirSync(dirname(path), { recursive: true })
-  const tmp = `${path}.officemates-tmp-${process.pid}`
-  writeFileSync(tmp, text, { mode })
-  chmodSync(tmp, mode)
-  renameSync(tmp, path)
-}
-
-export function backupTimestamp(d = new Date()): string {
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
-}
-
 export interface ClaudeSetupPlan {
   settingsPath: string
   settingsExists: boolean
@@ -126,6 +83,8 @@ export interface ClaudeSetupPlan {
   mcp: { command: string; args: string[]; env: Record<string, string> }
   /** `claude mcp add` arguments (after the claude binary). */
   mcpAddArgs: string[]
+  /** Who has registered an MCP server under our name. */
+  server: ServerOwner
   previous?: ClaudeManifest
 }
 
@@ -141,6 +100,7 @@ export function planClaudeSetup(opts: {
   const mcpEnv: Record<string, string> = env.OFFICEMATES_HOME ? { OFFICEMATES_HOME: opts.home } : {}
   const envArgs = Object.entries(mcpEnv).flatMap(([k, v]) => ['-e', `${k}=${v}`])
   const previous = readManifest(opts.home)
+  const known = previous ? [previous.mcp, opts.plan.mcp] : [opts.plan.mcp]
   return {
     settingsPath,
     settingsExists: existsSync(settingsPath),
@@ -159,6 +119,7 @@ export function planClaudeSetup(opts: {
       opts.plan.mcp.command,
       ...opts.plan.mcp.args,
     ],
+    server: serverOwner(env, previous?.mcp.registered === true, known),
     ...(previous ? { previous } : {}),
   }
 }
@@ -176,8 +137,8 @@ export function describeClaudeSetup(
       ? `  1. Back up ${display(p.settingsPath)} (a copy named settings.json.officemates-backup-<time>).`
       : `  1. Create ${display(p.settingsPath)} (it does not exist yet).`,
     `  2. Add Officemates hooks to it for ${events.length} events (${events.join(', ')}).`,
-    "     They report what your sessions do to the office, deliver colleagues' messages and ask before",
-    '     risky actions a colleague triggered. A background listener wakes idle sessions for new messages.',
+    '     They tell the office what your sessions do, deliver messages, and ask before risky steps that',
+    '     a message leads to. A background listener wakes idle sessions for new messages.',
   ]
   let n = 3
   if (p.allow.length > 0) {
@@ -196,30 +157,6 @@ export function describeClaudeSetup(
   return lines.join('\n')
 }
 
-export type RunClaude = (args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>
-
-export function runClaudeWith(bin: string, env: NodeJS.ProcessEnv = process.env): RunClaude {
-  return (args) =>
-    new Promise((resolve) => {
-      execFile(bin, args, { env, timeout: 60_000, encoding: 'utf8' }, (error, stdout, stderr) => {
-        const code = error ? (typeof error.code === 'number' ? error.code : 1) : 0
-        resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '' })
-      })
-    })
-}
-
-const CONTAINERS = ['hooks', 'permissions', 'permissions.allow', 'permissions.deny'] as const
-
-/** Which of CONTAINERS `json` lacks: the ones a setup on top of it creates. */
-function missingContainers(json: Record<string, unknown>): string[] {
-  const perms = isRecord(json.permissions) ? json.permissions : undefined
-  return CONTAINERS.filter((c) => {
-    if (c === 'hooks') return !isRecord(json.hooks)
-    if (c === 'permissions') return !perms
-    return !Array.isArray(perms?.[c === 'permissions.allow' ? 'allow' : 'deny'])
-  })
-}
-
 /**
  * Containers a manifest's setup created. Older manifests did not record them: they are the ones the
  * original text lacked (all of them when there was no settings file).
@@ -235,66 +172,31 @@ function createdContainersOf(m: ClaudeManifest): string[] | undefined {
   }
 }
 
-/**
- * Removes the given groups (or, without a manifest, every Officemates handler) from settings JSON. Emptied
- * containers go only when the setup created them (`created`; without that record, all emptied ones go).
- */
-function stripOurs(
-  json: Record<string, unknown>,
-  groups: Record<string, HookGroup[]> | undefined,
-  rules: { allow: string[]; deny: string[] },
-  createdEvents: string[],
-  created?: readonly string[],
-): Record<string, unknown> {
-  const removable = (c: string) => created === undefined || created.includes(c)
-  const out = structuredClone(json)
-  if (isRecord(out.hooks)) {
-    const hooks = out.hooks
-    for (const [event, list] of Object.entries(hooks)) {
-      if (!Array.isArray(list)) continue
-      const ours = groups?.[event] ?? []
-      const kept = list.filter((g) => {
-        if (ours.some((o) => same(o, g))) return false
-        if (!groups && isRecord(g) && Array.isArray(g.hooks) && g.hooks.length > 0) {
-          return !g.hooks.every((h) => isOfficematesHandler(h))
-        }
-        return true
-      })
-      if (kept.length === 0 && (createdEvents.includes(event) || !groups)) delete hooks[event]
-      else hooks[event] = kept
-    }
-    if (Object.keys(hooks).length === 0 && removable('hooks')) delete out.hooks
+/** What the setup of a manifest added. */
+function addedBy(m: ClaudeManifest): Added {
+  const createdContainers = createdContainersOf(m)
+  return {
+    isOurs: (event, group) => (m.hooks[event] ?? []).some((ours) => same(ours, group)),
+    rules: { allow: m.allow, deny: m.deny },
+    createdEvents: m.createdEvents,
+    ...(createdContainers ? { createdContainers } : {}),
   }
-  if (isRecord(out.permissions)) {
-    const perms = out.permissions
-    for (const key of ['allow', 'deny'] as const) {
-      if (!Array.isArray(perms[key])) continue
-      const list = (perms[key] as unknown[]).filter((r) => !rules[key].includes(r as string))
-      if (list.length === 0 && removable(`permissions.${key}`)) delete perms[key]
-      else perms[key] = list
-    }
-    if (Object.keys(perms).length === 0 && removable('permissions')) delete out.permissions
-  }
-  return out
+}
+
+/** Without a manifest: what our setups add, wherever they were started from. */
+const ADDED_UNRECORDED: Added = {
+  isOurs: (_event, group) => isOurGroup(group),
+  rules: { allow: [ALLOW_RULE], deny: [DENY_HOOK_RULE] },
 }
 
 /** What a manifest-less (forced) uninstall would remove, for the user to confirm. */
-function describeMarkerCleanup(settingsPath: string): string[] {
+function describeMarkerCleanup(settingsPath: string, env: NodeJS.ProcessEnv): string[] {
   const out: string[] = []
   try {
     const { json } = readSettings(settingsPath)
-    if (isRecord(json.hooks)) {
-      for (const [event, list] of Object.entries(json.hooks)) {
-        if (!Array.isArray(list)) continue
-        const n = list.filter(
-          (g) =>
-            isRecord(g) &&
-            Array.isArray(g.hooks) &&
-            g.hooks.length > 0 &&
-            g.hooks.every((h) => isOfficematesHandler(h)),
-        ).length
-        if (n > 0) out.push(`${n} Officemates hook group(s) on ${event} in ${settingsPath}`)
-      }
+    for (const [event, list] of Object.entries(isRecord(json.hooks) ? json.hooks : {})) {
+      const n = Array.isArray(list) ? list.filter(isOurGroup).length : 0
+      if (n > 0) out.push(`${n} Officemates hook group(s) on ${event} in ${settingsPath}`)
     }
     if (isRecord(json.permissions)) {
       for (const [key, rule] of [
@@ -307,10 +209,73 @@ function describeMarkerCleanup(settingsPath: string): string[] {
       }
     }
   } catch {}
-  out.push(
-    `the user-scope MCP server named ${MCP_SERVER_NAME} (claude mcp remove --scope user ${MCP_SERVER_NAME})`,
-  )
+  if (serverOwner(env, false, []) !== 'none')
+    out.push(`the user-scope MCP server named ${MCP_SERVER_NAME} (${REMOVE_COMMAND})`)
   return out
+}
+
+/** Whether an earlier setup is still in place and starts the same programs as this plan would. */
+export function isSetupCurrent(p: ClaudeSetupPlan): boolean {
+  if (!isRegistered(p)) return false
+  try {
+    return hasHooks(readSettings(p.settingsPath).json, p.hooks)
+  } catch {
+    return false
+  }
+}
+
+/** Whether the server is registered and recorded, with the command of this plan. */
+function isRegistered(p: ClaudeSetupPlan): boolean {
+  const mcp = p.previous?.mcp
+  if (p.server !== 'ours' || !mcp?.registered) return false
+  return mcp.command === p.mcp.command && same(mcp.args, p.mcp.args)
+}
+
+/**
+ * The settings without what an earlier setup added. Its record can be lost (somebody deleted
+ * ~/.officemates, or stopped a setup half way); what looks like ours is not the user's own then either.
+ */
+function withoutEarlierSetup(json: Record<string, unknown>, p: ClaudeSetupPlan): Record<string, unknown> {
+  if (p.previous) return stripOurs(json, addedBy(p.previous))
+  const planned: Record<string, unknown[]> = p.hooks
+  return stripOurs(json, {
+    ...ADDED_UNRECORDED,
+    isOurs: (event, group) => isOurGroup(group) || (planned[event] ?? []).some((ours) => same(ours, group)),
+  })
+}
+
+const union = (a: string[] = [], b: string[] = []): string[] => [...new Set([...a, ...b])]
+
+interface Addition {
+  settings: Record<string, unknown>
+  /** What had to be added or created for it, for the manifest. */
+  added: Pick<ClaudeManifest, 'createdEvents' | 'createdContainers' | 'allow' | 'deny'>
+}
+
+/** The settings with our hooks and rules on top of what the user has. */
+function withOurs(base: Record<string, unknown>, p: ClaudeSetupPlan): Addition {
+  const settings = structuredClone(base)
+  const createdEvents: string[] = []
+  const hooks: Record<string, unknown> = isRecord(settings.hooks) ? settings.hooks : {}
+  for (const [event, groups] of Object.entries(p.hooks)) {
+    const list: unknown[] = Array.isArray(hooks[event]) ? hooks[event] : []
+    if (hooks[event] !== list) createdEvents.push(event)
+    list.push(...groups.filter((g) => !list.some((x) => same(x, g))))
+    hooks[event] = list
+  }
+  settings.hooks = hooks
+  const perms: Record<string, unknown> = isRecord(settings.permissions) ? settings.permissions : {}
+  const rules = { allow: [] as string[], deny: [] as string[] }
+  for (const key of ['allow', 'deny'] as const) {
+    const list: unknown[] = Array.isArray(perms[key]) ? perms[key] : []
+    rules[key] = p[key].filter((rule) => !list.includes(rule))
+    list.push(...rules[key])
+    if (list.length > 0) perms[key] = list
+  }
+  settings.permissions = perms
+  const stillMissing = missingContainers(settings)
+  const createdContainers = missingContainers(base).filter((c) => !stillMissing.includes(c))
+  return { settings, added: { createdEvents, createdContainers, ...rules } }
 }
 
 export interface SetupResult {
@@ -328,96 +293,50 @@ export async function applyClaudeSetup(
   const { text, json } = readSettings(p.settingsPath)
   const prev = p.previous
   // Re-running setup replaces what the previous run added (paths may have moved after an upgrade).
-  const base = prev ? stripOurs(json, prev.hooks, prev, prev.createdEvents, createdContainersOf(prev)) : json
-  const createdEvents = prev ? [...prev.createdEvents] : []
-  const missingBefore = missingContainers(base)
-  const next = structuredClone(base)
-  const hooks: Record<string, unknown> = isRecord(next.hooks) ? next.hooks : {}
-  for (const [event, groups] of Object.entries(p.hooks)) {
-    if (!Array.isArray(hooks[event])) {
-      hooks[event] = []
-      if (!createdEvents.includes(event)) createdEvents.push(event)
-    }
-    const list = hooks[event] as unknown[]
-    for (const g of groups) if (!list.some((x) => same(x, g))) list.push(g)
+  const base = withoutEarlierSetup(json, p)
+  const { settings, added } = withOurs(base, p)
+  if (prev) {
+    // Something the user put into a list we created keeps it alive; it still goes once it is empty.
+    added.createdEvents = union(prev.createdEvents, added.createdEvents)
+    added.createdContainers = union(createdContainersOf(prev), added.createdContainers)
   }
-  next.hooks = hooks
-  const perms: Record<string, unknown> = isRecord(next.permissions) ? next.permissions : {}
-  const addedRules = { allow: [] as string[], deny: [] as string[] }
-  for (const key of ['allow', 'deny'] as const) {
-    const list: unknown[] = Array.isArray(perms[key]) ? (perms[key] as unknown[]) : []
-    for (const rule of p[key]) {
-      if (!list.includes(rule)) {
-        list.push(rule)
-        addedRules[key].push(rule)
-      } else if (prev?.[key].includes(rule)) {
-        addedRules[key].push(rule)
-      }
-    }
-    if (list.length > 0) perms[key] = list
+  const updated = !same(settings, json)
+  const before: Pick<ClaudeManifest, 'createdSettings' | 'originalText' | 'backupPath'> = prev ?? {
+    createdSettings: text === undefined,
+    ...(text === undefined
+      ? {}
+      : { originalText: same(base, json) ? text : `${JSON.stringify(base, null, 2)}\n` }),
+    ...(text !== undefined && updated ? { backupPath: backUp(p.settingsPath, text) } : {}),
   }
-  next.permissions = perms
-  const missingAfter = missingContainers(next)
-  const createdContainers = missingBefore.filter((c) => !missingAfter.includes(c))
-
-  const unchanged = same(next, json)
-  let backupPath = prev?.backupPath
-  if (!unchanged) {
-    if (text !== undefined && !prev) {
-      backupPath = `${p.settingsPath}.officemates-backup-${backupTimestamp()}`
-      writeFileSync(backupPath, text, { mode: 0o600, flag: 'wx' })
+  const record = (registered: boolean) => {
+    const manifest: ClaudeManifest = {
+      version: MANIFEST_VERSION,
+      installedAt: prev?.installedAt ?? Date.now(),
+      settingsPath: p.settingsPath,
+      createdSettings: before.createdSettings,
+      ...(before.originalText !== undefined ? { originalText: before.originalText } : {}),
+      ...(before.backupPath ? { backupPath: before.backupPath } : {}),
+      hooks: p.hooks,
+      ...added,
+      mcp: { registered, scope: 'user', ...p.mcp },
     }
-    writeFileAtomic(p.settingsPath, `${JSON.stringify(next, null, 2)}\n`)
+    writeJsonAtomic(manifestPath(home), manifest)
   }
 
-  let mcpRegistered = prev?.mcp.registered ?? false
+  if (updated) writeFileAtomic(p.settingsPath, `${JSON.stringify(settings, null, 2)}\n`)
+  const keepsServer = isRegistered(p)
+  // Recorded before Claude Code runs, which takes a moment: stopped there, this can still be undone.
+  record(keepsServer)
   let mcpNote: string | undefined
-  const sameMcp = prev && same(prev.mcp.args, p.mcp.args) && prev.mcp.command === p.mcp.command
-  if (!(prev?.mcp.registered && sameMcp)) {
-    if (prev?.mcp.registered) await runClaude(['mcp', 'remove', '--scope', 'user', MCP_SERVER_NAME])
-    const res = await runClaude(p.mcpAddArgs)
-    if (res.code === 0) mcpRegistered = true
-    else {
-      mcpRegistered = false
-      const why = (res.stderr || res.stdout).trim().split('\n')[0] ?? ''
-      mcpNote = /already exists/i.test(why)
-        ? 'An MCP server named officemates already exists in your user config; it was left as it is.'
-        : `claude mcp add failed: ${why || `exit code ${res.code}`}`
-    }
+  if (!keepsServer) {
+    mcpNote = await registerServer(p.mcpAddArgs, p.server === 'ours', runClaude)
+    if (!mcpNote) record(true)
   }
-
-  const manifest: ClaudeManifest = {
-    version: 1,
-    installedAt: prev?.installedAt ?? Date.now(),
-    settingsPath: p.settingsPath,
-    createdSettings: prev ? prev.createdSettings : text === undefined,
-    ...(prev
-      ? prev.originalText !== undefined
-        ? { originalText: prev.originalText }
-        : {}
-      : text !== undefined
-        ? { originalText: text }
-        : {}),
-    ...(backupPath ? { backupPath } : {}),
-    hooks: p.hooks,
-    createdEvents,
-    createdContainers,
-    allow: addedRules.allow,
-    deny: addedRules.deny,
-    mcp: {
-      registered: mcpRegistered,
-      scope: 'user',
-      command: p.mcp.command,
-      args: p.mcp.args,
-      env: p.mcp.env,
-    },
-  }
-  writeJsonAtomic(manifestPath(home), manifest)
   return {
-    ...(backupPath ? { backupPath } : {}),
-    mcpRegistered,
+    ...(before.backupPath ? { backupPath: before.backupPath } : {}),
+    mcpRegistered: !mcpNote,
     ...(mcpNote ? { mcpNote } : {}),
-    updated: !unchanged,
+    updated,
   }
 }
 
@@ -450,22 +369,12 @@ export async function uninstallClaude(
   }
   if (!manifest && !opts.force) {
     // Without a record of what setup added, anything we would remove might be the user's own setup.
-    result.needsForce = true
-    result.wouldRemove = describeMarkerCleanup(settingsPath)
-    return result
+    const wouldRemove = describeMarkerCleanup(settingsPath, env)
+    return wouldRemove.length > 0 ? { ...result, needsForce: true, wouldRemove } : result
   }
   if (existsSync(settingsPath)) {
     const { json } = readSettings(settingsPath)
-    const rules = manifest
-      ? { allow: manifest.allow, deny: manifest.deny }
-      : { allow: [ALLOW_RULE], deny: [DENY_HOOK_RULE] }
-    const cleaned = stripOurs(
-      json,
-      manifest?.hooks,
-      rules,
-      manifest?.createdEvents ?? [],
-      manifest ? createdContainersOf(manifest) : undefined,
-    )
+    const cleaned = stripOurs(json, manifest ? addedBy(manifest) : ADDED_UNRECORDED)
     let original: unknown
     try {
       original = manifest?.originalText !== undefined ? JSON.parse(manifest.originalText || '{}') : undefined
@@ -476,23 +385,20 @@ export async function uninstallClaude(
         writeFileAtomic(settingsPath, manifest.originalText)
         result.restoredOriginal = true
       } else if (manifest?.createdSettings && Object.keys(cleaned).length === 0) {
-        rmSync(settingsPath, { force: true })
+        removeFile(settingsPath)
         result.removedFile = true
       } else {
         writeFileAtomic(settingsPath, `${JSON.stringify(cleaned, null, 2)}\n`)
       }
     }
   }
-  const shouldRemoveMcp = manifest ? manifest.mcp.registered : true
+  const shouldRemoveMcp = !manifest || serverOwner(env, manifest.mcp.registered, [manifest.mcp]) === 'ours'
   if (shouldRemoveMcp && runClaude) {
-    const res = await runClaude(['mcp', 'remove', '--scope', 'user', MCP_SERVER_NAME])
-    if (res.code === 0) result.mcpRemoved = true
-    else if (manifest) {
-      const why = (res.stderr || res.stdout).trim().split('\n')[0] ?? ''
-      result.mcpNote = `claude mcp remove failed: ${why || `exit code ${res.code}`}`
-    }
+    const failure = await unregisterServer(runClaude)
+    if (!failure) result.mcpRemoved = true
+    else if (manifest) result.mcpNote = failure
   } else if (shouldRemoveMcp && manifest) {
-    result.mcpNote = `Claude Code was not found; remove the server yourself: claude mcp remove --scope user ${MCP_SERVER_NAME}`
+    result.mcpNote = `Claude Code was not found; remove the server yourself: ${REMOVE_COMMAND}`
   }
   rmSync(manifestPath(home), { force: true })
   return result

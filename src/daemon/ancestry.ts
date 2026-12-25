@@ -244,6 +244,32 @@ export function findRuntime(pid: number, source: ProcessSource, maxDepth = 8): R
   return undefined
 }
 
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'fish'])
+const PACKAGE_RUNNER = /(?:^|\/)(?:npx|npm|pnpm|yarn|bunx)(?:-cli)?(?:\.c?js)?(?=\s|$)/
+
+/** A process that only launched the one below it: a shell, npx, or npm, which `ps` shows as "npm exec". */
+function isWrapper(args: string): boolean {
+  if (SHELLS.has(firstToken(args).replace(/^-/, ''))) return true
+  return PACKAGE_RUNNER.test(args.trim().split(/\s+/).slice(0, 2).join(' '))
+}
+
+/**
+ * The agent runtime that started an MCP server through a wrapper. Hooks name the runtime itself, so a server
+ * known only by its wrapper would never be matched with the idle listener of its session. Undefined when
+ * `pid` is no wrapper: whatever else is further up does not belong to this server.
+ */
+export function runtimeBehindWrapper(pid: number, source: ProcessSource): RuntimeHit | undefined {
+  let info = source.info(pid)
+  for (let depth = 0; depth < 6 && info && isWrapper(info.args) && !runtimeVendor(info); depth++) {
+    const parent = source.info(info.ppid)
+    const vendor = parent && runtimeVendor(parent)
+    if (parent && vendor)
+      return { pid: parent.pid, vendor, ...(parent.start === undefined ? {} : { start: parent.start }) }
+    info = parent
+  }
+  return undefined
+}
+
 /** kill(pid, 0): ESRCH means gone; EPERM means it exists but belongs to someone else. */
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false

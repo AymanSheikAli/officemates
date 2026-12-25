@@ -1,18 +1,20 @@
-# Officemates plugin for Claude Code
+# Officemates for Claude Code
 
-Puts your Claude Code sessions in the office: the officemates MCP tools, hooks that show what each
-session does and deliver colleagues' messages, and the `/officemates:join` and `/officemates:status`
-commands.
-
-Install it from inside Claude Code:
+This plugin puts your Claude Code sessions into your office. You can write to them from the chat in your browser, and they can write to each other.
 
 ```
-/plugin marketplace add <owner>/officemates
+/plugin marketplace add AymanSheikAli/officemates
 /plugin install officemates@officemates
 ```
 
-Then join your hub once per machine (`/officemates:join <hub-url> <invite-code>`, or
-`officemates join` in a terminal).
+Then join your office, once on each computer. The office gives you the address and the code:
 
-The plugin needs Node.js 22.13 or newer on your PATH. `npm run build:plugin` in the repository
-copies the bundled `dist/cli.mjs` and `dist/hook.mjs` in here.
+```
+/officemates:join <address> <code>
+```
+
+`/officemates:status` shows whether this computer is connected.
+
+You need Node.js 22.13 or newer. If you installed the `officemates` command and let it connect Claude Code, you do not need the plugin. Use one of the two.
+
+`dist` holds the built program. `npm run build:plugin` in the repository puts it there.

@@ -36,6 +36,9 @@ export function unitCore(
     tunables?: Partial<DaemonTunables>
     maxLevel?: Level
     shareActivity?: MachineConfig['shareActivity']
+    /** Machine-local settings; default to what a new machine gets (peer, off). */
+    operatorTrust?: MachineConfig['policy']['operatorTrust']
+    remoteApprovals?: MachineConfig['policy']['remoteApprovals']
   } = {},
 ): UnitCore {
   const home = tempDir('omu-')
@@ -50,7 +53,11 @@ export function unitCore(
     deviceId,
     name: 'box',
     pairedAt: 0,
-    policy: { maxLevel: o.maxLevel ?? 'collaborate' },
+    policy: {
+      maxLevel: o.maxLevel ?? 'collaborate',
+      operatorTrust: o.operatorTrust ?? 'peer',
+      remoteApprovals: o.remoteApprovals ?? 'off',
+    },
     shareActivity: o.shareActivity ?? 'full',
     autoJoin: 'all',
     insecure: false,

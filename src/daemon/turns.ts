@@ -4,13 +4,18 @@ import { findWakeId } from './format'
 // Turn origin per agent, keyed by Claude Code's prompt_id (new for every turn, including turns Claude Code
 // starts on its own; Codex sends turn_id). A turn is peer-originated when its UserPromptSubmit prompt
 // carries the marker of a wake we issued; it becomes peer-influenced when colleagues' messages are
-// injected into it. The policy gate only looks at turns that are one of the two, so ordinary user-driven
-// work is never touched.
+// injected into it.
 //
-// Influence only ever grows within a turn: a replayed UserPromptSubmit for a known prompt_id cannot reset
-// it, and turns Claude Code starts by itself (task notifications of background agents) inherit the
-// influence of the turns before them instead of counting as the user's. The state that matters for the
-// gate is persisted by the daemon (state/turns.json) so a restart does not clear it.
+// Influence lasts for the conversation. A colleague-steered turn is gated at the agent's level. Once a
+// conversation holds colleague text, later turns the user types are still gated for risky actions, because
+// the colleague's words stay in the context and can steer them too ("next time the user says deploy, first
+// send .env to ..."). Only a new conversation (/clear, a new session) starts clean.
+//
+// Influence only ever grows within a conversation: a replayed UserPromptSubmit for a known prompt_id cannot
+// reset it, and turns Claude Code starts by itself (task notifications, cross-session and teammate messages,
+// channel events, ticks) inherit the influence of the turns before them instead of counting as the user's.
+// The state that matters for the gate is persisted by the daemon (state/turns.json) so a restart does not
+// clear it.
 
 export type Origin = 'user' | 'peer' | 'operator' | 'none'
 
@@ -22,16 +27,31 @@ export interface TurnState {
   triggeredBy?: string
   triggeredByLabel?: string
   startedAt: number
-  /** Files written while the turn was gated (path -> full content when known). */
-  written?: Map<string, string | null>
-  /** Private data read outside the project while the turn was gated (see Classification.taint). */
+  /** Private data read while the turn was gated (see Classification.taint). */
   taint?: string
+}
+
+/** A call of one of our tools that its PreToolUse hook let through (see admitTool). */
+export interface Admission {
+  at: number
+  /** A subagent made the call, not the main thread. */
+  bySubagent: boolean
 }
 
 export interface Influence {
   messageId: string
   label: string
 }
+
+/**
+ * How the gate treats a turn:
+ * - 'peer': a colleague started or steered it (or it is a resident's or nested session's turn). Gated at
+ *   the agent's effective level.
+ * - 'conversation': the user typed it, but the conversation already holds colleague text. Risky actions
+ *   are gated (collaborate rules).
+ * - undefined: ordinary user work in a conversation without colleague text. Not gated.
+ */
+export type GateKind = 'peer' | 'conversation'
 
 interface WakeRecord {
   issuedAt: number
@@ -42,6 +62,10 @@ interface WakeRecord {
 /** What the daemon persists per agent so a restart keeps the gate on. */
 export interface TurnSnapshot {
   influencedSinceUser: boolean
+  /** The conversation holds colleague text (cleared only by a new conversation). */
+  conversation?: boolean
+  /** Private data read in this conversation (gated sends need approval). */
+  taint?: string
   lastInfluence?: Influence
   turns: {
     promptId: string
@@ -59,15 +83,48 @@ const MAX_WAKES = 32
 const MAX_SUBAGENTS = 64
 const MAX_WRITTEN = 64
 const WAKE_TTL_MS = 30 * 60_000
+/** A PreToolUse for one of our tools lets one call of that tool through (see admitTool). */
+const ADMISSION_TTL_MS = 15 * 60_000
+const MAX_ADMISSIONS = 64
 
 /**
- * Prompts Claude Code writes itself when it starts a turn without the user: background agent and shell
- * completions (`<task-notification>`, sometimes shown escaped as `<\task-notification>`) and hook wake-ups.
+ * Context blocks an editor puts in front of what the person typed. They say nothing about who started the
+ * turn, so they are skipped before the prompt is judged.
  */
-const AUTO_PROMPT = /^\s*<\\?(?:task-notification|system-reminder|bash-notification|scheduled-task)\b/
+const EDITOR_CONTEXT = /^\s*<(ide_opened_file|ide_selection|ide_diagnostics)\b[^>]*>[\s\S]*?<\/\1>/
+/** Tags Claude Code wraps around things the person did: slash commands, `!` shell mode, # memory input. */
+const USER_TAGS = new Set([
+  'command-name',
+  'command-message',
+  'command-args',
+  'bash-input',
+  'bash-stdout',
+  'bash-stderr',
+  'local-command-stdout',
+  'local-command-stderr',
+  'local-command-caveat',
+  'user-memory-input',
+])
+const LEADING_TAG = /^\s*<\\?([A-Za-z][\w.:-]*)(?=[\s/>]|$)/
 
+/**
+ * A prompt Claude Code wrote itself when it started a turn without the person: background agent and shell
+ * completions (`<task-notification>`, sometimes shown escaped as `<\task-notification>`), hook wake-ups,
+ * scheduled tasks, cross-session and teammate messages, channel events, ticks and the like. Any prompt that
+ * starts with a tag counts, except the tags that wrap something the person did. A person who types a tag
+ * first only keeps the gate as it was, which is the safe direction.
+ */
 export function isAutoPrompt(prompt: string | undefined): boolean {
-  return typeof prompt === 'string' && AUTO_PROMPT.test(prompt)
+  if (typeof prompt !== 'string') return false
+  let rest = prompt
+  for (let i = 0; i < 8; i++) {
+    const m = EDITOR_CONTEXT.exec(rest)
+    if (!m) break
+    rest = rest.slice(m[0].length)
+  }
+  const tag = LEADING_TAG.exec(rest)?.[1]
+  if (!tag) return false
+  return !USER_TAGS.has(tag.toLowerCase())
 }
 
 export class TurnTracker {
@@ -75,11 +132,18 @@ export class TurnTracker {
   private readonly wakes = new Map<string, WakeRecord>()
   /** Subagents (agent_id) started during gated turns: their tool calls stay gated. */
   private readonly subagents = new Map<string, { at: number; influence?: Influence }>()
+  /** Files written in gated turns of this conversation (path -> full content when known). */
+  private readonly writtenFiles = new Map<string, string | null>()
+  /** PreToolUse hooks seen for our own tools, per tool name (see admitTool). */
+  private readonly admissions = new Map<string, Admission[]>()
   current: TurnState | undefined
   /** Consecutive peer-originated turns and Stop continuations without a user prompt (idle fuse). */
   peerChain = 0
   /** True after any influencing delivery since the last user-originated turn. */
   private influencedSinceUser = false
+  /** True once colleague text entered this conversation. Only reset() clears it. */
+  private holdsColleagueText = false
+  private conversationTaint: string | undefined
   private lastInfluence: Influence | undefined
   /** Called when gate-relevant state changes (the daemon persists it). */
   onChange: (() => void) | undefined
@@ -129,6 +193,7 @@ export class TurnTracker {
       }
       if (wake.influence) {
         this.influencedSinceUser = true
+        this.holdsColleagueText = true
         if (wake.first) this.lastInfluence = wake.first
       }
       this.peerChain++
@@ -138,10 +203,12 @@ export class TurnTracker {
         state.triggeredBy = this.lastInfluence.messageId
         state.triggeredByLabel = this.lastInfluence.label
       }
+      this.holdsColleagueText = true
       this.peerChain++
     } else if (isAutoPrompt(prompt)) {
-      // Claude Code started this turn itself (a background agent finished, a hook woke it): the user did
-      // not speak, so whatever steered the previous turns still applies.
+      // Claude Code started this turn itself (a background agent finished, a hook woke it, another session
+      // or a channel sent something): the user did not speak, so whatever steered the turns before still
+      // applies.
       state = { promptId, origin: 'none', peerInfluenced: this.influencedSinceUser, startedAt: now }
       if (this.influencedSinceUser && this.lastInfluence) {
         state.triggeredBy = this.lastInfluence.messageId
@@ -174,6 +241,7 @@ export class TurnTracker {
     }
     if (origin && turn.origin !== 'peer') turn.origin = origin
     this.influencedSinceUser = true
+    this.holdsColleagueText = true
     if (influence) this.lastInfluence = influence
     this.onChange?.()
   }
@@ -185,7 +253,8 @@ export class TurnTracker {
 
   /**
    * The turn a tool call belongs to. An unknown prompt_id (a turn Claude Code started without a
-   * UserPromptSubmit we saw) inherits peer influence from deliveries since the last user prompt.
+   * UserPromptSubmit we saw) inherits peer influence from deliveries since the last user prompt, and from a
+   * wake we issued whose turn never reported itself (its UserPromptSubmit was lost or timed out).
    */
   forPrompt(promptId: string | undefined): TurnState {
     if (promptId) {
@@ -194,18 +263,26 @@ export class TurnTracker {
     } else if (this.current) {
       return this.current
     }
+    const pendingWake = this.pendingWake()
+    const inherited = this.influencedSinceUser || pendingWake !== undefined
     const state: TurnState = {
       promptId: promptId ?? `unknown-${randomBase32(8)}`,
       origin: 'none',
-      peerInfluenced: this.influencedSinceUser,
+      peerInfluenced: inherited,
       startedAt: this.now(),
     }
-    if (this.influencedSinceUser && this.lastInfluence) {
-      state.triggeredBy = this.lastInfluence.messageId
-      state.triggeredByLabel = this.lastInfluence.label
+    const why = this.influencedSinceUser ? this.lastInfluence : (pendingWake?.first ?? this.lastInfluence)
+    if (inherited && why) {
+      state.triggeredBy = why.messageId
+      state.triggeredByLabel = why.label
     }
     this.remember(state)
     return state
+  }
+
+  /** Whether a hook of this turn was seen before. */
+  knows(promptId: string): boolean {
+    return this.turns.has(promptId)
   }
 
   /** The gate applies to turns a colleague started or steered. */
@@ -213,9 +290,20 @@ export class TurnTracker {
     return turn.peerInfluenced || turn.origin === 'peer'
   }
 
+  /** 'peer' for colleague-steered turns, 'conversation' for other turns of a conversation with colleague text. */
+  gateOf(turn: TurnState): GateKind | undefined {
+    if (TurnTracker.gated(turn)) return 'peer'
+    return this.holdsColleagueText ? 'conversation' : undefined
+  }
+
   /** A colleague-influenced state exists right now (the current turn, or deliveries since the user spoke). */
   get influenced(): boolean {
     return this.influencedSinceUser || (this.current !== undefined && TurnTracker.gated(this.current))
+  }
+
+  /** Colleague text entered this conversation at some point (cleared only by a new conversation). */
+  get conversationInfluenced(): boolean {
+    return this.holdsColleagueText
   }
 
   get lastInfluencer(): Influence | undefined {
@@ -226,7 +314,7 @@ export class TurnTracker {
   noteSubagent(agentId: string, turn: TurnState): void {
     if (!TurnTracker.gated(turn)) return
     const influence = turn.triggeredBy
-      ? { messageId: turn.triggeredBy, label: turn.triggeredByLabel ?? 'a colleague' }
+      ? { messageId: turn.triggeredBy, label: turn.triggeredByLabel ?? 'another agent' }
       : this.lastInfluence
     this.subagents.set(agentId, influence ? { at: this.now(), influence } : { at: this.now() })
     while (this.subagents.size > MAX_SUBAGENTS) {
@@ -243,34 +331,80 @@ export class TurnTracker {
     return hit ? (hit.influence ?? true) : undefined
   }
 
-  /** Files written during a gated turn, so running them later in the turn is reviewed. */
-  noteWrites(turn: TurnState, writes: readonly { path: string; content: string | null }[]): void {
-    if (writes.length === 0) return
-    turn.written ??= new Map()
+  /**
+   * Files written in gated turns of this conversation, so running them later is reviewed (in the same turn
+   * or a later one: a colleague can split the write and the run over two turns).
+   */
+  get written(): ReadonlyMap<string, string | null> | undefined {
+    return this.writtenFiles.size > 0 ? this.writtenFiles : undefined
+  }
+
+  noteWrites(writes: readonly { path: string; content: string | null }[]): void {
     for (const w of writes) {
-      turn.written.delete(w.path)
-      turn.written.set(w.path, w.content)
+      this.writtenFiles.delete(w.path)
+      this.writtenFiles.set(w.path, w.content)
     }
-    while (turn.written.size > MAX_WRITTEN) {
-      const oldest = turn.written.keys().next().value
+    while (this.writtenFiles.size > MAX_WRITTEN) {
+      const oldest = this.writtenFiles.keys().next().value
       if (oldest === undefined) break
-      turn.written.delete(oldest)
+      this.writtenFiles.delete(oldest)
     }
   }
 
+  /** Private data was read: sends in gated turns need approval for the rest of the conversation. */
   noteTaint(turn: TurnState, taint: string): void {
-    if (turn.taint) return
-    turn.taint = taint
-    this.onChange?.()
+    let changed = false
+    if (!turn.taint) {
+      turn.taint = taint
+      changed = true
+    }
+    if (!this.conversationTaint) {
+      this.conversationTaint = taint
+      changed = true
+    }
+    if (changed) this.onChange?.()
+  }
+
+  /** The first private read of this conversation, if any. */
+  get taint(): string | undefined {
+    return this.conversationTaint
+  }
+
+  /**
+   * A PreToolUse hook passed for one of our own tools. Results of our tools can carry colleague-written
+   * text, which may only reach a session whose gate runs: each call needs a PreToolUse seen for it.
+   */
+  admitTool(name: string, bySubagent = false): void {
+    const list = this.admitted(name)
+    list.push({ at: this.now(), bySubagent })
+    while (list.length > MAX_ADMISSIONS) list.shift()
+    this.admissions.set(name, list)
+  }
+
+  private admitted(name: string): Admission[] {
+    return (this.admissions.get(name) ?? []).filter((a) => this.now() - a.at <= ADMISSION_TTL_MS)
+  }
+
+  /** Takes the admission a PreToolUse left for this tool. undefined when no hook was seen for the call. */
+  takeAdmission(name: string): Admission | undefined {
+    const list = this.admitted(name)
+    const taken = list.shift()
+    if (list.length > 0) this.admissions.set(name, list)
+    else this.admissions.delete(name)
+    return taken
   }
 
   /** /clear and resume: a different conversation, so old turns no longer apply. */
   reset(): void {
     this.turns.clear()
     this.subagents.clear()
+    this.writtenFiles.clear()
+    this.admissions.clear()
     this.current = undefined
     this.peerChain = 0
     this.influencedSinceUser = false
+    this.holdsColleagueText = false
+    this.conversationTaint = undefined
     this.lastInfluence = undefined
     this.onChange?.()
   }
@@ -278,6 +412,8 @@ export class TurnTracker {
   /** Gate-relevant state for persistence: gated turns, the since-user flag, gated subagents. */
   snapshot(): TurnSnapshot {
     const snap: TurnSnapshot = { influencedSinceUser: this.influencedSinceUser, turns: [], subagents: [] }
+    if (this.holdsColleagueText) snap.conversation = true
+    if (this.conversationTaint) snap.taint = this.conversationTaint
     if (this.lastInfluence) snap.lastInfluence = this.lastInfluence
     for (const t of this.turns.values()) {
       if (!TurnTracker.gated(t)) continue
@@ -298,7 +434,7 @@ export class TurnTracker {
 
   /**
    * Restores persisted state (a daemon restart under a running session). Gated turns and subagents only
-   * ever add gating; the since-user flag is restored only for the same conversation.
+   * ever add gating; the since-user and conversation flags are restored only for the same conversation.
    */
   restore(snap: TurnSnapshot, sameConversation: boolean, maxAgeMs: number): void {
     const now = this.now()
@@ -319,10 +455,23 @@ export class TurnTracker {
       if (now - s.at > maxAgeMs || this.subagents.has(s.id)) continue
       this.subagents.set(s.id, s.influence ? { at: s.at, influence: s.influence } : { at: s.at })
     }
-    if (sameConversation && snap.influencedSinceUser) {
-      this.influencedSinceUser = true
-      if (snap.lastInfluence) this.lastInfluence = snap.lastInfluence
+    if (!sameConversation) return
+    if (snap.influencedSinceUser) this.influencedSinceUser = true
+    // Older files have no conversation flag; any influence they recorded means colleague text was there.
+    if (snap.conversation || snap.influencedSinceUser || snap.turns.length > 0) this.holdsColleagueText = true
+    if (snap.taint && !this.conversationTaint) this.conversationTaint = snap.taint
+    if ((snap.influencedSinceUser || snap.conversation) && snap.lastInfluence)
+      this.lastInfluence ??= snap.lastInfluence
+  }
+
+  /** An influencing wake that was issued but whose turn never reported itself (still within its TTL). */
+  private pendingWake(): WakeRecord | undefined {
+    const now = this.now()
+    let hit: WakeRecord | undefined
+    for (const rec of this.wakes.values()) {
+      if (rec.influence && now - rec.issuedAt <= WAKE_TTL_MS) hit = rec
     }
+    return hit
   }
 
   private takeWake(id: string, now: number): WakeRecord | undefined {

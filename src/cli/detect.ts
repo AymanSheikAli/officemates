@@ -20,12 +20,16 @@ export function findOnPath(name: string, env: NodeJS.ProcessEnv = process.env): 
   return undefined
 }
 
-/** First line of `<bin> --version`, or undefined when it fails (5 s cap). */
+/** The version `<bin> --version` prints, or undefined when it fails (5 s cap). */
 export function versionOf(bin: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   return new Promise((resolve) => {
     execFile(bin, ['--version'], { timeout: 5_000, env, encoding: 'utf8' }, (error, stdout) => {
       if (error) return resolve(undefined)
-      const line = stdout.split('\n')[0]?.trim()
+      // `claude --version` puts the product name in brackets behind the number.
+      const line = stdout
+        .split('\n')[0]
+        ?.replace(/\s*\(.*\)\s*$/, '')
+        .trim()
       resolve(line ? line.slice(0, 80) : undefined)
     })
   })

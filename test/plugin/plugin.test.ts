@@ -116,7 +116,7 @@ describe('plugin skill and commands', () => {
 
   it('has /officemates:join and /officemates:status running the bundled CLI', () => {
     const join_ = read('plugin/commands/join.md')
-    expect(join_).toMatch(/^---\n[\s\S]*description: .+\n[\s\S]*argument-hint: <hub-url> <invite-code>/)
+    expect(join_).toMatch(/^---\n[\s\S]*description: .+\n[\s\S]*argument-hint: <address> <code>/)
     expect(join_).toContain('node "${CLAUDE_PLUGIN_ROOT}/dist/cli.mjs" join $ARGUMENTS --no-setup --no-wait')
     expect(join_).toMatch(/disable-model-invocation: true/)
     const status = read('plugin/commands/status.md')

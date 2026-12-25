@@ -68,6 +68,15 @@ describe('hook payload normalization', () => {
     )
   })
 
+  it('keeps a final text that looks like a missing value, and long Markdown as it is', () => {
+    const last = (text: unknown) =>
+      normalizeHookPayload('Stop', { last_assistant_message: text }).lastAssistantMessage
+    expect(last('null')).toBe('null')
+    expect(last('')).toBeUndefined()
+    const long = `# Title\n\n${'- "item" with \\ and \t\n'.repeat(2_000)}`
+    expect(last(long)).toBe(long)
+  })
+
   it('takes the event from the input, then from the caller', () => {
     expect(normalizeHookPayload('X', { event: 'Stop' }).event).toBe('Stop')
     expect(normalizeHookPayload('X', { hook_event_name: 'SessionEnd' }).event).toBe('SessionEnd')

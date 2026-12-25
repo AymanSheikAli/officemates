@@ -1,315 +1,294 @@
-// The app controller: one place that owns the store, the transport (live hub or fixture), the scene clock,
-// the office scene and renderer, and the operator actions the panels call.
+// One place that owns the state, the connection to the hub, the office scene, and everything the person
+// can do. The views read from it and call it; they never talk to the hub themselves.
 
-import type { Level, PolicyBundle, Target, UiToHubFrame } from '../../../src/shared/protocol'
-import { FixtureFeed } from '../dev/feed'
-import { FIXTURE_EPOCH, type Scenario } from '../dev/fixture'
-import { Api, takeFragmentToken } from '../net/api'
+import { type Level, type PolicyBundle, TEAM_ROOM_ID, type UiToHubFrame } from '../../../src/shared/protocol'
+import { Outbox, type Outgoing } from '../chat/outbox'
+import { type ChatView, chatKey, isTeamMessage, messagesOf } from '../chat/views'
+import { Api } from '../net/api'
 import { LiveTransport } from '../net/live'
+import { type Outcome, Requests } from '../net/requests'
 import type { Transport } from '../net/transport'
-import { type Clock, LiveClock, SimClock } from '../office/clock'
-import { OfficeRenderer } from '../office/renderer'
+import { type Clock, LiveClock } from '../office/clock'
+import { OfficeRenderer, type RendererOptions } from '../office/renderer'
 import { Scene } from '../office/scene'
-import type { OfficeState } from '../state/reducer'
+import { Reads } from '../state/reads'
+import type { OfficeState, ToastLevel } from '../state/reducer'
+import { hasMore } from '../state/selectors'
 import { Store } from '../state/store'
-import type { Source } from './observable'
-import { Observable } from './observable'
+import { CoverHistory } from './cover'
+import { Drafts } from './drafts'
+import { PageLayout } from './layout'
+import { ApprovalNews } from './news'
+import { Observable, type Source } from './observable'
+import type { BootParams } from './params'
+import { type Page, Router } from './router'
+import { Session } from './session'
+import { ThemeSetting } from './theme'
 
-export type Tab = 'feed' | 'machines' | 'approvals' | 'audit' | 'settings'
-export type ThemePref = 'auto' | 'day' | 'night'
+/** What lies over the page. */
+export type Dialog =
+  | { kind: 'connect'; way: 'computer' | 'app' | null }
+  | { kind: 'agent'; id: string }
+  | { kind: 'meeting'; invite: readonly string[] }
+  | { kind: 'file'; name: string; version: number }
 
-export type Modal =
-  | null
-  | { kind: 'invite' }
-  | { kind: 'artifact'; name: string; version: number }
-  | { kind: 'help' }
-
-export interface UiState {
-  auth: 'checking' | 'login' | 'in'
-  loginError: string | null
-  loginBusy: boolean
-  tab: Tab
-  meeting: string | null
-  selected: string | null
-  panelOpen: boolean
-  theme: 'day' | 'night'
-  themePref: ThemePref
-  modal: Modal
-  /** Mobile bottom sheet height. */
-  sheet: 'peek' | 'half' | 'full'
-  narrow: boolean
-}
-
-export interface BootParams {
-  fixture: boolean
-  /** Which simulated hub ?fixture= plays: 1 is the office story, crowd a busy hub. */
-  scenario: Scenario
-  t: number
-  paused: boolean
-  theme: 'day' | 'night' | null
-  panel: boolean
-}
-
-export function readParams(search: string): BootParams {
-  const q = new URLSearchParams(search)
-  const t = Number.parseFloat(q.get('t') ?? '')
-  const th = q.get('theme')
-  const fx = q.get('fixture')
-  return {
-    fixture: fx === '1' || fx === 'crowd',
-    scenario: fx === 'crowd' ? 'crowd' : 'story',
-    t: Number.isFinite(t) && t >= 0 ? t : 0,
-    paused: q.get('paused') === '1',
-    theme: th === 'day' || th === 'night' ? th : null,
-    panel: q.get('panel') !== '0',
-  }
-}
-
-const PREF_KEY = 'officemates.theme'
-
-function loadPref(): ThemePref {
-  try {
-    const v = localStorage.getItem(PREF_KEY)
-    return v === 'day' || v === 'night' ? v : 'auto'
-  } catch {
-    return 'auto'
-  }
-}
-
-function systemTheme(): 'day' | 'night' {
-  return typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches
-    ? 'night'
-    : 'day'
+/** Stands in for a hub in tests and screenshots. */
+export interface Simulation extends Transport {
+  readonly clock: Clock
+  pump(t: number): void
+  readonly sent: readonly UiToHubFrame[]
 }
 
 export class Controller {
   readonly store = new Store()
-  readonly ui: Observable<UiState>
+  readonly router = new Router()
+  readonly layout = new PageLayout()
+  readonly drafts = new Drafts()
+  readonly news = new ApprovalNews()
+  readonly reads = new Reads()
+  readonly theme: ThemeSetting
+  readonly dialog = new Observable<{ open: Dialog | null }>({ open: null })
+  /** Chats that load older messages right now, or could not. */
+  readonly loading = new Observable<{ chat: string | null; failed: string | null }>({
+    chat: null,
+    failed: null,
+  })
   readonly clock: Clock
   readonly transport: Transport
   readonly api: Api
+  readonly session: Session
   readonly scene: Scene
-  readonly params: BootParams
-  readonly feed: FixtureFeed | null
+  readonly outbox: Outbox
   renderer: OfficeRenderer | null = null
-  private started = false
+  private readonly requests = new Requests()
 
-  constructor(params: BootParams) {
-    this.params = params
-    const pref = loadPref()
-    const theme = params.theme ?? (pref === 'auto' ? systemTheme() : pref)
-    this.ui = new Observable<UiState>({
-      auth: params.fixture ? 'in' : 'checking',
-      loginError: null,
-      loginBusy: false,
-      tab: 'feed',
-      meeting: null,
-      selected: null,
-      panelOpen: params.panel,
-      theme,
-      themePref: params.theme ?? pref,
-      modal: null,
-      sheet: 'peek',
-      narrow: typeof innerWidth === 'number' ? innerWidth < 760 : false,
-    })
-    if (params.fixture) {
-      const clock = new SimClock(params.t, FIXTURE_EPOCH, params.paused)
-      this.clock = clock
-      this.feed = new FixtureFeed(this.store, clock, params.scenario)
-      this.transport = this.feed
-    } else {
-      this.clock = new LiveClock()
-      this.feed = null
-      this.transport = new LiveTransport({
+  constructor(params: BootParams, simulate?: (store: Store) => Simulation) {
+    this.theme = new ThemeSetting(params.theme)
+    this.simulation = simulate?.(this.store) ?? null
+    this.clock = this.simulation?.clock ?? new LiveClock()
+    this.transport =
+      this.simulation ??
+      new LiveTransport({
         store: this.store,
         clock: this.clock,
-        onUnauthorized: () => this.toLogin(),
+        onUnauthorized: () => this.session.expired(),
       })
-    }
     this.api = new Api(this.transport)
+    this.session = new Session(this.api, {
+      onIn: () => this.transport.start(),
+      onOut: () => this.close(),
+      onUnusedLink: () =>
+        this.toast('info', 'You are already signed in here, so the sign-in link was not used.'),
+    })
     this.scene = new Scene((t) => this.clock.wall(t))
-    this.store.subscribe((state, ev) => this.scene.onEvent(state, ev, this.clock.now()))
-    if (typeof matchMedia === 'function') {
-      matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
-        if (this.ui.get().themePref === 'auto' && !this.params.theme) this.applyTheme(systemTheme())
-      })
-    }
+    this.outbox = new Outbox(
+      (d) =>
+        this.request((reqId) => ({
+          t: 'operator.say',
+          reqId,
+          text: d.text,
+          ...(d.view.kind === 'meeting'
+            ? { to: { kind: 'room', roomId: d.view.id } }
+            : { to: { kind: 'room', roomId: TEAM_ROOM_ID }, recipients: [...d.recipients] }),
+          ...(d.replyTo ? { replyTo: d.replyTo } : {}),
+        })),
+      () => this.now(),
+    )
+    new CoverHistory(this.layout)
+    this.follow()
   }
+
+  readonly simulation: Simulation | null
 
   readonly state: Source<OfficeState> = {
     get: () => this.store.get(),
     subscribe: (fn) => this.store.subscribe(() => fn()),
   }
 
-  // ---------- lifecycle ----------
-
-  async boot(): Promise<void> {
-    if (this.params.fixture) {
-      this.startTransport()
-      return
+  /** Keeps the parts that depend on each other in step. */
+  private follow(): void {
+    this.store.subscribe((state, ev) => {
+      this.scene.onEvent(state, ev, this.clock.now())
+      this.news.follow(state)
+      if (ev?.frame.t === 'result') {
+        const { ok, id, error } = ev.frame
+        this.requests.settle(ev.frame.reqId, {
+          ok,
+          ...(id === undefined ? {} : { id }),
+          ...(error === undefined ? {} : { error }),
+        })
+      }
+      if (ev?.frame.t === 'message' && ev.frame.message.from.kind === 'operator')
+        this.outbox.confirm(ev.frame.message.text)
+      if (ev?.frame.t === 'snapshot') {
+        this.reads.open(ev.frame.hub.id, state.messages)
+        this.outbox.reconcile((o) => this.arrived(o))
+      }
+      if (this.store.conn !== 'live' && this.store.conn !== 'fixture') this.requests.abandon()
+    })
+    const select = () => {
+      const { page } = this.router.get()
+      this.scene.selected = page.kind === 'chat' && page.view.kind === 'agent' ? page.view.id : null
     }
-    const token = takeFragmentToken()
-    if (token) {
-      await this.login(token)
-      return
-    }
-    const s = await this.api.session()
-    if (s.ok && s.data?.authenticated) {
-      this.ui.set({ auth: 'in' })
-      this.startTransport()
-    } else this.ui.set({ auth: 'login', loginError: s.ok || s.status === 0 ? null : s.error })
+    select()
+    this.router.subscribe(select)
+    const calm = matchMedia('(prefers-reduced-motion: reduce)')
+    const still = () => this.scene.setStill(calm.matches, this.clock.now())
+    still()
+    calm.addEventListener('change', still)
+    this.theme.subscribe(() => this.renderer?.setTheme(this.theme.get().theme))
   }
 
-  async login(token: string): Promise<boolean> {
-    this.ui.set({ loginBusy: true, loginError: null })
-    const r = await this.api.login(token.trim())
-    if (!r.ok) {
-      this.ui.set({
-        auth: 'login',
-        loginBusy: false,
-        loginError:
-          r.status === 429
-            ? 'Too many attempts. Wait a minute and try again.'
-            : r.status === 401
-              ? 'That token is not valid for this hub.'
-              : (r.error ?? 'Could not sign in.'),
-      })
-      return false
-    }
-    this.ui.set({ auth: 'in', loginBusy: false })
-    this.startTransport()
-    return true
+  start(): void {
+    if (this.simulation) this.session.enter()
+    else void this.session.start()
   }
 
-  async logout(): Promise<void> {
-    await this.api.logout()
+  private close(): void {
     this.transport.stop()
-    this.started = false
     this.store.reset()
-    this.ui.set({ auth: 'login', selected: null, meeting: null })
+    this.drafts.clear()
+    this.dialog.set({ open: null })
   }
 
-  private toLogin(): void {
-    this.transport.stop()
-    this.started = false
-    this.ui.set({ auth: 'login', loginError: 'Your session ended. Sign in again.' })
+  /** Wall-clock ms; the simulated hub has its own. */
+  now(): number {
+    return this.clock.wall(this.clock.now())
   }
 
-  private startTransport(): void {
-    if (this.started) return
-    this.started = true
-    this.transport.start()
-  }
+  // ---------- the office ----------
 
-  attachRenderer(canvas: HTMLCanvasElement, cardHost: HTMLElement): OfficeRenderer {
+  attachOffice(canvas: HTMLCanvasElement, describe: RendererOptions['describe']): () => void {
     const r = new OfficeRenderer({
       canvas,
-      cardHost,
       scene: this.scene,
       clock: this.clock,
+      describe,
       actions: {
-        decide: (id, d) => this.decide(id, d),
-        review: () => this.reviewApprovals(),
-        select: (id) => this.select(id),
-        openMeeting: (id) => this.openMeeting(id),
+        select: (id) => {
+          if (id) this.openChat({ kind: 'agent', id })
+        },
+        openMeeting: (id) => this.openChat({ kind: 'meeting', id }),
       },
-      ...(this.feed ? { beforeFrame: (t: number) => this.feed?.pump(t) } : {}),
-      machine: (id) => this.store.get().machines.get(id),
-      vendorLabel: (v) => v,
+      ...(this.simulation ? { beforeFrame: (t: number) => this.simulation?.pump(t) } : {}),
     })
-    r.setTheme(this.ui.get().theme, false)
-    this.renderer = r
+    r.setTheme(this.theme.get().theme, false)
     r.start()
-    return r
+    this.renderer = r
+    return () => {
+      r.destroy()
+      this.renderer = null
+    }
   }
 
-  // ---------- operator actions ----------
+  /** Points at an agent in the office, for lists that mention it. */
+  point(agentId: string | null): void {
+    this.scene.hovered = agentId
+  }
 
-  private sendOrToast(frame: UiToHubFrame): boolean {
-    const ok = this.transport.send(frame)
-    if (!ok)
-      this.store.toast('error', 'Not connected to the hub. Trying again…', this.clock.wall(this.clock.now()))
-    return ok
+  // ---------- pages ----------
+
+  show(page: Page): void {
+    this.router.go(page)
+    this.layout.showChat()
+  }
+
+  openChat(view: ChatView): void {
+    this.show({ kind: 'chat', view })
+  }
+
+  /** Opens a chat with something already chosen, and puts the cursor there. */
+  write(view: ChatView, draft: Parameters<Drafts['update']>[1] = {}): void {
+    this.drafts.update(view, draft)
+    this.openChat(view)
+    this.drafts.focus()
+  }
+
+  open(dialog: Dialog | null): void {
+    this.dialog.set({ open: dialog })
+  }
+
+  async loadOlder(view: ChatView): Promise<void> {
+    const key = chatKey(view)
+    const s = this.store.get()
+    if (this.loading.get().chat === key || !hasMore(s, view)) return
+    const before = messagesOf(s.older.get(key)?.messages ?? [], s.messages, view)[0]?.id
+    this.loading.set({ chat: key, failed: null })
+    const r = await this.api.messages(view, before)
+    if (r.ok && r.data) this.store.addOlder(view, before, r.data)
+    this.loading.set({ chat: null, failed: r.ok ? null : key })
+  }
+
+  // ---------- requests to the hub ----------
+
+  /** Sends a request over the socket and waits for what the hub says about it. */
+  private request(frame: (reqId: string) => UiToHubFrame): Promise<Outcome> {
+    return this.requests.run((reqId) => this.transport.send(frame(reqId))).outcome
+  }
+
+  startMeeting(topic: string, agenda: string, invite: readonly string[]): Promise<Outcome> {
+    return this.request((reqId) => ({
+      t: 'meeting.start',
+      reqId,
+      topic,
+      invite: [...invite],
+      ...(agenda ? { agenda } : {}),
+    }))
+  }
+
+  renameAgent(agentId: string, name: string): Promise<Outcome> {
+    return this.request((reqId) => ({ t: 'agent.rename', reqId, agentId, name }))
+  }
+
+  forgetAgent(agentId: string): Promise<Outcome> {
+    return this.request((reqId) => ({ t: 'agent.forget', reqId, agentId }))
+  }
+
+  /** For changes that show up as an update; the hub reports a refusal as a notice. */
+  private tell(frame: UiToHubFrame): boolean {
+    const sent = this.transport.send(frame)
+    if (!sent) this.toast('error', 'There is no connection to the office right now. Try again in a moment.')
+    return sent
   }
 
   decide(approvalId: string, decision: 'allow' | 'deny'): boolean {
-    return this.sendOrToast({ t: 'approval.decide', approvalId, decision })
-  }
-
-  say(to: Target, text: string): boolean {
-    const clean = text.trim()
-    if (!clean) return false
-    return this.sendOrToast({ t: 'operator.say', to, text: clean.slice(0, 16_384) })
+    return this.tell({ t: 'approval.decide', approvalId, decision })
   }
 
   endMeeting(meetingId: string): boolean {
-    return this.sendOrToast({ t: 'meeting.end', meetingId })
+    return this.tell({ t: 'meeting.end', meetingId })
   }
 
   resumeMeeting(meetingId: string): boolean {
-    return this.sendOrToast({ t: 'meeting.resume', meetingId })
+    return this.tell({ t: 'meeting.resume', meetingId })
   }
 
-  control(action: 'pause' | 'resume'): boolean {
-    return this.sendOrToast({ t: 'control', action })
+  pause(paused: boolean): boolean {
+    return this.tell({ t: 'control', action: paused ? 'pause' : 'resume' })
   }
 
   setPolicy(patch: Partial<Omit<PolicyBundle, 'agents' | 'paused'>>): boolean {
-    return this.sendOrToast({ t: 'policy.set', patch })
+    return this.tell({ t: 'policy.set', patch })
   }
 
   setLevel(agentId: string, level: Level): boolean {
-    return this.sendOrToast({ t: 'agent.level', agentId, level })
+    return this.tell({ t: 'agent.level', agentId, level })
   }
 
-  // ---------- ui ----------
-
-  select(agentId: string | null): void {
-    this.scene.selected = agentId
-    this.ui.set({ selected: agentId })
+  /** The hub has it after all: the connection dropped between sending it and the answer. */
+  private arrived(o: Outgoing): boolean {
+    return this.store
+      .get()
+      .messages.some(
+        (m) =>
+          m.from.kind === 'operator' &&
+          m.text === o.text &&
+          m.ts > o.at - 60_000 &&
+          (o.view.kind === 'meeting' ? m.to.kind === 'room' && m.to.roomId === o.view.id : isTeamMessage(m)),
+      )
   }
 
-  openMeeting(meetingId: string | null): void {
-    this.ui.set({
-      meeting: meetingId,
-      tab: 'feed',
-      panelOpen: true,
-      sheet: this.ui.get().narrow ? 'half' : this.ui.get().sheet,
-    })
-  }
-
-  setTab(tab: Tab): void {
-    this.ui.set({ tab, panelOpen: true })
-  }
-
-  /** The approval card's Review link: every pending request in full, with its reasons. */
-  reviewApprovals(): void {
-    this.ui.set({
-      tab: 'approvals',
-      meeting: null,
-      panelOpen: true,
-      sheet: this.ui.get().narrow ? 'half' : this.ui.get().sheet,
-    })
-  }
-
-  applyTheme(theme: 'day' | 'night'): void {
-    this.ui.set({ theme })
-    this.renderer?.setTheme(theme)
-    document.documentElement.dataset.theme = theme
-  }
-
-  setThemePref(pref: ThemePref): void {
-    try {
-      if (pref === 'auto') localStorage.removeItem(PREF_KEY)
-      else localStorage.setItem(PREF_KEY, pref)
-    } catch {
-      // storage can be unavailable (private mode); the choice still applies to this tab
-    }
-    this.ui.set({ themePref: pref })
-    this.applyTheme(pref === 'auto' ? systemTheme() : pref)
-  }
-
-  toast(level: 'info' | 'warn' | 'error', text: string): void {
-    this.store.toast(level, text, this.clock.wall(this.clock.now()))
+  toast(level: ToastLevel, text: string): void {
+    this.store.toast(level, text, this.now())
   }
 }

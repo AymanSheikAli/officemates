@@ -3,8 +3,11 @@ import { formatInviteCode, newInviteCode, normalizeInviteCode } from '../shared/
 import { LIMITS } from '../shared/limits'
 
 export const INVITE_TTL_MIN_MS = 60_000
+/** Invites made in the office live at most a day; `officemates invite` on the hub machine allows a week. */
+export const OFFICE_INVITE_TTL_MAX_MS = 24 * 60 * 60_000
 
 export interface InviteOptions {
+  /** Let the machine in as soon as it joins. Default false: the operator approves it in the office. */
   autoApprove?: boolean
   ttlMs?: number
 }
@@ -42,8 +45,9 @@ export function newInvite(now: number, opts: InviteOptions = {}): NewInvite {
     display: formatInviteCode(code),
     codeHash: hashInviteCode(code),
     expiresAt: now + clampInviteTtl(opts.ttlMs),
-    // The operator created the code, so approval is implied unless they asked otherwise.
-    autoApprove: opts.autoApprove ?? true,
+    // A leaked code must not let a stranger's machine straight in: the operator approves each machine
+    // after comparing the fingerprint `join` prints, unless they asked to skip that.
+    autoApprove: opts.autoApprove ?? false,
   }
 }
 

@@ -1,26 +1,22 @@
-// Environment: the static layer (slab, floor, mats, walls, windows, door frame, signs, AO) rendered once per
+// Environment: the static layer (slab, floor, mats, walls, windows, door frame, AO) rendered once per
 // theme, layout and zoom into an offscreen canvas, plus the per-frame parts on top of it (monitor light
 // pools, approval rings, meeting room screens and lights, the sliding door).
 
 import type { Frame } from './frame'
 import { P, type Pt, SLAB, WALL_H, WALL_T } from './iso'
-import type { Layout, Pod, Room, WindowSpec } from './layout'
-import { easeBack, lerp, prng, smooth, TAU, wave } from './math'
+import type { Layout, Room, WindowSpec } from './layout'
+import { clamp, easeBack, lerp, prng, smooth, TAU, wave } from './math'
 import {
   clayBox,
   dark,
-  ellipsize,
-  FONT,
   floorBlob,
   floorLight,
   glowAt,
-  MONO,
   mix,
   pathPoly,
   pathRound,
   rgba,
   rrect,
-  textW,
   toFloor,
   toWallY,
 } from './prims'
@@ -35,7 +31,8 @@ export interface Bounds {
   y1: number
 }
 
-export function sceneBounds(L: Layout): Bounds {
+/** The building: what the camera frames. */
+export function buildingBounds(L: Layout): Bounds {
   const pts = [
     P(-WALL_T, -WALL_T, WALL_H + 0.12),
     P(L.W, -WALL_T, WALL_H + 0.12),
@@ -44,17 +41,15 @@ export function sceneBounds(L: Layout): Bounds {
     P(-WALL_T, L.D, -SLAB),
     P(L.W, -WALL_T, -SLAB),
   ]
-  let x0 = Number.POSITIVE_INFINITY
-  let y0 = Number.POSITIVE_INFINITY
-  let x1 = Number.NEGATIVE_INFINITY
-  let y1 = Number.NEGATIVE_INFINITY
-  for (const [x, y] of pts) {
-    x0 = Math.min(x0, x)
-    y0 = Math.min(y0, y)
-    x1 = Math.max(x1, x)
-    y1 = Math.max(y1, y)
-  }
-  return { x0: x0 - 30, y0: y0 - 24, x1: x1 + 46, y1: y1 + 44 }
+  const xs = pts.map(([x]) => x)
+  const ys = pts.map(([, y]) => y)
+  return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) }
+}
+
+/** The building with the soft shadow it throws: everything the static layer draws. */
+export function sceneBounds(L: Layout): Bounds {
+  const b = buildingBounds(L)
+  return { x0: b.x0 - 100, y0: b.y0 - 40, x1: b.x1 + 100, y1: b.y1 + 90 }
 }
 
 const wallPt = (wall: 'x' | 'y', u: number, z: number): Pt => (wall === 'y' ? P(u, 0, z) : P(0, u, z))
@@ -222,7 +217,6 @@ export function drawStatic(ctx: Ctx, L: Layout): void {
   ctx.stroke()
   ctx.globalAlpha = 1
   ctx.restore()
-  for (const p of L.pods) drawFloorSign(ctx, p)
   // wall-floor contact shadow
   ctx.save()
   toFloor(ctx, 0)
@@ -253,86 +247,6 @@ export function drawStatic(ctx: Ctx, L: Layout): void {
     }
   }
   drawWalls(ctx, L)
-}
-
-/** Text drawn on the floor next to each pod: machine icon, name and (dynamically) an online dot. */
-export function signMetrics(ctx: Ctx, p: Pod): { tw: number; name: string } {
-  const font = `700 15px ${FONT}`
-  const name = ellipsize(ctx, font, p.name, 40 * (p.zone[1] - p.zone[0]) - 90)
-  return { tw: textW(ctx, font, name), name }
-}
-
-function drawFloorSign(ctx: Ctx, p: Pod): void {
-  const [lx, ly] = p.label
-  ctx.save()
-  toFloor(ctx, 0)
-  ctx.translate(lx, ly)
-  ctx.scale(1 / 40, 1 / 40)
-  const font = `700 15px ${FONT}`
-  const { tw, name } = signMetrics(ctx, p)
-  const w = tw + 52
-  const h = 22
-  ctx.fillStyle = C.night ? 'rgba(20,16,32,0.32)' : 'rgba(255,252,246,0.75)'
-  rrect(ctx, -6, -h + 5, w, h, 11)
-  ctx.fill()
-  ctx.strokeStyle = rgba(dark(p.hue, 0.15), C.night ? 0.45 : 0.4)
-  ctx.lineWidth = 1
-  ctx.stroke()
-  ctx.save()
-  ctx.translate(9, -6)
-  ctx.fillStyle = dark(p.hue, C.night ? 0 : 0.12)
-  ctx.strokeStyle = ctx.fillStyle
-  ctx.lineWidth = 1.6
-  if (p.icon === 'laptop') {
-    rrect(ctx, -6, -5, 12, 8, 1.5)
-    ctx.stroke()
-    ctx.fillRect(-8, 4, 16, 2)
-  } else if (p.icon === 'cloud') {
-    ctx.beginPath()
-    ctx.arc(-3, 1, 3.6, Math.PI * 0.5, Math.PI * 1.5)
-    ctx.arc(1, -2, 4.2, Math.PI, Math.PI * 1.95)
-    ctx.arc(4.6, 1.2, 3.2, Math.PI * 1.5, Math.PI * 0.5)
-    ctx.closePath()
-    ctx.stroke()
-  } else {
-    rrect(ctx, -6, -6, 12, 5, 1.5)
-    ctx.stroke()
-    rrect(ctx, -6, 1, 12, 5, 1.5)
-    ctx.stroke()
-    ctx.fillRect(-3.5, -4.2, 2, 1.6)
-    ctx.fillRect(-3.5, 2.8, 2, 1.6)
-  }
-  ctx.restore()
-  ctx.font = font
-  ctx.textBaseline = 'alphabetic'
-  ctx.textAlign = 'left'
-  ctx.fillStyle = C.night ? '#efe6dc' : '#4a3a30'
-  ctx.fillText(name, 20, -1)
-  ctx.restore()
-}
-
-/** The machine's online dot on its floor sign (green online, grey offline). */
-export function drawSignDot(ctx: Ctx, p: Pod, online: boolean, t: number): void {
-  const [lx, ly] = p.label
-  ctx.save()
-  toFloor(ctx, 0)
-  ctx.translate(lx, ly)
-  ctx.scale(1 / 40, 1 / 40)
-  const { tw } = signMetrics(ctx, p)
-  const x = 20 + tw + 12
-  ctx.beginPath()
-  ctx.arc(x, -6, 3.2, 0, TAU)
-  ctx.fillStyle = online ? (C.night ? '#8fe0a5' : '#5aa86e') : C.night ? '#6f6884' : '#b9a894'
-  ctx.fill()
-  if (online) {
-    const k = (t * 0.7) % 1
-    ctx.strokeStyle = rgba(C.night ? '#8fe0a5' : '#5aa86e', 0.5 * (1 - k))
-    ctx.lineWidth = 1.2
-    ctx.beginPath()
-    ctx.arc(x, -6, 3.2 + k * 5, 0, TAU)
-    ctx.stroke()
-  }
-  ctx.restore()
 }
 
 function drawWalls(ctx: Ctx, L: Layout): void {
@@ -798,7 +712,7 @@ export function drawSelection(ctx: Ctx, F: Frame): void {
   }
 }
 
-/** Wall screen in each meeting room: live topic, who is in, recent lines and shared artifacts. */
+/** The screen in each meeting room: it lights up with the meeting and shows that something is going on. */
 export function drawWallScreens(ctx: Ctx, L: Layout, F: Frame): void {
   for (const rf of F.rooms) {
     const room = L.rooms[rf.index]
@@ -822,7 +736,6 @@ function drawWallScreen(ctx: Ctx, room: Room, rf: Frame['rooms'][number], F: Fra
   ctx.save()
   pathPoly(ctx, q)
   ctx.clip()
-  ctx.save()
   toWallY(ctx, 0, S.z1)
   ctx.translate(S.x0, 0)
   ctx.scale(1 / 40, 1 / 40)
@@ -833,87 +746,10 @@ function drawWallScreen(ctx: Ctx, room: Room, rf: Frame['rooms'][number], F: Fra
   g.addColorStop(1, '#1b2232')
   ctx.fillStyle = g
   ctx.fillRect(0, 0, w, h)
-  ctx.textBaseline = 'middle'
-  ctx.textAlign = 'left'
-  const m = rf.meeting
-  if (pw > 0.01 && m) {
+  if (pw > 0.01 && rf.meeting) {
     ctx.globalAlpha = pw
-    g = ctx.createLinearGradient(0, 0, w, h)
-    g.addColorStop(0, '#2f4a63')
-    g.addColorStop(1, '#253552')
-    ctx.fillStyle = g
-    ctx.fillRect(0, 0, w, h)
-    const paused = m.status === 'paused'
-    const ended = m.status === 'ended'
-    ctx.fillStyle = paused ? '#e0a23a' : ended ? '#7d8796' : '#e8805f'
-    rrect(ctx, 6, 5, paused ? 34 : ended ? 30 : 23, 9, 4.5)
-    ctx.fill()
-    ctx.fillStyle = '#fff'
-    ctx.font = `800 6px ${FONT}`
-    ctx.fillText(paused ? 'PAUSED' : ended ? 'ENDED' : 'LIVE', 11.5, 9.8)
-    ctx.fillStyle = '#ffffff'
-    ctx.font = `750 9.5px ${FONT}`
-    const tx = paused ? 45 : ended ? 41 : 34
-    ctx.fillText(ellipsize(ctx, `750 9.5px ${FONT}`, m.topic, w - tx - 10 - rf.members * 9), tx, 10)
-    const colors = F.chars
-      .filter((c) => c.inMeeting && (c.pose.spot ?? '').includes(`:${rf.index}:`))
-      .map((c) => c.look.color)
-    colors.slice(0, 8).forEach((col, i) => {
-      ctx.beginPath()
-      ctx.arc(w - 10 - i * 9, 9.6, 3.6, 0, TAU)
-      ctx.fillStyle = col
-      ctx.fill()
-    })
-    const art = rf.artU
-    if (art < 0 || !rf.artifact) {
-      ctx.font = `600 6.5px ${FONT}`
-      const lines = rf.lines.length
-        ? rf.lines.map((l) => `${l.who}: ${l.text}`)
-        : (m.agenda ?? '')
-            .split('\n')
-            .filter((s) => s.trim())
-            .slice(0, 3)
-      lines.slice(-3).forEach((s, i) => {
-        ctx.fillStyle = 'rgba(255,255,255,0.75)'
-        ctx.fillText(ellipsize(ctx, `600 6.5px ${FONT}`, s, w - 16), 8, 24 + i * 9.5)
-      })
-    } else {
-      const k = easeBack(art / 0.55)
-      const y = lerp(h + 4, 19, k)
-      ctx.fillStyle = 'rgba(0,0,0,0.25)'
-      rrect(ctx, 7, y + 2, w - 14, 30, 6)
-      ctx.fill()
-      ctx.fillStyle = '#fffaf2'
-      rrect(ctx, 6, y, w - 12, 30, 6)
-      ctx.fill()
-      ctx.fillStyle = '#7fa784'
-      rrect(ctx, 11, y + 5, 14, 19, 3)
-      ctx.fill()
-      ctx.fillStyle = 'rgba(255,255,255,0.85)'
-      for (let i = 0; i < 3; i++) ctx.fillRect(14, y + 10 + i * 4, 8, 1.4)
-      ctx.fillStyle = '#3a2e27'
-      ctx.font = `700 8.6px ${MONO}`
-      ctx.fillText(ellipsize(ctx, `700 8.6px ${MONO}`, rf.artifact.name, w - 70), 30, y + 11)
-      ctx.fillStyle = '#8a7a6c'
-      ctx.font = `600 6px ${MONO}`
-      ctx.fillText('shared in this meeting', 30, y + 21.5)
-      ctx.fillStyle = '#6c9a70'
-      rrect(ctx, w - 30, y + 5.5, 18, 10, 5)
-      ctx.fill()
-      ctx.fillStyle = '#fff'
-      ctx.font = `800 7px ${FONT}`
-      ctx.fillText(`v${rf.artifact.version}`, w - 26, y + 10.8)
-      if (art < 0.8) {
-        ctx.globalAlpha = pw * (1 - art / 0.8) * 0.6
-        ctx.fillStyle = '#fff'
-        ctx.fillRect(0, 0, w, h)
-      }
-    }
+    drawPresentation(ctx, room.index, rf, F, w, h)
     ctx.globalAlpha = 1
-  } else {
-    ctx.fillStyle = 'rgba(255,255,255,0.1)'
-    ctx.font = `700 7px ${FONT}`
-    ctx.fillText(`room ${room.index + 1} · free`, 8, h - 9)
   }
   g = ctx.createLinearGradient(0, 0, w, h)
   g.addColorStop(0, 'rgba(255,255,255,0.10)')
@@ -922,9 +758,60 @@ function drawWallScreen(ctx: Ctx, room: Room, rf: Frame['rooms'][number], F: Fra
   ctx.fillStyle = g
   ctx.fillRect(0, 0, w, h)
   ctx.restore()
-  ctx.restore()
   if (pw > 0.01) {
     const c = P((S.x0 + S.x1) / 2, 0.2, (S.z0 + S.z1) / 2)
     glowAt(ctx, c[0], c[1], 120, '#8ccfff', (C.night ? 0.22 : 0.08) * pw)
+  }
+}
+
+/** A slide without words: a title bar, who is in the room as dots, a few lines and a small chart. */
+function drawPresentation(
+  ctx: Ctx,
+  index: number,
+  rf: Frame['rooms'][number],
+  F: Frame,
+  w: number,
+  h: number,
+): void {
+  const g = ctx.createLinearGradient(0, 0, w, h)
+  g.addColorStop(0, '#2f4a63')
+  g.addColorStop(1, '#253552')
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, w, h)
+  const status = rf.meeting?.status
+  const bar = (x: number, y: number, len: number, thick: number, color: string) => {
+    ctx.fillStyle = color
+    rrect(ctx, x, y, len, thick, thick / 2)
+    ctx.fill()
+  }
+  bar(7, 6, w * 0.36, 6, status === 'paused' ? '#e0a23a' : status === 'ended' ? '#7d8796' : '#e8805f')
+  const colors = F.chars
+    .filter((c) => c.inMeeting && (c.pose.spot ?? '').includes(`:${index}:`))
+    .map((c) => c.look.color)
+  for (const [i, col] of colors.slice(0, 6).entries()) {
+    ctx.beginPath()
+    ctx.arc(w - 10 - i * 10, 9, 3.8, 0, TAU)
+    ctx.fillStyle = col
+    ctx.fill()
+  }
+  if (rf.artU >= 0) {
+    // A file was shared: a page slides in.
+    const y = lerp(h + 4, 18, easeBack(rf.artU / 0.55))
+    ctx.fillStyle = '#fffaf2'
+    rrect(ctx, w * 0.3, y, w * 0.4, h, 4)
+    ctx.fill()
+    bar(w * 0.34, y + 6, w * 0.2, 4, '#7fa784')
+    for (let i = 0; i < 4; i++) bar(w * 0.34, y + 14 + i * 5.4, w * (i % 2 ? 0.26 : 0.3), 2.4, '#cbbba8')
+    return
+  }
+  const lines = [0.42, 0.34, 0.38]
+  for (const [i, len] of lines.entries()) bar(8, 22 + i * 7.5, w * len, 3, 'rgba(255,255,255,0.5)')
+  const live = status === 'active'
+  for (let i = 0; i < 5; i++) {
+    const level = 0.45 + 0.35 * Math.sin(i * 1.7 + index) + (live ? 0.12 * wave(F.t, 0.25, i * 1.3) : 0)
+    const bh = clamp(level, 0.15, 1) * (h - 28)
+    ctx.fillStyle = i === 3 ? '#f2c063' : 'rgba(159,214,255,0.75)'
+    rrect(ctx, w * 0.6 + i * w * 0.07, h - 7 - bh, w * 0.045, bh, 1.5)
+    ctx.fill()
   }
 }

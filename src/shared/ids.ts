@@ -41,6 +41,7 @@ export const newOperatorId = (): string => `o_${randomBase32(16)}`
 export const newMessageId = (now?: number): string => `m_${ulid(now)}`
 export const newRoomId = (now?: number): string => `r_${ulid(now)}`
 export const newApprovalId = (now?: number): string => `p_${ulid(now)}`
+export const newLinkId = (): string => `l_${randomBase32(16)}`
 
 export const ID_PATTERNS = {
   agent: new RegExp(`^a_${B32_CHAR_CLASS}{16}$`),
@@ -49,9 +50,34 @@ export const ID_PATTERNS = {
   message: new RegExp(`^m_${B32_CHAR_CLASS}{26}$`),
   room: new RegExp(`^r_${B32_CHAR_CLASS}{26}$`),
   approval: new RegExp(`^p_${B32_CHAR_CLASS}{26}$`),
+  link: new RegExp(`^l_${B32_CHAR_CLASS}{16}$`),
 } as const
 
 export const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,47}$/
+
+/**
+ * Agent and machine names nobody may take: they read like the operator, the hub itself, a system notice or
+ * the model's vendor (an agent "operator" on a machine "hub" would show up as operator@hub), or they are the
+ * words a chat message uses to address the whole office (@everyone).
+ */
+export const RESERVED_NAMES: ReadonlySet<string> = new Set([
+  'operator',
+  'officemates',
+  'hub',
+  'system',
+  'user',
+  'admin',
+  'claude',
+  'anthropic',
+  'human',
+  'everyone',
+  'all',
+  'team',
+])
+
+export function isReservedName(name: string): boolean {
+  return RESERVED_NAMES.has(name.toLowerCase())
+}
 
 /** Turns any label (directory name, hostname, user input) into a valid agent or machine name. */
 export function sanitizeName(input: string, fallback = 'agent'): string {

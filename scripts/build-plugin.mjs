@@ -1,7 +1,7 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: Claude Code hook placeholders such as ${session_id} are literal strings
 // Prepares the Claude Code plugin in plugin/: regenerates hooks/hooks.json from src/cli/claude-hooks.ts
 // (the same source the CLI uses), syncs the version into plugin.json and the marketplace file, and copies
-// the bundled dist/cli.mjs + dist/hook.mjs into plugin/dist (run `npm run build` first).
+// the bundles and the licenses of what is inside from dist/ into plugin/dist (run `npm run build` first).
 // `--hooks-only` skips the copy (used by tests and before a build exists).
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -50,16 +50,17 @@ setVersion(join(root, '.claude-plugin', 'marketplace.json'), (j) => {
 
 if (!hooksOnly) {
   const dist = join(root, 'dist')
-  for (const file of ['cli.mjs', 'hook.mjs']) {
+  const files = ['cli.mjs', 'hook.mjs', 'THIRD-PARTY-LICENSES.txt']
+  for (const file of files) {
     if (!existsSync(join(dist, file))) {
       console.error(`dist/${file} is missing: run npm run build first`)
       process.exit(1)
     }
   }
   mkdirSync(join(plugin, 'dist'), { recursive: true })
-  for (const file of ['cli.mjs', 'hook.mjs']) {
+  for (const file of files) {
     copyFileSync(join(dist, file), join(plugin, 'dist', file))
-    chmodSync(join(plugin, 'dist', file), 0o755)
+    chmodSync(join(plugin, 'dist', file), file.endsWith('.mjs') ? 0o755 : 0o644)
   }
   console.log(`plugin ready: ${pathToFileURL(plugin).pathname} (version ${pkg.version})`)
 } else {

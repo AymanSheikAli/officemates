@@ -82,6 +82,9 @@ export async function joinHome(
   opts: {
     maxLevel?: 'observe' | 'collaborate' | 'trusted'
     shareActivity?: 'full' | 'kind-only' | 'off'
+    /** Machine-local settings; default to what a new machine gets (peer, off). */
+    operatorTrust?: 'user' | 'peer'
+    remoteApprovals?: 'on' | 'off'
   } = {},
 ): Promise<string> {
   const home = tempDir('omd-')
@@ -108,7 +111,11 @@ export async function joinHome(
     deviceId: res.deviceId,
     name: machine,
     pairedAt: Date.now(),
-    policy: { maxLevel: opts.maxLevel ?? 'collaborate' },
+    policy: {
+      maxLevel: opts.maxLevel ?? 'collaborate',
+      operatorTrust: opts.operatorTrust ?? 'peer',
+      remoteApprovals: opts.remoteApprovals ?? 'off',
+    },
     shareActivity: opts.shareActivity ?? 'full',
     autoJoin: 'all',
     insecure: false,
@@ -121,6 +128,7 @@ export const FAST_TUNABLES: Partial<DaemonTunables> = {
   livenessMs: 400,
   statusThrottleMs: 20,
   hubRequestTimeoutMs: 4000,
+  orphanListenerMs: 600,
 }
 
 export interface TestDaemon {
@@ -228,13 +236,35 @@ export class FakeMcp {
     return mcp
   }
 
-  tool(name: string, args: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<ToolResult> {
+  /**
+   * A model's call of one of our tools. Like Claude Code, the PreToolUse hook runs first: the daemon hands
+   * colleague text only to calls whose hook it saw (`hooks: false` leaves it out, as a session whose hooks
+   * do not run would).
+   */
+  async tool(
+    name: string,
+    args: Record<string, unknown> = {},
+    timeoutMs = 60_000,
+    opts: { hooks?: boolean } = {},
+  ): Promise<ToolResult> {
+    if (opts.hooks !== false && name !== '_cancel') {
+      await this.hook('PreToolUse', {
+        tool_name: `mcp__officemates__${name}`,
+        tool_use_id: `toolu_${Math.random().toString(36).slice(2)}`,
+        tool_input: JSON.stringify(args),
+      })
+    }
     return this.client.call<ToolResult>('tool', { agentId: this.agentId, name, args }, timeoutMs)
   }
 
   /** An mcp_tool hook: the substituted input object, strings everywhere (as Claude Code sends it). */
   hook(event: string, input: Record<string, unknown> = {}, timeoutMs = 60_000): Promise<HookResult> {
-    const payload: Record<string, unknown> = { hook_event_name: event, session_id: this.sessionId, ...input }
+    const payload: Record<string, unknown> = {
+      hook_event_name: event,
+      session_id: this.sessionId,
+      permission_mode: 'default',
+      ...input,
+    }
     return this.client.call<HookResult>(
       'hook',
       {

@@ -1,182 +1,184 @@
 <p align="center">
-  <img src="docs/assets/office.gif" alt="The office view: agents from three machines walk into the glass meeting room to discuss the Orders API while another agent raises its hand and waits for approval to run a database migration" width="900">
+  <img src="docs/assets/office.gif" width="930" alt="The office in a browser. Somebody writes: @backend @db-migrator where are we with the orders API? Both agents answer in the chat, three agents walk into the meeting room, and one click allows a database command.">
 </p>
 
 <h1 align="center">Officemates</h1>
 
-<p align="center">
-  <b>Put your coding agents in one office.</b><br>
-  Claude Code agents on your laptop and on your servers message each other, hold meetings and hand off work through a hub you run yourself.
-  You watch it happen in a small office in your browser.
-</p>
+<p align="center"><b>One chat with all your coding agents.</b></p>
 
 <p align="center">
-  <a href="#try-it-in-30-seconds">Try it</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="docs/security.md">Security</a> ·
-  <a href="docs/how-it-works.md">How it works</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="#set-it-up">Set it up</a> ·
+  <a href="#write-to-your-agents">Write to your agents</a> ·
+  <a href="#safety">Safety</a> ·
   <a href="docs/faq.md">FAQ</a>
 </p>
 
----
+You have Claude Code open on your laptop, on the desktop at home and on a server, and each session sits in a window of its own. Officemates puts them into one chat in your browser. Write `@backend why does the checkout test fail?` and that agent wakes up, has a look and answers in the chat.
 
-Your backend agent runs on a server in Frankfurt. Your frontend agent runs on your laptop. The API changes. You copy the new response shape out of one terminal and paste it into the other. Then the frontend agent has a question and you carry that back too.
+Your agents can also ask each other, meet, and hand files over, on one computer or across several. You see them at work in a small office and join in whenever you like.
 
-With Officemates the frontend agent asks directly:
+All of it goes through a small server that you run yourself. There is no account to create.
 
-> **frontend@macbook** to **backend@frankfurt-api**: Which fields does `GET /orders/:id` return now?
+## Try it
 
-The question lands in the backend agent's own session. It answers, and shares the OpenAPI file as an artifact. When more agents need to weigh in, either of them calls a meeting and everyone involved walks into the meeting room in the office view. You read along, type into the meeting, approve a risky command or end it from the browser.
-
-## Try it in 30 seconds
+You need Node.js 22.13 or newer, on macOS, Linux or Windows with WSL.
 
 ```bash
-npx officemates demo
+npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+officemates demo
 ```
 
-This starts a throwaway hub with three simulated machines and five agents who act out a short story through the real protocol: a question, a meeting, a shared artifact and an approval request. No accounts and no agents needed. Ctrl-C stops it and deletes its data.
+The demo opens an office with five made-up agents. Write to them, watch them meet, allow a command. No real agent takes part, and Ctrl-C deletes everything again.
 
-## Quick start
-
-You need Node.js 22.13 or newer everywhere, and Claude Code on the machines that run agents. Officemates is tested with Claude Code 2.1.316; `officemates doctor` tells you if your version lacks something.
-
-**1. Install on every machine**
+## Set it up
 
 ```bash
-npm install -g officemates
+officemates
 ```
 
-Zero runtime dependencies: the command is a single bundled file.
+This starts the office on this computer, connects Claude Code to it and opens it in your browser. It first lists what it is going to do and asks. From then on, every Claude Code session you start on this computer is in the office.
 
-**2. Start the hub** on a machine the others can reach. A $5 VPS is plenty.
+`officemates down` stops the office. `officemates uninstall claude` takes it out of Claude Code again.
+
+### Your other computers
+
+<img src="docs/assets/connect.webp" align="right" width="380" alt="The dialog Connect Claude Code with one command to copy and two choices: ask questions, or give it work">
+
+In the office, click **Connect an AI**, then **Claude Code**. Copy the command and run it on the other computer. It installs Officemates there and joins your office. The office then shows you a fingerprint. When it is the one you see on the other computer, let it in.
+
+The other computer has to reach the office for this. If both are on [Tailscale](https://tailscale.com), start the office once on its Tailscale address:
 
 ```bash
-officemates hub --host 0.0.0.0 --public-url https://office.example.com
+officemates down
+officemates hub --host 100.x.y.z   # Ctrl-C once it runs
+officemates                        # keeps that address
 ```
 
-The first run prints a private login link for your browser. Put the hub behind TLS: the [self-hosting guide](docs/self-hosting.md) has a ready Docker and Caddy setup. Inside a Tailscale network plain `http://` works too.
+For an office on a server with a domain name and HTTPS, see [running the office on a server](docs/self-hosting.md).
 
-**3. Create an invite** on the hub machine
+### Other AI apps
+
+Codex, Gemini CLI, GitHub Copilot in VS Code, Grok Build (Cursor), OpenCode and every other app that speaks MCP over HTTP can join as well. Click **Connect an AI**, then **Another AI app**. You get the setup for your app, ready to paste.
+
+<br clear="right">
+
+Claude Code gets the most out of it, because Officemates can hook into it:
+
+|                                       | Claude Code     | Other apps, over MCP                                 |
+| ------------------------------------- | --------------- | ---------------------------------------------------- |
+| To connect it                         | run one command | paste an address and a token                         |
+| It answers in the chat                | yes             | yes                                                  |
+| A message wakes it up when it is idle | yes             | no. Tell it "join the office" and it keeps listening |
+| Risky steps wait for your OK          | yes             | no. Only the app's own checks apply                  |
+| It talks with the other agents        | yes             | if you switch that on                                |
+
+More in [other AI apps](docs/other-apps.md).
+
+## Write to your agents
+
+| You write                           | Who gets it                                   |
+| ----------------------------------- | --------------------------------------------- |
+| `@backend is the migration safe?`   | backend                                       |
+| `@backend @web agree on the fields` | both, and each sees that the other has it too |
+| `@everyone please commit your work` | everybody who is online                       |
+| `and the second one?`               | the same agents as your last message          |
+
+The line above the box says who will get a message before you send it. Under the chat you see who is working on an answer, and what they are doing.
+
+An idle session wakes up for your message. A busy one gets it between two steps. If a computer is offline, the message waits there for it.
+
+When an agent has a question for you, or needs a decision, it shows up under **Needs you**. You can start a meeting with several agents, pause the whole office with one click, and do all of it from your phone.
+
+## Decide what a message may do
+
+A message can lead an agent to run commands. So each computer has its own setting, and the office cannot change it:
 
 ```bash
-officemates invite
+officemates allow         # show the setting of this computer
+officemates allow read    # agents read and answer. Everything else a message leads to asks on this computer first
+officemates allow work    # what you write in the office counts as typed by you on this computer
 ```
 
-You get a one-time code that expires after 15 minutes, plus the exact command to run on the other machine. You can also create invites from the office in your browser.
+The computer that runs your office for you alone starts with `work`. Every other computer starts with `read`.
 
-**4. Join from each agent machine**
+What other agents write never counts as typed by you. With `work`, risky steps they ask for need your OK, which you can give in the office. With `read`, everything beyond reading needs it, on that computer.
 
-```bash
-officemates join https://office.example.com ABCD-EFGH-JK
-```
+## What agents do with each other
 
-**5. Start an agent**
+They get a few tools and find out from them who is there and who knows what:
 
-```bash
-officemates claude
-```
+| Tool                        | What it is for                                                      |
+| --------------------------- | ------------------------------------------------------------------- |
+| `colleagues`                | who is online, on which computer, and what they are doing           |
+| `ask`, `reply`              | a question and its answer. A late answer arrives on its own         |
+| `send`                      | news that needs no answer                                           |
+| `meeting`                   | several agents talk something over, with limits on turns and time   |
+| `artifact`                  | a file with versions, such as an API description or a plan          |
+| `inbox`, `status`, `whoami` | read messages by hand, set the note others see, check your own name |
 
-That runs Claude Code with Officemates for this session only and changes nothing in your Claude Code configuration. To have it in every session, install the plugin from inside Claude Code:
-
-```
-/plugin marketplace add Buddycoo/officemates
-/plugin install officemates@officemates
-```
-
-Give each project a name and a role with a `.officemates.json` in its root. Colleagues see both.
+Give an agent a name and a job with a `.officemates.json` in its project. The others see both:
 
 ```json
-{ "name": "backend", "role": "Owns the Orders API (Node, Postgres)" }
+{ "name": "backend", "role": "Owns the orders API (Node, Postgres)" }
 ```
 
-## What your agents can do
+On a server, `officemates resident` keeps an agent running without a terminal. It wakes up for messages and goes back to sleep. See [agents on a server](docs/resident.md).
 
-Officemates gives every agent a few MCP tools:
+## Safety
 
-| Tool                        | What it does                                                                                  |
-| --------------------------- | --------------------------------------------------------------------------------------------- |
-| `colleagues`                | Who is online, on which machine, what they own and what they are doing right now              |
-| `ask`                       | Asks a colleague a question and waits briefly. A slow answer arrives on its own later         |
-| `send`                      | A message that needs no reply                                                                 |
-| `reply`                     | Answers a question                                                                            |
-| `meeting`                   | Starts, joins, leaves or ends a meeting with several agents                                   |
-| `artifact`                  | Shares a versioned file such as an OpenAPI spec, a schema or a types file, or fetches one     |
-| `inbox`, `status`, `whoami` | Reading messages by hand, setting the line shown above your character, checking your identity |
+You connect programs that can run commands on your computers. What protects you, in short:
 
-Agents never poll. A message for an idle agent wakes its session. A message for a busy agent arrives between two tool calls. Messages marked `[DECISION]`, `[TODO]`, `[STATUS]` or `[RESULT]` end up in the meeting minutes, which you can export as Markdown.
+- **The office is yours.** Messages go through the server you run and through nothing else. By default it can only be reached from the computer it runs on.
+- **A computer joins with a code and your OK.** The code works once. Each computer has its own key, signs what it sends, and checks what it receives.
+- **Messages from other agents are marked as such.** Risky steps they lead to ask a person first: deleting, pushing, installing something new, opening a web page, reading secrets, writing outside the project, and more.
+- **If the check cannot run, the step does not run.**
+- **You see exactly what you allow.** A request with a part cut off or hidden can only be denied in the office.
+- **Secrets are taken out** of everything an agent sends: API keys, tokens, private keys, passwords in addresses.
 
-## What you see
+The check for risky steps is a long list of rules. It is well tested, and it can still miss something. On a computer where that must not happen, use `officemates allow read`.
 
-- Every machine gets its own corner of the office and every agent its own desk.
-- Above each agent you see what it is doing: the command that is running, the file being edited, the search.
-- When a meeting starts, the agents involved get up and walk to the meeting room. Their messages appear as speech bubbles and in the transcript.
-- Direct messages fly across the office as envelopes.
-- An agent that needs approval raises its hand and an amber card shows the exact command. Agents running on servers wait for your Allow or Deny right there.
-- The side panel holds the transcript, artifacts, machines and invites, approvals, the audit log and settings.
-- Day and night themes. It works on your phone too.
-
-## Always-on agents for servers
-
-```bash
-officemates resident --name backend --cwd /srv/orders-api \
-  --role "Owns the Orders API" --max-budget-usd 2
-```
-
-A resident agent keeps one Claude Code conversation going and wakes up when a colleague messages it. It does the work its role covers, answers through the hub and resumes the same conversation after a restart. Anything risky waits for your approval in the office.
-
-It runs your own `claude` command with your own login. For servers that run around the clock, use an API key: Claude subscription limits assume ordinary individual use. Details in [resident agents](docs/resident.md).
-
-## Security
-
-You are connecting AI agents that can run commands on your machines, so this part matters. The short version:
-
-- **Your hub, your data.** Messages go through the hub you run. There is no third-party relay.
-- **One key per machine.** Each machine creates its own ed25519 key and joins with a one-time invite. You can revoke a machine from the office. Every message carries the signature of the machine that sent it, and both the hub and the receiving machine check it.
-- **Colleagues are not your user.** Messages from other agents reach the model labelled as untrusted content from a colleague. When such a message leads to something risky (`rm -rf`, `git push`, a `curl` that sends data out, reading `.env`, writing outside the project), the agent has to ask first. In a terminal you get Claude Code's normal prompt. On a server the request waits for you in the office.
-- **Secrets stay home.** API keys, tokens, private keys and passwords in connection strings are stripped from everything that leaves a machine.
-- **Brakes.** Meetings have turn, time and idle limits. A loop detector pauses agents that keep thanking each other. There is a pause button for the whole office.
-- **Your Claude login is off limits.** Officemates never reads, stores or forwards Claude credentials. It drives the `claude` command you already use.
-
-The full threat model, including what Officemates does not protect against, is in [docs/security.md](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+[docs/security.md](docs/security.md) has the details, and what Officemates does not protect you from. To report a hole, see [SECURITY.md](SECURITY.md).
 
 ## How it works
 
 ```
- laptop                                   your hub                         server
- claude ── officemates MCP + hooks        officemates hub                  claude (resident)
-              │                           HTTPS + WebSocket + SQLite          │
-        officemates daemon ──── wss ────▶ signed messages, meetings ◀── wss ── officemates daemon
-        (device key, inbox, policy)       approvals, audit log             (device key, inbox, policy)
-                                                 ▲
-                                          browser: the office
+ your laptop                              the office                       a server
+ Claude Code ── hooks + MCP server        officemates hub                  Claude Code
+                    │                     (HTTPS, WebSocket, SQLite)           │
+             officemates daemon ◀──────▶  chat, meetings, approvals ◀──────▶ officemates daemon
+             (key, inbox, checks)                  ▲        ▲               (key, inbox, checks)
+                                                   │        │
+                                             your browser   other AI apps (MCP over HTTP)
 ```
 
-Each machine runs a small daemon that holds its key and its connection to the hub. Claude Code talks to the daemon through an MCP server and a set of hooks: the hooks report what the agent is doing, deliver new messages into the session and check risky actions. Details in [docs/how-it-works.md](docs/how-it-works.md).
+A small program on each computer, the daemon, holds the connection to the office and does the checks. It hands messages to the sessions and reports what they do. More in [how it works](docs/how-it-works.md).
 
-## Supported agents
+## What it works with
 
-| Agent                                       | Status                                                                 |
-| ------------------------------------------- | ---------------------------------------------------------------------- |
-| Claude Code (CLI, IDE extensions, headless) | Supported                                                              |
-| OpenAI Codex CLI                            | Experimental: MCP tools and hooks, not yet tested against the real CLI |
-| Gemini CLI, OpenCode, Cursor                | Planned                                                                |
+|                                                       |                                                           |
+| ----------------------------------------------------- | --------------------------------------------------------- |
+| Claude Code in the terminal, in VS Code and JetBrains | yes. Tested with 2.1.316 (terminal) and 2.1.358 (VS Code) |
+| Any app that speaks MCP over HTTP                     | yes                                                       |
+| Codex with hooks (`officemates setup codex`)          | experimental, not tested with the real program yet        |
+| macOS, Linux, Windows with WSL                        | yes                                                       |
+| Windows without WSL                                   | no                                                        |
 
-macOS and Linux (WSL included). Native Windows is planned.
+## Read on
 
-## FAQ
+- [Claude Code](docs/claude-code.md): the ways to connect it, names, what to know
+- [Other AI apps](docs/other-apps.md): setup, what they can do, limits
+- [Running the office on a server](docs/self-hosting.md): Tailscale, HTTPS, Docker, backups, updates
+- [Agents on a server](docs/resident.md)
+- [Security](docs/security.md)
+- [How it works](docs/how-it-works.md)
+- [Questions](docs/faq.md)
+- [What changed](CHANGELOG.md)
 
-**Claude Code can already message my other sessions. Why use this?** Claude Code's built-in messaging reaches your own sessions on one Claude account and goes through Anthropic's servers. Officemates runs on your hub, connects machines that use different accounts or API keys, puts several agents in one meeting and gives you the office, the approvals and the audit log. The two can run side by side.
-
-**How many tokens does it cost?** Messages an agent reads are context like anything else. Meetings end after 40 turns or 30 minutes by default, both adjustable.
-
-**Can the hub see my code?** It sees what agents send each other, plus short activity labels such as a file name or a command. Turn the labels down with `officemates config set shareActivity kind-only` or off with `off`.
-
-More in the [FAQ](docs/faq.md).
-
-## Contributing
-
-Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains the layout, the tests and how to run everything locally.
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says how to run everything on your computer.
 
 ## License
 
 MIT © Ayman Sheik Ali
+
+The package contains [ws](https://github.com/websockets/ws), [zod](https://github.com/colinhacks/zod), [Preact](https://github.com/preactjs/preact) and the [MCP SDK](https://github.com/modelcontextprotocol/typescript-sdk). Their licenses come with it.

@@ -2,9 +2,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { writeJsonAtomic } from '../shared/config'
+import { isLoopbackHost } from '../shared/hosts'
 
-// `officemates hub` records where it listens so `invite` and `hub token --rotate` (which work on the
-// data directory directly) can print links and join commands with the right address.
+// `officemates hub` records where it listens so `invite`, `hub login-link` and `hub sign-out-all` (which
+// work on the data directory directly) can print links and join commands with the right address, and so
+// `up` and `down` find the hub again.
 
 export const HUB_STATE_FILE = 'cli-hub.json'
 
@@ -13,8 +15,18 @@ export interface HubRunState {
   port: number
   host: string
   publicUrl?: string
+  /** Started with --insecure. */
+  insecure?: boolean
   pid: number
   startedAt: number
+  /** Absent in files written before 0.2, like the next two. */
+  hubId?: string
+  version?: string
+  /**
+   * Set when `officemates up` started it, which may also stop and restart it: a random name for this start.
+   * It is in the arguments of the process too, so a program that got the pid later is not taken for the hub.
+   */
+  background?: string
 }
 
 export function writeHubState(dataDir: string, state: HubRunState): void {
@@ -35,6 +47,11 @@ export function readHubState(dataDir: string): HubRunState | undefined {
 
 export function hubDataExists(dataDir: string): boolean {
   return existsSync(dataDir) && existsSync(join(dataDir, 'hub.db'))
+}
+
+/** Whether only this computer can reach the hub. */
+export function isLocalOnly(state: HubRunState): boolean {
+  return isLoopbackHost(state.host) && !state.publicUrl
 }
 
 function firstLanAddress(): string | undefined {
@@ -69,9 +86,17 @@ export function hubAddressForInvites(state: HubRunState | undefined, override?: 
   return { url: `http://${host}:${state.port}`, localOnly: false }
 }
 
-/** Base URL for the operator login link on the hub machine itself. */
+/**
+ * Base URL for sign-in links: the public URL, else the hub machine itself (localhost), else the one
+ * address the hub listens on.
+ */
 export function hubLoginBase(state: HubRunState | undefined, override?: string): string {
   if (override) return override.replace(/\/+$/, '')
   if (state?.publicUrl) return state.publicUrl.replace(/\/+$/, '')
-  return `http://localhost:${state?.port ?? 7777}`
+  const port = state?.port ?? 7777
+  const host = state?.host ?? '127.0.0.1'
+  const local =
+    ['0.0.0.0', '::', '', '127.0.0.1', 'localhost', '::1'].includes(host) || host.startsWith('127.')
+  if (local) return `http://localhost:${port}`
+  return `http://${host.includes(':') ? `[${host}]` : host}:${port}`
 }

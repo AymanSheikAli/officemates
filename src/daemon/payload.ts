@@ -14,6 +14,8 @@ export interface HookInput {
   toolUseId?: string
   /** Always an object; {} when the hook did not carry one. */
   toolInput: Record<string, unknown>
+  /** The hook did not carry the tool input, so `toolInput` is empty or has parts of it at most. */
+  inputMissing?: true
   prompt?: string
   source?: string
   reason?: string
@@ -26,6 +28,39 @@ export interface HookInput {
   error?: string
   model?: string
   cursorVersion?: string
+}
+
+/**
+ * Permission modes in which Claude Code shows a PreToolUse "ask" to a person. Verified on 2.1.316 with
+ * `claude -p` and behind an SDK permission host (the path IDE extensions use): the ask reached the person in
+ * default (also reported for --permission-mode manual), acceptEdits and auto, and a matching allow rule did
+ * not override it. plan behaves like default.
+ */
+const ASKING_MODES = new Set(['default', 'manual', 'acceptEdits', 'plan', 'auto'])
+
+/**
+ * Whether a PreToolUse "ask" can be trusted to reach a person in this permission mode. In bypassPermissions
+ * (also what --dangerously-skip-permissions reports) Claude Code 2.1.316 drops an ask without notice when
+ * the call writes one of its own sensitive paths (.git, .claude, shell startup files, .mcp.json, ...), and
+ * the write runs. dontAsk never asks anyone. A missing or unknown mode gets the same answer as those: the
+ * gate denies instead of asking.
+ */
+export function askReachesPerson(permissionMode: string | undefined): boolean {
+  return permissionMode !== undefined && ASKING_MODES.has(permissionMode)
+}
+
+/** Plain words for a permission mode in refusal messages. */
+export function describePermissionMode(permissionMode: string | undefined): string {
+  switch (permissionMode) {
+    case 'bypassPermissions':
+      return 'permission prompts are switched off in this session (bypass permissions mode)'
+    case 'dontAsk':
+      return 'this session never asks for permission (dontAsk mode)'
+    case undefined:
+      return 'Officemates cannot tell whether this session can ask its user (no permission mode was reported)'
+    default:
+      return `Officemates cannot tell whether this session can ask its user (unknown permission mode "${permissionMode.slice(0, 40)}")`
+  }
 }
 
 /** Fields a plugin may flatten into the mcp_tool input instead of passing `${tool_input}` whole. */
@@ -78,7 +113,8 @@ function hookArray(value: unknown): unknown[] {
 
 export function normalizeHookPayload(event: string, payload: Record<string, unknown>): HookInput {
   const p = payload
-  const toolInput: Record<string, unknown> = { ...(hookObject(p.tool_input) ?? {}) }
+  const given = hookObject(p.tool_input)
+  const toolInput: Record<string, unknown> = { ...given }
   for (const key of FLATTENED_TOOL_FIELDS) {
     const v = hookString(p[key])
     if (v !== undefined && toolInput[key] === undefined) toolInput[key] = v
@@ -88,6 +124,7 @@ export function normalizeHookPayload(event: string, payload: Record<string, unkn
     toolInput,
     stopHookActive: hookBool(p.stop_hook_active),
     backgroundTasks: hookArray(p.background_tasks),
+    ...(given ? {} : { inputMissing: true }),
   }
   const set = <K extends keyof HookInput>(key: K, value: HookInput[K] | undefined) => {
     if (value !== undefined) input[key] = value
@@ -102,7 +139,11 @@ export function normalizeHookPayload(event: string, payload: Record<string, unkn
   set('prompt', hookString(p.prompt))
   set('source', hookString(p.source))
   set('reason', hookString(p.reason))
-  set('lastAssistantMessage', hookString(p.last_assistant_message))
+  // Not hookString: an answer may well be the word "null".
+  set(
+    'lastAssistantMessage',
+    typeof p.last_assistant_message === 'string' ? p.last_assistant_message || undefined : undefined,
+  )
   set('subagentId', hookString(p.agent_id))
   set('subagentType', hookString(p.agent_type))
   set('error', hookString(p.error))

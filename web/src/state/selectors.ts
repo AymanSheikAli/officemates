@@ -6,12 +6,33 @@ import type {
   ArtifactMeta,
   MachineInfo,
   Meeting,
-  Principal,
   UiMessage,
 } from '../../../src/shared/protocol'
+import { openQuestions } from '../chat/stream'
+import { type ChatView, chatKey, isTeamMessage } from '../chat/views'
 import type { OfficeState } from './reducer'
 
 export const IDLE_SLEEP_MS = 2 * 60_000
+
+/** The hub may have messages of this chat from before those the page has. */
+export function hasMore(s: OfficeState, view: ChatView): boolean {
+  return s.older.get(chatKey(view))?.more ?? !s.complete
+}
+
+/** What waits for the person: decisions, computers that want in, and questions agents asked. */
+export interface NeedsYou {
+  approvals: Approval[]
+  machines: MachineInfo[]
+  questions: UiMessage[]
+  count: number
+}
+
+export function needsYou(s: OfficeState, now: number): NeedsYou {
+  const approvals = pendingApprovals(s)
+  const machines = [...s.machines.values()].filter((m) => m.status === 'pending')
+  const questions = openQuestions(s.messages.filter(isTeamMessage), s.agents, now)
+  return { approvals, machines, questions, count: approvals.length + machines.length + questions.length }
+}
 
 export function approvedMachines(s: OfficeState): MachineInfo[] {
   return [...s.machines.values()]
@@ -58,10 +79,6 @@ export function liveMeetings(s: OfficeState): Meeting[] {
     .sort((a, b) => a.createdAt - b.createdAt || (a.meetingId < b.meetingId ? -1 : 1))
 }
 
-export function recentMeetings(s: OfficeState): Meeting[] {
-  return [...s.meetings.values()].sort((a, b) => b.createdAt - a.createdAt)
-}
-
 /** Agent members still in the meeting, in join order (the hub lists the host first on ties). */
 export function activeAgentMembers(m: Meeting): string[] {
   return m.members
@@ -70,10 +87,13 @@ export function activeAgentMembers(m: Meeting): string[] {
     .map((x) => x.id)
 }
 
+/** Those that can be decided here come first, the oldest of them on top. */
 export function pendingApprovals(s: OfficeState): Approval[] {
   return [...s.approvals.values()]
     .filter((a) => a.status === 'pending')
-    .sort((a, b) => a.createdAt - b.createdAt)
+    .sort(
+      (a, b) => Number(b.kind === 'blocking') - Number(a.kind === 'blocking') || a.createdAt - b.createdAt,
+    )
 }
 
 export function settledApprovals(s: OfficeState): Approval[] {
@@ -92,25 +112,12 @@ export function pendingApprovalFor(s: OfficeState, agentId: string): Approval | 
   return best
 }
 
-export function roomOfMessage(m: UiMessage): string | undefined {
-  return m.to.kind === 'room' ? m.to.roomId : undefined
-}
-
 export function meetingMessages(s: OfficeState, meetingId: string): UiMessage[] {
   return s.messages.filter((m) => m.to.kind === 'room' && m.to.roomId === meetingId)
 }
 
 export function meetingArtifacts(s: OfficeState, meetingId: string): ArtifactMeta[] {
   return s.artifacts.filter((a) => a.roomId === meetingId)
-}
-
-/** Direct message between two principals (not a meeting post, not a system notice). */
-export function isDirect(m: UiMessage): boolean {
-  return m.to.kind === 'agent' && m.from.kind !== 'system'
-}
-
-export function principalAgentId(p: Principal): string | undefined {
-  return p.kind === 'agent' ? p.agentId : undefined
 }
 
 export function agentHandle(s: OfficeState, agentId: string): string {

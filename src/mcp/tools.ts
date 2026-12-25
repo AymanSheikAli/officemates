@@ -79,7 +79,11 @@ export const TOOL_SCHEMAS = {
       .max(200)
       .optional()
       .describe('join/leave/end: the meeting id (r_...) or topic.'),
-    summary: z.string().max(LIMITS.SUMMARY_MAX).optional().describe('end: the outcome, for the minutes.'),
+    summary: z
+      .string()
+      .max(LIMITS.SUMMARY_MAX)
+      .optional()
+      .describe('end: the outcome, for the person who reads it later.'),
   }),
   artifact: z.object({
     action: z.enum(['share', 'get', 'list']),
@@ -132,25 +136,26 @@ export const TOOL_DEFS: readonly ToolDef[] = [
     name: 'send',
     title: 'Send a message',
     description:
-      'Send a message to a colleague or a meeting. No reply is expected; use ask when you need an answer.',
+      'Send a message to a colleague, a meeting or the operator (to: "operator"), the person who runs the office. No reply is expected; use ask when you need an answer.',
     alwaysLoad: true,
   },
   {
     name: 'ask',
     title: 'Ask a colleague',
-    description: `Ask a colleague a question and wait briefly (default ${ASK_WAIT_DEFAULT_SECONDS} s) for the answer. If it is not back in time, keep working: it reaches you automatically later.`,
+    description: `Ask a colleague, or the operator (to: "operator"), a question and wait briefly (default ${ASK_WAIT_DEFAULT_SECONDS} s) for the answer. If it is not back in time, keep working: it reaches you automatically later.`,
     alwaysLoad: true,
   },
   {
     name: 'reply',
     title: 'Reply',
-    description: "Answer a colleague's question. Use the id of their <officemates-message>.",
+    description:
+      "Answer a colleague's question or a message from the operator. Use the id of their <officemates-message>.",
     alwaysLoad: true,
   },
   {
     name: 'inbox',
     title: 'Inbox',
-    description: `Read new messages from colleagues now, optionally waiting up to ${WAIT_MAX_SECONDS} s for one. Messages also arrive on their own, so you rarely need this.`,
+    description: `Read new messages now, optionally waiting up to ${WAIT_MAX_SECONDS} s for one. Messages also arrive on their own, so you rarely need this.`,
     alwaysLoad: true,
   },
   {

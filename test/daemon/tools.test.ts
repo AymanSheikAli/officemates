@@ -12,6 +12,8 @@ async function call(
   args: Record<string, unknown> = {},
   conn = u.conn,
 ) {
+  // Like Claude Code: the PreToolUse hook for this call passed first (it admits one call of the tool).
+  u.core.registry.get(agentId)?.turns.admitTool(name)
   const r = await u.tools.call({ agentId, name, args }, conn)
   if (r instanceof Handoff) {
     r.done(true)

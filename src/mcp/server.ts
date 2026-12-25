@@ -1,13 +1,11 @@
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { format } from 'node:util'
 import { McpServer } from '@modelcontextprotocol/server'
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio'
 import { z } from 'zod'
-import { classify } from '../daemon/policy/classify'
 import { errorMessage } from '../shared/errors'
-import type { AgentRegisterParams, HookEnv, HookParams, HookResult } from '../shared/ipc'
+import type { AgentRegisterParams } from '../shared/ipc'
 import { IpcCallError } from '../shared/ipc-client'
 import { createLogger, type Logger } from '../shared/log'
 import { homePaths, officematesHome } from '../shared/paths'
@@ -15,15 +13,9 @@ import { AgentIdSchema, type Vendor } from '../shared/protocol'
 import { VERSION } from '../shared/version'
 import { type ClientInfo, ClientInfoSniffer, detectVendor } from './client-info'
 import { PeerTurnCache } from './gate-cache'
-import {
-  carriesPeerMessages,
-  failClosedDeny,
-  hookResultText,
-  isClaudeCodeClient,
-  isModelCall,
-  normalizeHookInput,
-  peerTurnAsk,
-} from './hook-input'
+import { GateMarker } from './gate-marker'
+import { carriesPeerMessages, isClaudeCodeClient, isModelCall } from './hook-input'
+import { HookForwarder } from './hooks'
 import { buildInstructions } from './instructions'
 import { DaemonSession } from './session'
 import {
@@ -99,26 +91,6 @@ export function registerParams(info: ClientInfo | undefined, env: NodeJS.Process
   return params
 }
 
-function hookEnv(env: NodeJS.ProcessEnv): HookEnv {
-  const out: HookEnv = {}
-  const pick = (key: keyof HookEnv, max: number) => {
-    const value = clip(env[key], max)
-    if (value) out[key] = value
-  }
-  pick('OFFICEMATES_AGENT_ID', 40)
-  pick('CLAUDE_CODE_SESSION_ID', 100)
-  pick('CLAUDE_PROJECT_DIR', 4096)
-  pick('CURSOR_VERSION', 40)
-  return out
-}
-
-/** Hook holds (resident approvals, meeting waits) stay below each hook's own timeout. */
-function hookTimeoutMs(event: string): number {
-  if (event === 'PreToolUse' || event === 'PermissionRequest') return 590_000
-  if (event === 'Stop') return 290_000
-  return 25_000
-}
-
 /** stdout carries the MCP protocol only: anything printed by accident goes to stderr. */
 function protectStdout(): void {
   const toStderr = (...args: unknown[]) => {
@@ -133,8 +105,7 @@ interface HandlerDeps {
   session: DaemonSession
   cache: PeerTurnCache
   log: Logger
-  env: NodeJS.ProcessEnv
-  vendor: () => Vendor
+  hooks: HookForwarder
   /** clientInfo.name from the opening handshake, when seen. */
   clientName: () => string | undefined
   progressMs: number
@@ -202,81 +173,6 @@ async function callTool(
   }
 }
 
-function classifyForFailClosed(payload: Record<string, unknown>, env: NodeJS.ProcessEnv) {
-  const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : ''
-  const input =
-    typeof payload.tool_input === 'object' && payload.tool_input !== null
-      ? (payload.tool_input as Record<string, unknown>)
-      : {}
-  const cwd = typeof payload.cwd === 'string' ? payload.cwd : process.cwd()
-  try {
-    return classify({ toolName, input }, { cwd, projectRoot: env.CLAUDE_PROJECT_DIR || cwd, home: homedir() })
-  } catch {
-    return { category: 'unknown' as const, risky: true, reasons: ['could not classify the tool call'] }
-  }
-}
-
-async function handleHook(deps: HandlerDeps, input: Record<string, unknown>): Promise<string> {
-  const { session, cache, log, env } = deps
-  const hook = normalizeHookInput(input)
-  if (!hook) return '{}'
-  const { event, payload } = hook
-  const promptId = payload.prompt_id
-  if (event === 'PreToolUse') cache.noteToolUse(payload.tool_use_id, promptId)
-  // A turn woken by the idle listener carries the colleague's message in its prompt.
-  if (event === 'UserPromptSubmit' && carriesPeerMessages(payload.prompt as string | undefined)) {
-    cache.markPeer(promptId)
-  }
-  try {
-    if (session.state === 'starting') await session.whenReady(3_000)
-    else if (session.state !== 'ready') session.poke()
-    const agentId = session.agentId
-    const peerTurn = cache.isPeer(promptId)
-    const params: HookParams = {
-      vendor: deps.vendor(),
-      event,
-      payload,
-      via: 'mcp_tool',
-      ...(agentId ? { agentId } : {}),
-      pid: process.pid,
-      ppid: process.ppid,
-      env: hookEnv(env),
-      // We remember colleague turns across daemon restarts; the daemon gates them even if it forgot.
-      ...(peerTurn ? { peerTurn: true } : {}),
-    }
-    const result = await session.call<HookResult | undefined>('hook', params, hookTimeoutMs(event))
-    let text = hookResultText(event, result)
-    if (event === 'PreToolUse' && peerTurn && text.trim() === '{}' && result?.turn?.peerInfluenced !== true) {
-      // A daemon that does not see this turn as a colleague's (an older or restarted daemon) let a call
-      // through that we know belongs to one: risky tools still need the user's go-ahead.
-      const verdict = classifyForFailClosed(payload, env)
-      if (verdict.risky) {
-        log.warn('daemon did not gate a colleague turn; asking for a risky tool', { tool: payload.tool_name })
-        text = peerTurnAsk(verdict.reasons)
-      }
-    }
-    // The daemon names the turn and whether colleagues influenced it; the message marker in the
-    // injected text covers daemons that do not report it.
-    if (result?.turn?.peerInfluenced) cache.markPeer(result.turn.promptId)
-    if (carriesPeerMessages(text)) cache.markPeer(promptId)
-    return text
-  } catch (e) {
-    // Fail open (a broken Officemates must not break the session), except for turns we know a
-    // colleague started or steered: there, risky tools are refused while the daemon is unreachable.
-    if (event === 'PreToolUse' && cache.isPeer(promptId)) {
-      const verdict = classifyForFailClosed(payload, env)
-      if (verdict.risky) {
-        log.warn('daemon unreachable during a colleague turn; refusing a risky tool', {
-          tool: payload.tool_name,
-        })
-        return failClosedDeny(verdict.reasons)
-      }
-    }
-    log.debug('hook not served', { event, error: errorMessage(e) })
-    return '{}'
-  }
-}
-
 export function createOfficematesServer(deps: HandlerDeps, instructions: string): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: VERSION }, { instructions })
   for (const def of TOOL_DEFS) {
@@ -316,10 +212,38 @@ export function createOfficematesServer(deps: HandlerDeps, instructions: string)
           true,
         )
       }
-      return textResult(await handleHook(deps, (args ?? {}) as Record<string, unknown>))
+      return textResult(await deps.hooks.handle((args ?? {}) as Record<string, unknown>, req.signal))
     },
   )
   return server
+}
+
+/**
+ * Ties the gate file to what is known about the conversation. An earlier server of the same Claude Code process
+ * may have left one: the conversation then still holds the colleague text.
+ */
+function keepGateFile(o: {
+  home: string
+  session: DaemonSession
+  cache: PeerTurnCache
+  log: Logger
+}): GateMarker {
+  const { home, session, cache, log } = o
+  const marker = new GateMarker({
+    home,
+    claudePid: process.ppid,
+    mcpPid: process.pid,
+    ping: () => session.ping(),
+    onAdopted: (sessionId) => {
+      cache.noteSession(sessionId)
+      cache.markConversation()
+    },
+    log,
+  })
+  cache.onInfluenced = () => marker.activate(cache.sessionId)
+  cache.onNewConversation = () => marker.deactivate()
+  marker.adopt(cache.sessionId)
+  return marker
 }
 
 /** `officemates mcp`: the stdio MCP server Claude Code (or Codex) starts for each session. */
@@ -341,6 +265,7 @@ export async function runMcpServer(opts: McpServerOptions = {}): Promise<void> {
 
   const session = new DaemonSession({ home, env, log })
   const cache = new PeerTurnCache()
+  const marker = keepGateFile({ home, session, cache, log })
   let vendor: Vendor = detectVendor(undefined, env)
   let clientName: string | undefined
   void sniffer.info.then((info) => {
@@ -351,8 +276,7 @@ export async function runMcpServer(opts: McpServerOptions = {}): Promise<void> {
     session,
     cache,
     log,
-    env,
-    vendor: () => vendor,
+    hooks: new HookForwarder({ session, cache, log, env, vendor: () => vendor }),
     clientName: () => clientName,
     progressMs,
   }
@@ -361,6 +285,7 @@ export async function runMcpServer(opts: McpServerOptions = {}): Promise<void> {
     const info = await Promise.race([sniffer.info, sleep(2_000).then(() => undefined)])
     vendor = detectVendor(info, env)
     await session.start(registerParams(info, env))
+    marker.follow(session.registration?.runtimePid)
   })()
 
   const handle = serveStdio(
@@ -384,6 +309,8 @@ export async function runMcpServer(opts: McpServerOptions = {}): Promise<void> {
     if (closing) return
     closing = true
     log.info('shutting down', { reason })
+    // The file stays: if Claude Code goes on without this server, the guard hook has to know.
+    marker.stop()
     // Claude Code follows SIGINT with SIGTERM after 100 ms and SIGKILL 400 ms later.
     setTimeout(() => process.exit(0), 800).unref()
     void (async () => {

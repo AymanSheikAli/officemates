@@ -4,7 +4,7 @@ import { type ProjectConfig, ProjectConfigSchema } from '../shared/config'
 import { NAME_PATTERN, sanitizeName } from '../shared/ids'
 import { LIMITS } from '../shared/limits'
 
-// Agent naming: a project's .officemates.json, then the explicit hint, then the git root (or cwd)
+// Agent naming: the explicit hint, then a project's .officemates.json, then the git root (or cwd)
 // basename. Names are sanitized and made unique among this machine's live agents with -2, -3 suffixes.
 
 export interface FsProbe {
@@ -81,11 +81,11 @@ export function findProjectConfig(
 export interface NameInput {
   cwd: string
   home: string
-  /** Explicit name: OFFICEMATES_AGENT_NAME from the MCP server, or `resident --name`. */
+  /** Given for this one session, so it beats the project file: OFFICEMATES_AGENT_NAME or `resident --name`. */
   nameHint?: string
-  /** A resident's --name beats the project file; for interactive sessions the project file wins. */
-  hintWins?: boolean
   roleHint?: string
+  /** Whether the role beats the project file, too (`resident --role`). */
+  hintWins?: boolean
 }
 
 export interface ResolvedName {
@@ -108,9 +108,7 @@ export function resolveAgentName(
   const gitRoot = findGitRoot(cwd, fs)
   const hit = findProjectConfig(cwd, { home: input.home, ...(gitRoot ? { gitRoot } : {}) }, fs, onInvalid)
   const projectRoot = gitRoot ?? cwd
-  const fromFile = hit?.config.name
-  const raw = input.hintWins ? (input.nameHint ?? fromFile) : (fromFile ?? input.nameHint)
-  const name = sanitizeName(raw ?? basename(projectRoot), 'agent')
+  const name = sanitizeName(input.nameHint ?? hit?.config.name ?? basename(projectRoot), 'agent')
   const out: ResolvedName = {
     name,
     projectRoot,

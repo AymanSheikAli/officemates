@@ -75,7 +75,8 @@ export function cleanMultiline(s: string, max: number): string {
   return cut(cleanText(s, true), max)
 }
 
-function cut(s: string, max: number): string {
+/** At most `max` characters, without splitting a surrogate pair. */
+export function cut(s: string, max: number): string {
   if (s.length <= max) return s
   const code = s.charCodeAt(max - 1)
   return s.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max)

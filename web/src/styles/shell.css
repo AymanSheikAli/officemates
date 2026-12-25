@@ -1,0 +1,450 @@
+/* The page in its three widths, the list of chats, and the bar above each page. */
+
+.shell {
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  height: 100dvh;
+
+  &.wide {
+    grid-template-columns: 264px minmax(0, 1fr) auto auto;
+  }
+
+  &.narrow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.main {
+  grid-area: 1 / 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+
+  .narrow & {
+    grid-area: 1 / 1;
+  }
+}
+
+/* At the top of the page, where they never cover the writing box. They lie over a panel too. */
+.notices {
+  position: relative;
+  z-index: 60;
+  grid-area: 1 / 2;
+  align-self: start;
+  justify-self: center;
+  width: min(460px, 100% - 24px);
+  margin-top: calc(var(--head) + var(--strips, 0px) + var(--tabs, 0px) + 8px);
+  pointer-events: none;
+
+  li {
+    pointer-events: auto;
+  }
+
+  .narrow & {
+    grid-area: 1 / 1;
+  }
+
+  /* Below the tabs of the settings. Strips.tsx sets --strips, the height of the lines about the whole page. */
+  .shell:has(.tabs) & {
+    --tabs: 44px;
+  }
+}
+
+.skip {
+  position: fixed;
+  z-index: 70;
+  top: 8px;
+  left: 8px;
+
+  &:not(:focus) {
+    transform: translateY(-200%);
+  }
+}
+
+.scrim {
+  position: fixed;
+  z-index: 30;
+  inset: 0;
+  background: var(--scrim);
+  cursor: default;
+}
+
+.divider {
+  position: relative;
+  z-index: 2;
+  width: 1px;
+  background: var(--line);
+  cursor: col-resize;
+  touch-action: none;
+
+  /* Easier to grab than one pixel. */
+  &::before {
+    position: absolute;
+    inset: 0 -5px;
+    content: "";
+  }
+
+  &:is(:hover, :focus-visible, :active) {
+    background: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+    outline: none;
+  }
+}
+
+/* ---------- the bar above a page ---------- */
+
+.page-head,
+.office > header {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  min-height: var(--head);
+  padding: 8px 12px 8px 20px;
+  border-bottom: 1px solid var(--line);
+
+  .what {
+    flex: 1;
+    min-width: 0;
+  }
+
+  h1,
+  h2 {
+    font-size: 16px;
+  }
+
+  h1,
+  h2,
+  p {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  p {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.35;
+  }
+
+  .avatar {
+    margin-right: 4px;
+  }
+}
+
+.narrow {
+  .page-head {
+    flex-wrap: wrap;
+    gap: 4px;
+    justify-content: flex-end;
+    padding: 6px 8px;
+
+    /* A meeting on hold has more buttons than fit beside its title on a small phone. */
+    .what {
+      flex-basis: 76px;
+    }
+  }
+
+  /* Still the name of the button for a screen reader. */
+  .wide-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .page-head .needs {
+    gap: 5px;
+    min-width: 42px;
+    padding: 0 9px;
+    border-color: transparent;
+    background: var(--amber);
+    color: var(--on-amber);
+    font-weight: 700;
+  }
+
+  .page-head .btn:has(.wide-only) {
+    width: 42px;
+    padding: 0;
+  }
+}
+
+/* ---------- lines above the page ---------- */
+
+.strips {
+  flex: none;
+}
+
+.strip {
+  display: flex;
+  flex: none;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 12px 8px 20px;
+  background: var(--amber-soft);
+  color: var(--amber-text);
+  font-size: 14px;
+
+  > span {
+    flex: 1;
+  }
+
+  &.lost .icon {
+    animation: turn 1.6s linear infinite;
+  }
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- the list of chats ---------- */
+
+.sidebar {
+  --ring: var(--side);
+
+  grid-area: 1 / 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  outline: none;
+  background: var(--side);
+
+  .narrow & {
+    position: fixed;
+    z-index: 40;
+    inset: 0 auto 0 0;
+    width: min(300px, 86vw);
+    box-shadow: var(--shadow);
+  }
+
+  .brand {
+    display: flex;
+    flex: none;
+    gap: 10px;
+    align-items: center;
+    min-height: var(--head);
+    padding: 8px 16px;
+    font-family: var(--round);
+    font-size: 17px;
+
+    b {
+      min-width: 0;
+      overflow: hidden;
+      font-weight: 700;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  .tag-demo {
+    flex: none;
+    padding: 1px 8px;
+    border-radius: 9px;
+    background: var(--amber-soft);
+    color: var(--amber-text);
+    font-family: var(--font);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .lists {
+    flex: 1;
+    min-height: 0;
+    padding: 4px 8px 16px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  section {
+    margin-top: 18px;
+  }
+
+  h2,
+  h3,
+  summary,
+  .none {
+    padding: 0 10px;
+    color: var(--muted);
+    font-family: var(--font);
+    font-size: 13px;
+  }
+
+  h2 {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 28px;
+    font-weight: 650;
+
+    .btn {
+      margin-right: -6px;
+    }
+  }
+
+  h3 {
+    margin: 6px 0 2px;
+    font-size: 12px;
+    font-weight: 450;
+  }
+
+  summary {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    min-height: 32px;
+    border-radius: var(--radius-s);
+    cursor: pointer;
+    list-style: none;
+
+    &::-webkit-details-marker {
+      display: none;
+    }
+
+    &:hover {
+      color: var(--ink);
+    }
+
+    .icon {
+      width: 14px;
+      height: 14px;
+      transition: transform 0.15s ease;
+    }
+
+    details[open] > & .icon {
+      transform: rotate(90deg);
+    }
+  }
+
+  footer {
+    display: grid;
+    flex: none;
+    gap: 6px;
+    padding: 12px;
+    border-top: 1px solid var(--line);
+
+    .tools {
+      display: flex;
+      justify-content: space-between;
+
+      .btn {
+        gap: 6px;
+        padding: 0 9px;
+      }
+
+      .btn.icon {
+        padding: 0;
+      }
+    }
+  }
+}
+
+.nav {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-height: 34px;
+  padding: 3px 10px;
+  border-radius: var(--radius-s);
+  color: var(--ink);
+  font-size: 14px;
+  text-decoration: none;
+
+  > .icon {
+    width: 24px;
+    padding: 0 3px;
+    color: var(--muted);
+  }
+
+  .label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  &:hover {
+    background: color-mix(in srgb, var(--edge) 28%, transparent);
+  }
+
+  &[aria-current="page"] {
+    --ring: var(--card);
+
+    background: var(--card);
+    box-shadow: 0 1px 3px rgba(60, 40, 20, 0.12);
+    font-weight: 600;
+  }
+
+  &.fresh .label {
+    font-weight: 650;
+  }
+
+  &.over {
+    color: var(--muted);
+  }
+
+  &.live > .icon {
+    color: var(--ok);
+  }
+
+  &.needs {
+    margin-top: 2px;
+    background: var(--amber-soft);
+    color: var(--amber-text);
+    font-weight: 650;
+
+    > .icon {
+      color: inherit;
+    }
+
+    .badge {
+      background: var(--amber);
+      color: var(--on-amber);
+    }
+  }
+
+  @media (pointer: coarse) {
+    min-height: 42px;
+  }
+}
+
+.badge {
+  flex: none;
+  min-width: 20px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 20px;
+  text-align: center;
+}
+
+.new-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.needs-mark {
+  flex: none;
+  width: 20px;
+  border-radius: 10px;
+  background: var(--amber);
+  color: var(--on-amber);
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 20px;
+  text-align: center;
+}

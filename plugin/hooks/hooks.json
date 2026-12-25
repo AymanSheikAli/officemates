@@ -12,6 +12,17 @@
               "SessionStart"
             ],
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "listen"
+            ],
+            "timeout": 604800,
+            "async": true,
+            "asyncRewake": true
           }
         ]
       }
@@ -49,6 +60,17 @@
               "prompt": "${prompt}"
             },
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "listen"
+            ],
+            "timeout": 604800,
+            "async": true,
+            "asyncRewake": true
           }
         ]
       }
@@ -74,6 +96,19 @@
               "tool_input": "${tool_input}"
             },
             "timeout": 600
+          },
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": [
+              "-c",
+              "h=$OFFICEMATES_HOME; [ -n \"$h\" ] || h=$HOME/.officemates; [ -e \"$h/run/gate/$PPID.json\" ] || exit 0; \"$@\" \"$PPID\" && exit 0; echo \"[Officemates] Blocked: this session holds messages from other agents, and its safety check could not run.\" >&2; exit 2",
+              "officemates-guard",
+              "node",
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "guard"
+            ],
+            "timeout": 30
           }
         ]
       }
@@ -170,7 +205,7 @@
               "tool_name": "${tool_name}",
               "tool_input": "${tool_input}"
             },
-            "timeout": 600
+            "timeout": 43260
           }
         ]
       }
@@ -204,7 +239,7 @@
               "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
               "listen"
             ],
-            "timeout": 86400,
+            "timeout": 604800,
             "async": true,
             "asyncRewake": true
           }
@@ -230,6 +265,17 @@
               "error_details": "${error_details}"
             },
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/dist/hook.mjs",
+              "listen"
+            ],
+            "timeout": 604800,
+            "async": true,
+            "asyncRewake": true
           }
         ]
       }

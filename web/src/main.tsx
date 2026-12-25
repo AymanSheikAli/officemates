@@ -1,13 +1,14 @@
 import { render } from 'preact'
-import './styles/app.css'
 import { App } from './app/App'
-import { Controller, readParams } from './app/controller'
+import { Controller } from './app/controller'
 import { installDebugHooks } from './app/debug'
+import { readParams } from './app/params'
+import './styles/index.css'
 
 const params = readParams(location.search)
-const ctl = new Controller(params)
-document.documentElement.dataset.theme = ctl.ui.get().theme
+// The simulated hub stays out of the page unless the address asks for it.
+const feed = params.fixture ? await import('./dev/feed') : null
+const ctl = new Controller(params, feed ? (store) => new feed.FixtureFeed(store, params) : undefined)
 installDebugHooks(ctl)
-const root = document.getElementById('app')
-if (root) render(<App ctl={ctl} />, root)
-void ctl.boot()
+render(<App ctl={ctl} />, document.getElementById('app') as HTMLElement)
+ctl.start()

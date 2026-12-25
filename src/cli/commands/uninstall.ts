@@ -1,8 +1,11 @@
+import { existsSync } from 'node:fs'
 import { officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
+import { runClaudeWith } from '../claude-mcp'
 import { claudeBin } from '../detect'
-import { runClaudeWith, uninstallClaude } from '../setup-claude'
+import { uninstallClaude } from '../setup-claude'
 import { uninstallCodex } from '../setup-codex'
+import { withSetupLock } from '../setup-lock'
 import { out, style, UsageError } from '../ui'
 
 const HELP = `Usage: officemates uninstall claude [--force]
@@ -15,6 +18,11 @@ made by setup are kept.
 Without setup's record (~/.officemates/setup/claude.json), uninstall only lists what it would remove;
 --force removes it (Officemates hooks by marker, the officemates permission rules, the officemates
 user-scope MCP server), even if you added them yourself.`
+
+/** Takes the setup lock, unless ~/.officemates is gone: undoing things must not bring it back. */
+function inTurn<T>(home: string, work: () => Promise<T>): Promise<T> {
+  return existsSync(home) ? withSetupLock(home, work) : work()
+}
 
 export async function run(argv: string[]): Promise<number> {
   const { values, positionals, help } = parseCommandArgs(
@@ -31,9 +39,10 @@ export async function run(argv: string[]): Promise<number> {
   const target = positionals[0]
   if (target === 'claude') {
     const bin = claudeBin()
-    const r = await uninstallClaude(home, bin ? runClaudeWith(bin) : undefined, process.env, {
-      force: values.force === true,
-    })
+    const force = values.force === true
+    const r = await inTurn(home, () =>
+      uninstallClaude(home, bin ? runClaudeWith(bin) : undefined, process.env, { force }),
+    )
     if (r.needsForce) {
       out('There is no record of an `officemates setup claude` here, so nothing was changed.')
       out('A forced uninstall would remove:')
@@ -55,8 +64,8 @@ export async function run(argv: string[]): Promise<number> {
     return 0
   }
   if (target === 'codex') {
-    const r = uninstallCodex(home)
-    if (!r.hadManifest && !r.configChanged) {
+    const r = await inTurn(home, async () => uninstallCodex(home))
+    if (!r.hadManifest && !r.configChanged && !r.hooksChanged) {
       out('Officemates was not set up for Codex here; nothing to remove.')
       return 0
     }

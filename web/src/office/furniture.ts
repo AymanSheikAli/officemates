@@ -10,7 +10,6 @@ import {
   clayBox,
   clayCyl,
   dark,
-  FONT,
   glowAt,
   mix,
   pathPoly,
@@ -18,7 +17,6 @@ import {
   rgba,
   rrect,
   tint,
-  toWallY,
 } from './prims'
 import { C } from './theme'
 
@@ -317,13 +315,15 @@ function drawScreenContent(ctx: Ctx, t: number, st: string, color: string, idx: 
   } else if (st === 'alert') {
     const p = 0.6 + 0.4 * Math.abs(wave(t, 1.5))
     ctx.fillStyle = `rgba(255,195,90,${p.toFixed(2)})`
-    rrect(ctx, 6, 6, 48, 20, 5)
+    ctx.beginPath()
+    ctx.arc(30, 16, 11, 0, TAU)
     ctx.fill()
     ctx.fillStyle = '#4a3010'
-    ctx.font = `800 9px ${FONT}`
-    ctx.textBaseline = 'middle'
-    ctx.textAlign = 'left'
-    ctx.fillText('approve?', 12, 16.5)
+    rrect(ctx, 28.4, 9, 3.2, 8, 1.6)
+    ctx.fill()
+    ctx.beginPath()
+    ctx.arc(30, 21, 1.9, 0, TAU)
+    ctx.fill()
   } else if (st === 'ok') {
     ctx.strokeStyle = '#8ef0a8'
     ctx.lineWidth = 3.4
@@ -760,18 +760,6 @@ function drawGlass(ctx: Ctx, n: Extract<Furniture, { kind: 'glass' }>): void {
       : clayBox(ctx, u - wdt / 2, c - 0.035, 0, wdt, 0.07, GH + 0.06, col, { r: 1.2, ao: 0, rim: 0.2 })
   if (n.postA > 0) post(a0 + n.postA / 2, n.postA, n.postA < 0.05 ? fcl : fc)
   if (n.postB > 0) post(a1 - n.postB / 2, n.postB, fc)
-  if (n.label) {
-    ctx.save()
-    toWallY(ctx, c, 1.17)
-    ctx.translate(a0 + 0.22, 0)
-    ctx.scale(1 / 40, 1 / 40)
-    ctx.font = `800 9px ${FONT}`
-    ctx.textBaseline = 'middle'
-    ctx.textAlign = 'left'
-    ctx.fillStyle = C.night ? 'rgba(220,230,255,0.6)' : 'rgba(80,104,92,0.75)'
-    ctx.fillText(`MEETING ROOM ${n.room + 1}`, 2, 4.8)
-    ctx.restore()
-  }
 }
 
 // ---------------------------------------------------------------- dispatch

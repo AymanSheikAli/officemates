@@ -18,8 +18,9 @@ describe('invite codes', () => {
     expect(inv.display).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{4}-[0-9A-Z]{2}$/)
     expect(inv.display.replace(/-/g, '').toLowerCase()).toBe(inv.code)
     expect(inv.expiresAt).toBe(1_000 + LIMITS.INVITE_TTL_DEFAULT_MS)
-    expect(inv.autoApprove).toBe(true)
-    expect(newInvite(0, { autoApprove: false }).autoApprove).toBe(false)
+    // The operator approves each machine unless the invite says otherwise.
+    expect(inv.autoApprove).toBe(false)
+    expect(newInvite(0, { autoApprove: true }).autoApprove).toBe(true)
   })
 
   it('stores only a domain-separated hash', () => {

@@ -1,306 +1,531 @@
 /// <reference lib="dom" />
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, test } from '@playwright/test'
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import { type Browser, expect, type Locator, type Page, test } from '@playwright/test'
+import { startHub } from '../src/hub'
 import { newApprovalId } from '../src/shared/ids'
-import type { Meeting } from '../src/shared/protocol'
+import { silentLogger } from '../src/shared/log'
+import { type ApprovalField, MCP_PATH } from '../src/shared/protocol'
 import { Device } from './devices'
-import { SHOTS, startUiHub, type UiHub, waitReady, watchConsole } from './hub'
+import { freshLoginUrl, ROOT, signIn, startUiHub, type UiHub, watchConsole } from './hub'
 
-// Against a real hub: two machines pair with real keys, agents register and work, a meeting runs and an
-// approval is decided from the office view. The decision must reach the asking machine.
+// The page with a real hub and machines that pair with real keys and speak the real protocol. What a person
+// does here has to arrive on the machines, and the other way round.
 
-let hub: UiHub
-const devices: Device[] = []
+const nav = (page: Page): Locator => page.getByRole('navigation', { name: 'Chats and settings' })
+const title = (page: Page, name: string): Locator =>
+  page.getByRole('main').getByRole('heading', { level: 1, name, exact: true })
+const chat = (page: Page): Locator => page.getByRole('region', { name: 'Messages' })
+const lost = (page: Page): Locator => page.locator('.strip.lost')
 
-test.beforeAll(async () => {
-  hub = await startUiHub()
+async function write(page: Page, text: string): Promise<void> {
+  const box = page.locator('.composer textarea')
+  await box.pressSequentially(text)
+  await box.press('Enter')
+  await expect(box).toHaveValue('')
+}
+
+/** Every test has an office of its own, with the machines it asks for. */
+const office = test.extend<{ hub: UiHub; machine: (name: string, version?: string) => Promise<Device> }>({
+  // biome-ignore lint/correctness/noEmptyPattern: Playwright reads what a fixture needs from this pattern
+  hub: async ({}, use) => {
+    const hub = await startUiHub()
+    await use(hub)
+    await hub.close()
+  },
+  machine: async ({ hub }, use) => {
+    const all: Device[] = []
+    await use(async (name, version) => {
+      const d = await Device.online(hub, name, version ? { version } : {})
+      all.push(d)
+      return d
+    })
+    for (const d of all) await d.stop()
+  },
 })
 
-test.afterAll(async () => {
-  for (const d of devices.splice(0)) await d.stop()
-  await hub?.close()
-})
-
-test('real hub: fragment login, live office, meeting, and Allow reaches the device', async ({ page }) => {
-  const problems = watchConsole(page)
-  const laptop = await Device.online(hub, 'laptop', 'darwin')
-  const server = await Device.online(hub, 'build-server', 'linux')
-  devices.push(laptop, server)
-  const alice = await laptop.agent('alice', { role: 'Frontend', cwd: '/work/web' })
-  const bob = await laptop.agent('bob', { vendor: 'codex' })
-  const carol = await server.agent('carol', { role: 'Release', mode: 'resident' })
-  laptop.status(alice.agentId, { state: 'working', activity: { kind: 'edit', label: 'src/App.tsx' } })
-  laptop.status(bob.agentId, { state: 'working', activity: { kind: 'bash', label: 'npm test' } })
-  server.status(carol.agentId, { state: 'idle', note: 'waiting for green CI' })
-
-  // The admin token arrives in the fragment and must leave the address bar at once.
-  await page.goto(`${hub.url}/login#t=${encodeURIComponent(hub.adminToken)}`)
-  await waitReady(page)
-  expect(page.url()).toBe(`${hub.url}/`)
-  await expect(page.locator('.conn')).toHaveAttribute('data-state', 'live')
-  const agents = page.locator('section[aria-label="Agents in the office"] li')
-  await expect(agents).toHaveCount(3)
-  await expect(page.locator('section[aria-label="Agents in the office"]')).toContainText(
-    'carol on build-server',
-  )
-  await expect(page.locator('section[aria-label="Agents in the office"]')).toContainText(
-    'waiting for green CI',
-  )
-
-  // A meeting: members walk to the room; their talk shows in the feed.
-  const started = await laptop.request<{ meeting: Meeting }>({
-    t: 'meeting.start',
-    by: alice.agentId,
-    topic: 'Release plan',
-    invite: [carol.agentId],
-  })
-  const roomId = started.meeting.meetingId
-  await laptop.say(alice.agentId, { kind: 'room', roomId }, 'Can we ship the cart page today?')
-  await expect(page.locator('.meet-card')).toContainText('Release plan')
-  await expect(page.locator('.feed')).toContainText('Can we ship the cart page today?')
-
-  // A DM flies as an envelope and lands in the feed.
-  await server.say(
-    carol.agentId,
-    { kind: 'agent', agentId: bob.agentId },
-    'Is the test suite green on main?',
-    'ask',
-  )
-  await expect(page.locator('.feed')).toContainText('Is the test suite green on main?')
-
-  // The approval card appears over carol, Allow sends the decision to her machine.
-  const approvalId = newApprovalId()
-  await server.request({
-    t: 'approval.request',
-    approval: {
-      approvalId,
-      agentId: carol.agentId,
-      kind: 'blocking',
-      tool: 'Bash',
-      summary: 'Deploy to production',
-      detail: 'kubectl rollout restart deploy/api',
-      reasons: ['Production change'],
-      expiresAt: Date.now() + 5 * 60_000,
-    },
-  })
-  server.status(carol.agentId, { state: 'waiting', activity: { kind: 'bash', label: 'kubectl rollout' } })
-  const card = page.locator('.card-layer .ocard')
-  await expect(card).toBeVisible()
-  await expect(card).toHaveAttribute('data-status', 'pending')
-  await expect(card.locator('.ocard-cmd')).toHaveText('kubectl rollout restart deploy/api')
-  await page.waitForTimeout(2500)
-  await page.screenshot({ path: join(SHOTS, 'hub-live-approval.png') })
-  const decision = server.waitFrame('approval.decision', (f) => f.approvalId === approvalId)
-  const allow = card.getByRole('button', { name: /^Allow/ })
-  await expect(allow).toBeEnabled()
-  await allow.click()
-  await expect(decision).resolves.toMatchObject({ approvalId, decision: 'allow' })
-  await expect(card).toHaveAttribute('data-status', 'allowed')
-  await page.waitForTimeout(400)
-  await page.screenshot({ path: join(SHOTS, 'hub-live-approved.png') })
-
-  // The operator speaks in the meeting; the agents' machines receive it.
-  await page.locator('.meet-card').first().click()
-  await page.getByLabel('Say something in Release plan').fill('Ship it after CI.')
-  await page.getByRole('button', { name: 'Send to the meeting' }).click()
-  await expect(
-    laptop.waitFrame('msg.deliver', (f) => f.envelope.text === 'Ship it after CI.'),
-  ).resolves.toBeTruthy()
-
-  // Going offline walks the agent out; the list says so.
-  await server.stop()
-  await expect(page.locator('section[aria-label="Agents in the office"]')).toContainText(
-    'carol on build-server, offline',
-  )
-  expect(problems).toEqual([])
-})
-
-test('real hub: a big office grows a pod grid and gives each meeting its own room', async ({ page }) => {
-  const problems = watchConsole(page)
-  const names = [
-    'studio-mac',
-    'api-eu',
-    'ci-runner',
-    'design-ipad',
-    'data-box',
-    'edge-node',
-    'qa-laptop',
-    'ml-gpu',
-    'docs-pi',
-  ]
-  const roles = [
-    'frontend',
-    'backend',
-    'reviewer',
-    'designer',
-    'analyst',
-    'ops',
-    'tester',
-    'trainer',
-    'writer',
-  ]
-  const machines: Device[] = []
-  const per: string[][] = []
-  for (const [i, n] of names.entries()) {
-    const d = await Device.online(hub, n, i % 2 ? 'linux' : 'darwin')
-    machines.push(d)
-    devices.push(d)
-    const mine: string[] = []
-    for (let k = 0; k < (i % 3) + 1; k++) {
-      const a = await d.agent(`${roles[i]}${k ? `-${k + 1}` : ''}`, {
-        vendor: k % 2 ? 'codex' : 'claude-code',
-      })
-      mine.push(a.agentId)
-      d.status(a.agentId, {
-        state: 'working',
-        activity: { kind: k % 2 ? 'bash' : 'edit', label: k % 2 ? 'npm test' : `src/${n}.ts` },
-      })
-    }
-    per.push(mine)
+async function inAnotherBrowser(browser: Browser, run: (page: Page) => Promise<void>): Promise<void> {
+  const context = await browser.newContext()
+  try {
+    await run(await context.newPage())
+  } finally {
+    await context.close()
   }
-  const agentOf = (m: number, k = 0): string => {
-    const id = per[m]?.[k]
-    if (!id) throw new Error(`no agent ${m}/${k}`)
-    return id
-  }
-  const meet = (m: number, topic: string, invite: string[]) =>
-    machines[m]?.request({ t: 'meeting.start', by: agentOf(m), topic, invite })
-  await meet(0, 'Checkout redesign', [agentOf(3), agentOf(5, 1)])
-  await meet(1, 'Incident 4411', [agentOf(6), agentOf(7), agentOf(8, 2)])
-  await meet(2, 'Release 1.4', [agentOf(4, 1), agentOf(2, 2)])
-  const total = per.reduce((n, list) => n + list.length, 0)
-  await page.goto(`${hub.url}/login#t=${encodeURIComponent(hub.adminToken)}`)
-  await waitReady(page)
-  // (earlier tests in this file may have left their own agents in the hub)
-  await expect
-    .poll(() => page.locator('section[aria-label="Agents in the office"] li').count())
-    .toBeGreaterThanOrEqual(total)
-  const info = await page.evaluate(() => window.__officemates?.layout())
-  expect(info?.pods.length).toBeGreaterThanOrEqual(names.length)
-  expect(info?.rooms).toBeGreaterThanOrEqual(3)
-  expect(info?.meetingsInRooms).toBeGreaterThanOrEqual(3)
-  await page.waitForTimeout(9000)
-  const ms = await page.evaluate(() => window.__officemates?.frameMs() ?? 0)
-  console.log(`big office: ${info?.pods.length} pods, ${info?.rooms} rooms, ${ms.toFixed(2)} ms per frame`)
-  expect(ms).toBeLessThan(40)
-  await page.screenshot({ path: join(SHOTS, 'hub-big-office.png') })
-  await page.getByRole('button', { name: 'Hide the side panel' }).click()
-  await page.waitForTimeout(900)
-  await page.screenshot({ path: join(SHOTS, 'hub-big-office-full.png') })
-  expect(problems).toEqual([])
-})
+}
 
-test('real hub: three approvals at once never cover each other; a multi-line command is shown whole', async ({
-  page,
-}) => {
-  const problems = watchConsole(page)
-  const box = await Device.online(hub, 'db-box', 'linux')
-  devices.push(box)
-  const names = ['db-migrator', 'cache-warmer', 'flaky-test-hunter']
-  const agents = []
-  for (const n of names) agents.push(await box.agent(n, { mode: 'resident' }))
-  await page.goto(`${hub.url}/login#t=${encodeURIComponent(hub.adminToken)}`)
-  await waitReady(page)
-  const details = [
-    'cd /srv/app && \\\n  rm -rf /var/lib/postgresql/data/*',
-    'redis-cli -h cache.internal FLUSHALL',
-    'git push --force origin main',
-  ]
-  for (const [i, a] of agents.entries()) {
-    await box.request({
+office(
+  'a sign-in link is spent by the button, once, and never stays in the address',
+  async ({ page, hub, browser }) => {
+    const link = hub.loginUrl()
+    // Opening it is not enough: a page that sends somebody here must not use up the link.
+    await page.goto(link)
+    await expect(page.getByText('This link signs in one browser, and works once.')).toBeVisible()
+    expect(page.url()).toBe(`${hub.url}/`)
+    await page.goto('about:blank')
+    await page.goto(link)
+    await page.getByRole('button', { name: 'Sign in' }).click()
+    await expect(title(page, 'Team chat')).toBeVisible()
+    expect(page.url()).not.toContain('t=')
+
+    await inAnotherBrowser(browser, async (other) => {
+      await other.goto(link)
+      await other.getByRole('button', { name: 'Sign in' }).click()
+      await expect(other.getByRole('alert')).toContainText('already used')
+      // Another link can be pasted instead.
+      await other.getByLabel('Or paste a sign-in link').fill(hub.loginUrl())
+      await other.getByRole('button', { name: 'Sign in' }).click()
+      await expect(title(other, 'Team chat')).toBeVisible()
+    })
+    await inAnotherBrowser(browser, async (other) => {
+      await other.goto(`${hub.url}/login#t=not-a-link-this-hub-made-0000`)
+      await other.getByRole('button', { name: 'Sign in' }).click()
+      await expect(other.getByRole('alert')).toContainText('not from this office')
+    })
+  },
+)
+
+office(
+  'a tagged agent gets the message and answers in the chat; the others hear nothing',
+  async ({ page, hub, machine }) => {
+    const problems = watchConsole(page)
+    const laptop = await machine('laptop')
+    const server = await machine('build-server')
+    const alice = await laptop.agent('alice', { role: 'Frontend', cwd: '/work/web' })
+    await server.agent('carol', { role: 'Release' })
+    await signIn(page, hub)
+
+    await write(page, '@alice what are you working on?')
+    const got = await laptop.delivered('@alice what are you working on?')
+    expect(got.recipients).toEqual([alice.agentId])
+    expect(got.envelope.from.kind).toBe('operator')
+    const mine = chat(page).locator('.msg.mine')
+    await expect(mine.locator('.receipt')).toHaveText('Received by alice.')
+    laptop.ack(got.envelope.id)
+    await expect(mine.locator('.receipt')).toHaveText('Read by alice.')
+
+    laptop.status(alice.agentId, { state: 'working', activity: { kind: 'edit', label: 'src/Cart.tsx' } })
+    await expect(page.locator('.still-to-answer')).toContainText('alice is working: editing Cart.tsx')
+    await laptop.answer(alice.agentId, 'The **cart page**. Two tests left.', got.envelope.id)
+    const answer = chat(page).locator('.msg', { hasText: 'Two tests left.' })
+    await expect(answer).toContainText('alice')
+    await expect(answer.locator('strong')).toHaveText('cart page')
+    await expect(page.locator('.still-to-answer')).toHaveCount(0)
+    expect(server.frames.filter((f) => f.t === 'msg.deliver')).toEqual([])
+
+    // The next message goes on with whom the last one was to, and says so. "@everyone" reaches all of them.
+    await expect(page.locator('.recipients')).toContainText('alice')
+    await write(page, 'Thanks!')
+    await laptop.delivered('Thanks!')
+    await write(page, '@everyone good morning')
+    await laptop.delivered('@everyone good morning')
+    await server.delivered('@everyone good morning')
+    expect(server.frames.filter((f) => f.t === 'msg.deliver')).toHaveLength(1)
+    expect(problems).toEqual([])
+  },
+)
+
+const command = (text: string): ApprovalField[] => [
+  { name: 'command', value: text, length: text.length, truncated: false, redacted: false },
+]
+
+office('the decision on a command reaches the machine that asked', async ({ page, hub, machine }) => {
+  const server = await machine('build-server')
+  const carol = await server.agent('carol')
+  await signIn(page, hub)
+  const ask = async (text: string, inWindow = false) => {
+    const approvalId = newApprovalId()
+    await server.request({
       t: 'approval.request',
       approval: {
-        approvalId: newApprovalId(),
-        agentId: a.agentId,
+        approvalId,
+        agentId: carol.agentId,
         kind: 'blocking',
         tool: 'Bash',
-        summary: `step ${i + 1}`,
-        detail: details[i] as string,
-        reasons: ['Destructive command'],
-        expiresAt: Date.now() + 5 * 60_000,
+        summary: 'Restart the API',
+        detail: text,
+        fields: command(text),
+        complete: true,
+        reasons: ['Changes a running system'],
+        expiresAt: Date.now() + (inWindow ? 12 * 60 : 5) * 60_000,
+        ...(inWindow ? { inWindow } : {}),
       },
     })
-    box.status(a.agentId, { state: 'waiting', activity: { kind: 'bash', label: 'waiting' } })
+    return approvalId
   }
-  const live = page.locator('.card-layer .ocard-pos:not(.ocard-leave) .ocard[data-status="pending"]')
-  await expect.poll(async () => (await live.count()) > 0).toBe(true)
-  await page.waitForTimeout(1200)
-  const boxes = await live.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()))
-  for (let i = 0; i < boxes.length; i++)
-    for (let j = i + 1; j < boxes.length; j++) {
-      const p = boxes[i]
-      const q = boxes[j]
-      const meet =
-        p.x < q.x + q.width - 1 &&
-        q.x < p.x + p.width - 1 &&
-        p.y < q.y + q.height - 1 &&
-        q.y < p.y + p.height - 1
-      expect(meet, 'two approval cards overlap').toBe(false)
-    }
-  // the two-line command shows both lines, on its own card or as the queue's current card
-  const migr = page.locator('.card-layer .ocard-pos:not(.ocard-leave) .ocard', {
-    has: page.locator('.ocard-name', { hasText: 'db-migrator' }),
+  const card = page.getByRole('region', { name: /^Approval needed/ })
+
+  const first = await ask('kubectl rollout restart deploy/api')
+  await expect(card).toContainText('carol on build-server wants to run a command')
+  await expect(card.locator('.exact')).toContainText('kubectl rollout restart deploy/api')
+  await card.getByRole('button', { name: 'Allow once' }).click()
+  await expect(server.waitFrame('approval.decision', (f) => f.approvalId === first)).resolves.toMatchObject({
+    decision: 'allow',
   })
-  if ((await migr.count()) === 0) {
-    for (let i = 0; i < 3 && (await migr.count()) === 0; i++)
-      await page.getByRole('button', { name: 'Next approval' }).click()
+  await expect(card).toHaveCount(0)
+
+  // An agent that stops waiting takes its question back.
+  const second = await ask('kubectl delete pod api-1')
+  await expect(card).toHaveCount(1)
+  server.link?.send({ t: 'approval.cancel', approvalId: second })
+  await expect(card).toHaveCount(0)
+
+  const third = await ask('kubectl delete namespace shop')
+  await card.getByRole('button', { name: 'Deny' }).click()
+  await expect(server.waitFrame('approval.decision', (f) => f.approvalId === third)).resolves.toMatchObject({
+    decision: 'deny',
+  })
+  await expect(card).toHaveCount(0)
+
+  // The session has a window that asks the same question: there is no hurry, and the first answer counts.
+  const fourth = await ask('npm publish', true)
+  await expect(card).toContainText('Its own window on build-server asks as well. The first answer counts.')
+  await expect(card).not.toContainText(/ left$/m)
+  server.link?.send({ t: 'approval.cancel', approvalId: fourth })
+  await expect(card).toHaveCount(0)
+  const fifth = await ask('npm publish --dry-run', true)
+  await card.getByRole('button', { name: 'Allow once' }).click()
+  await expect(server.waitFrame('approval.decision', (f) => f.approvalId === fifth)).resolves.toMatchObject({
+    decision: 'allow',
+  })
+})
+
+office('a meeting brings agents of two computers together', async ({ page, hub, machine }) => {
+  const laptop = await machine('laptop')
+  const server = await machine('build-server')
+  const alice = await laptop.agent('alice')
+  const carol = await server.agent('carol')
+  await signIn(page, hub)
+  await nav(page).getByRole('button', { name: 'Start a meeting' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Start a meeting' })
+  await dialog.getByLabel('What is it about?').fill('Release plan')
+  await dialog.getByRole('checkbox', { name: /alice/ }).check()
+  await dialog.getByRole('checkbox', { name: /carol/ }).check()
+  await dialog.getByRole('button', { name: 'Start' }).click()
+  await expect(title(page, 'Release plan')).toBeVisible()
+  const { meeting } = await laptop.waitFrame('meeting.update', (f) => f.meeting.topic === 'Release plan')
+  const agents = meeting.members.filter((m) => m.kind === 'agent').map((m) => m.id)
+  expect(agents.sort()).toEqual([alice.agentId, carol.agentId].sort())
+
+  const room = { kind: 'room' as const, roomId: meeting.meetingId }
+  await laptop.say(alice.agentId, room, 'The cart page is ready.')
+  await expect(chat(page)).toContainText('The cart page is ready.')
+  await write(page, 'Then ship it after the tests.')
+  await laptop.delivered('Then ship it after the tests.')
+  await server.delivered('Then ship it after the tests.')
+
+  await page.getByRole('main').getByRole('button', { name: 'End', exact: true }).click()
+  await laptop.waitFrame('meeting.update', (f) => f.meeting.status === 'ended')
+  await expect(page.getByRole('main')).toContainText('This meeting is over.')
+})
+
+office('a pause holds every message until somebody resumes', async ({ page, hub, machine }) => {
+  const laptop = await machine('laptop')
+  await laptop.agent('alice')
+  await signIn(page, hub)
+  await nav(page)
+    .getByRole('button', { name: /^Pause/ })
+    .click()
+  const strip = page.locator('.strip.paused')
+  await expect(strip).toContainText('Your AIs are paused.')
+  await laptop.waitFrame('control', (f) => f.action === 'pause')
+  await write(page, 'Read this later.')
+  await expect(chat(page)).toContainText('Read this later.')
+  await page.waitForTimeout(600)
+  expect(laptop.frames.filter((f) => f.t === 'msg.deliver')).toEqual([])
+  await strip.getByRole('button', { name: 'Resume' }).click()
+  await laptop.delivered('Read this later.')
+  await expect(strip).toHaveCount(0)
+})
+
+office('an empty office: connect a computer, let it in, and say hello', async ({ page, hub }) => {
+  const problems = watchConsole(page)
+  await signIn(page, hub)
+  await page
+    .getByRole('main')
+    .getByRole('button', { name: /^Connect/ })
+    .first()
+    .click()
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: /Claude Code/ })
+    .click()
+  const dialog = page.getByRole('dialog', { name: 'Connect Claude Code' })
+  const line = dialog.locator('code', { hasText: 'officemates join' })
+  const code = /join \S+ (\S+)/.exec((await line.textContent()) ?? '')?.[1]
+  if (!code) throw new Error('no code in the command')
+
+  const laptop = new Device(hub, 'laptop')
+  try {
+    await laptop.pair(code)
+    await expect(dialog).toContainText('laptop')
+    await dialog.getByRole('button', { name: 'It is the same, let it in' }).click()
+    await laptop.connect()
+    await expect(dialog).toContainText('Start Claude Code there')
+    await laptop.agent('alice', { role: 'Frontend' })
+    await expect(dialog).toContainText('alice')
+    await dialog.getByRole('button', { name: 'Say hello' }).click()
+    await expect(title(page, 'alice')).toBeVisible()
+    // A greeting is written already; one key sends it.
+    await page.locator('.composer textarea').press('Enter')
+    await laptop.delivered('Hi! What are you working on?')
+  } finally {
+    await laptop.stop()
   }
-  await expect(migr.locator('.ocard-cmd .ln')).toHaveCount(2)
-  await expect(migr.locator('.ocard-cmd')).toContainText('rm -rf /var/lib/postgresql/data/*')
-  await page.screenshot({ path: join(SHOTS, 'hub-three-approvals.png') })
   expect(problems).toEqual([])
 })
 
-test('real hub: an empty office says how to invite the first machine', async ({ page }) => {
-  const fresh = await startUiHub()
+office(
+  'an office with a computer and no agent yet says what is left to do',
+  async ({ page, hub, machine }) => {
+    await machine('laptop')
+    await signIn(page, hub)
+    const main = page.getByRole('main')
+    await expect(main.getByRole('heading', { name: 'laptop is connected.' })).toBeVisible()
+    await expect(main).toContainText('1 computer connected')
+    await expect(main).toContainText(
+      'Start Claude Code in a project, or restart sessions that are already open.',
+    )
+    await main.getByRole('button', { name: 'Connect another computer or app' }).click()
+    await expect(page.getByRole('dialog', { name: 'What do you want to connect?' })).toBeVisible()
+  },
+)
+
+office('an office with one app that does not listen says how to call it in', async ({ page, hub }) => {
+  await signIn(page, hub)
+  await page.goto(`${hub.url}/#/settings/apps`)
+  await page
+    .getByRole('main')
+    .getByRole('button', { name: /^Connect/ })
+    .first()
+    .click()
+  const dialog = page.getByRole('dialog', { name: 'Connect another AI app' })
+  await dialog.getByText('Codex', { exact: true }).click()
+  await dialog.getByRole('button', { name: 'Create the connection' }).click()
+  await expect(dialog).toContainText('omk_')
+  await page.keyboard.press('Escape')
+  await nav(page).getByRole('link', { name: 'Team chat' }).click()
+  await expect(page.getByRole('main')).toContainText(
+    'codex is not listening. Write “Join the office.” in it, and it shows up here.',
+  )
+})
+
+office('another AI app connects over MCP and talks in the chat', async ({ page, hub }) => {
+  await signIn(page, hub)
+  await page.goto(`${hub.url}/#/settings/apps`)
+  await page
+    .getByRole('main')
+    .getByRole('button', { name: /^Connect/ })
+    .first()
+    .click()
+  const dialog = page.getByRole('dialog', { name: 'Connect another AI app' })
+  await dialog.getByText('Codex', { exact: true }).click()
+  await dialog.getByRole('button', { name: 'Create the connection' }).click()
+  await expect(dialog).toContainText('omk_')
+  const token = /omk_[A-Za-z0-9_-]+/.exec((await dialog.textContent()) ?? '')?.[0]
+  if (!token) throw new Error('no token in the dialog')
+
+  const app = new Client({ name: 'codex', version: '1.0' })
+  await app.connect(
+    new StreamableHTTPClientTransport(new URL(MCP_PATH, hub.url), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    }),
+  )
   try {
-    await page.goto(`${fresh.url}/login#t=${encodeURIComponent(fresh.adminToken)}`)
-    await waitReady(page)
-    const empty = page.locator('.empty-office')
-    await expect(empty).toBeVisible()
-    await expect(empty).toContainText('No machines yet')
-    await expect(page.getByRole('tab', { name: 'Machines' }).locator('.lbl')).toBeVisible()
-    await page.screenshot({ path: join(SHOTS, 'hub-empty-office.png') })
-    await empty.getByRole('button', { name: 'Invite a machine' }).click()
-    await expect(page.locator('.modal')).toBeVisible()
+    const tools = (await app.listTools()).tools.map((t) => t.name)
+    expect(tools.length).toBeGreaterThan(2)
+    await expect(dialog).toContainText('Write this in the app')
+    await page.keyboard.press('Escape')
+    await nav(page).getByRole('link', { name: 'Team chat' }).click()
+    await expect(nav(page).getByRole('link', { name: /codex/ })).toBeVisible()
+    await write(page, '@codex are you there?')
+    const read = await app.callTool({ name: 'inbox', arguments: {} })
+    expect(JSON.stringify(read.content)).toContain('are you there?')
+    await app.callTool({ name: 'send', arguments: { to: 'operator', text: 'Yes, ready.' } })
+    await expect(chat(page)).toContainText('Yes, ready.')
   } finally {
-    await fresh.close()
+    await app.close()
   }
 })
 
-test('real hub: a wrong token shows the login screen with an error', async ({ page }) => {
-  await page.goto(`${hub.url}/login#t=not-the-token`)
-  await expect(page.locator('.login .err')).toContainText('not valid')
-  expect(page.url()).toBe(`${hub.url}/`)
-  await page.getByLabel('Admin token').fill(hub.adminToken)
-  await page.getByRole('button', { name: 'Sign in' }).click()
-  await waitReady(page)
-  await expect(page.locator('.conn')).toHaveAttribute('data-state', 'live')
+office(
+  'sign-in settings: a link for another device, who is signed in, and open codes',
+  async ({ page, hub, browser }) => {
+    hub.handle.createInvite()
+    await signIn(page, hub)
+    await nav(page).getByRole('link', { name: 'Settings' }).click()
+    await page.getByRole('link', { name: 'Sign-in' }).click()
+    await page.getByRole('button', { name: 'Make a sign-in link' }).click()
+    const link = (await page.locator('code', { hasText: '/login#t=' }).textContent())?.trim() ?? ''
+    expect(link.startsWith(`${hub.url}/login#t=`)).toBe(true)
+    await expect(page.getByText(/^Good for 9:/)).toBeVisible()
+
+    await inAnotherBrowser(browser, async (phone) => {
+      await phone.goto(link)
+      await phone.getByRole('button', { name: 'Sign in' }).click()
+      await expect(title(phone, 'Team chat')).toBeVisible()
+      await page.reload()
+      await page.getByRole('button', { name: 'Sign out the other browser' }).click()
+      await expect(phone.getByRole('alert')).toContainText('You were signed out.')
+    })
+    await page.getByRole('button', { name: 'Cancel it' }).click()
+    await expect(page.getByRole('button', { name: 'Cancel it' })).toHaveCount(0)
+  },
+)
+
+const ONLY_HERE = 'Only this computer can reach the office right now.'
+
+office('an address that works only here says so before it is copied', async ({ page, hub }) => {
+  await signIn(page, hub)
+  const notice = page.locator('.only-here')
+  await page.goto(`${hub.url}/#/settings/sign-in`)
+  await expect(notice).toHaveCount(0)
+  await page.getByRole('button', { name: 'Make a sign-in link' }).click()
+  await expect(notice).toContainText(ONLY_HERE)
+  await expect(
+    notice.getByRole('link', { name: 'How to open it to other computers and phones' }),
+  ).toHaveAttribute('href', /docs\/self-hosting\.md$/)
+  const link = page.getByRole('region', { name: 'Sign-in link' })
+  expect((await notice.boundingBox())?.y ?? 0).toBeLessThan((await link.boundingBox())?.y ?? 0)
+  await expect(link.getByRole('button', { name: 'Copy' })).not.toHaveClass(/primary/)
+
+  await nav(page).getByRole('button', { name: 'Connect an AI' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: /^Claude Code/ }).click()
+  await expect(dialog.locator('.only-here')).toContainText(ONLY_HERE)
+  const command = dialog.getByRole('region', { name: 'Command to run on the computer' })
+  await expect(command.getByRole('button', { name: 'Copy' })).not.toHaveClass(/primary/)
 })
 
-test('real hub: the UI reconnects with backoff after the hub restarts', async ({ page }) => {
-  const { mkdtempSync, rmSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const { startHub } = await import('../src/hub')
-  const { silentLogger } = await import('../src/shared/log')
-  const { ROOT } = await import('./hub')
+office('a switch shows what the office confirmed, not what was clicked', async ({ page, hub }) => {
+  // Everything gets through but these two, as when a connection is about to break.
+  await page.routeWebSocket(/\/ws\/ui/, (ws) => {
+    const server = ws.connectToServer()
+    ws.onMessage((m) => {
+      if (!/"t":"(control|policy\.set)"/.test(String(m))) server.send(m)
+    })
+  })
+  await signIn(page, hub)
+  await page.goto(`${hub.url}/#/settings/safety`)
+  const pause = page.getByRole('switch', { name: 'Pause everything' })
+  await expect(pause).toBeEnabled()
+  await pause.click()
+  await expect(pause).not.toBeChecked()
+  await expect(pause).toHaveAttribute('aria-checked', 'false')
+  const trust = page.getByRole('group', { name: 'What you write in the chat counts as' })
+  await trust.getByRole('radio', { checked: false }).click()
+  await expect(trust.getByRole('radio', { checked: true })).toHaveCount(1)
+  await expect(trust.locator('label.on').getByRole('radio')).toBeChecked()
+})
+
+office(
+  'the names above a message of your own stay on the screen of a phone',
+  async ({ page, hub, machine }) => {
+    await page.setViewportSize({ width: 360, height: 740 })
+    const computers = ['macbook-pro', 'frankfurt-server', 'build-server']
+    for (const name of computers) await (await machine(name)).agent('backend')
+    await signIn(page, hub)
+    await write(page, `${computers.map((c) => `@backend@${c}`).join(' ')} who has the lock?`)
+    const label = page.locator('.msg.mine .by')
+    await expect(label).toContainText(/^to backend@.+, backend@.+ and backend@/)
+    // In full, over more than one line.
+    expect(await label.locator('.to').evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(
+      0,
+    )
+    const [box, room] = [await label.boundingBox(), await page.getByRole('main').boundingBox()]
+    expect(box?.x ?? -1).toBeGreaterThanOrEqual(room?.x ?? 0)
+    expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual((room?.x ?? 0) + (room?.width ?? 0))
+  },
+)
+
+office(
+  'a page that was open while the office was updated says so, and a reload keeps the text',
+  async ({ page, hub, machine }) => {
+    await (await machine('laptop')).agent('alice')
+    const open: { close(): Promise<void> }[] = []
+    let version: string | undefined
+    await page.routeWebSocket(/\/ws\/ui/, (ws) => {
+      open.push(ws)
+      ws.connectToServer().onMessage((m) => {
+        const frame = JSON.parse(String(m))
+        if (version && frame.t === 'snapshot') frame.hub.version = version
+        ws.send(JSON.stringify(frame))
+      })
+    })
+    await signIn(page, hub)
+    const box = page.locator('.composer textarea')
+    const line = page.locator('.strip.outdated')
+    await box.fill('half a sentence')
+    await expect(line).toHaveCount(0)
+
+    version = '99.0.0'
+    await open.at(-1)?.close()
+    await expect(line).toContainText('The office was updated.', { timeout: 15_000 })
+    // The notices of the page begin below it.
+    await page.setViewportSize({ width: 360, height: 740 })
+    const bottom = async (at: Locator) => {
+      const b = await at.boundingBox()
+      return (b?.y ?? 0) + (b?.height ?? 0)
+    }
+    await expect
+      .poll(async () => ((await page.locator('.notices').boundingBox())?.y ?? 0) - (await bottom(line)))
+      .toBeCloseTo(8, 0)
+
+    version = undefined
+    await line.getByRole('button', { name: 'Reload' }).click()
+    await expect(title(page, 'Team chat')).toBeVisible()
+    await expect(line).toHaveCount(0)
+    await expect(box).toHaveValue('half a sentence')
+
+    // Installed, but the office was not started again: a reload would not help, so none is offered.
+    version = '0.1.0'
+    await open.at(-1)?.close()
+    await expect(line).toContainText('still runs an older version', { timeout: 15_000 })
+    await expect(line.getByRole('button')).toHaveCount(0)
+  },
+)
+
+office('a computer with an older version is named, not ignored', async ({ page, hub, machine }) => {
+  const old = await machine('old-server', '0.1.0')
+  await old.agent('keeper')
+  await signIn(page, hub)
+  await write(page, '@keeper are you there?')
+  await expect(page.locator('.still-to-answer')).toContainText(
+    'keeper gets your messages but cannot answer here: old-server runs Officemates 0.1.0',
+  )
+})
+
+test('the page says when the hub is gone, and comes back by itself', async ({ page }) => {
   const dataDir = mkdtempSync(join(tmpdir(), 'om-e2e-restart-'))
-  const webDir = join(ROOT, 'dist', 'web')
-  let h = await startHub({ port: 0, host: '127.0.0.1', dataDir, webDir, logger: silentLogger })
-  const port = h.port
-  const token = h.adminToken ?? ''
+  const start = (port: number) =>
+    startHub({
+      port,
+      host: '127.0.0.1',
+      dataDir,
+      webDir: join(ROOT, 'dist', 'web'),
+      logger: silentLogger,
+    })
+  let hub = await start(0)
+  const { port } = hub
   try {
-    await page.goto(`${h.url}/login#t=${encodeURIComponent(token)}`)
-    await waitReady(page)
-    await expect(page.locator('.conn')).toHaveAttribute('data-state', 'live')
-    await h.close()
-    await expect(page.locator('.banner.conn-lost')).toBeVisible()
-    await expect(page.locator('.conn')).toHaveAttribute('data-state', /reconnecting|offline/)
-    h = await startHub({ port, host: '127.0.0.1', dataDir, webDir, logger: silentLogger })
-    await expect(page.locator('.conn')).toHaveAttribute('data-state', 'live', { timeout: 20_000 })
-    await expect(page.locator('.banner.conn-lost')).toHaveCount(0)
+    await signIn(page, { loginUrl: () => freshLoginUrl(hub) })
+    await expect(lost(page)).toHaveCount(0)
+    await page.goto(`${hub.url}/#/settings/safety`)
+    const pause = page.getByRole('switch', { name: 'Pause everything' })
+    await expect(pause).toBeEnabled()
+    await hub.close()
+    await expect(lost(page)).toContainText('The connection to the office is gone.')
+    await expect(pause).toBeDisabled()
+    await expect(page.getByRole('radio').first()).toBeDisabled()
+    hub = await start(port)
+    await expect(lost(page)).toHaveCount(0, { timeout: 25_000 })
+    await pause.click()
+    await expect(pause).toBeChecked()
+    await page.goto(`${hub.url}/#/`)
+    await expect(title(page, 'Team chat')).toBeVisible()
   } finally {
-    await h.close()
+    await hub.close()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

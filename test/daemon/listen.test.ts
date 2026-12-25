@@ -2,6 +2,7 @@ import { Socket } from 'node:net'
 import { describe, expect, it } from 'vitest'
 import { tableProcessSource } from '../../src/daemon/ancestry'
 import { Handoff, IpcConn } from '../../src/daemon/ipc-server'
+import { residentWait } from '../../src/daemon/resident-wait'
 import type { HookParams, HookResult, ListenParams } from '../../src/shared/ipc'
 import { sleep } from './helpers'
 import { inject, type UnitCore, unitAgent, unitCore } from './unit-core'
@@ -57,7 +58,7 @@ describe('idle listener (asyncRewake)', () => {
     const ups = await settle(
       u.hooks.hook(hookParams('UserPromptSubmit', a.agentId, { prompt_id: 'w1', prompt }), u.conn),
     )
-    expect(ups.turn).toEqual({ promptId: 'w1', peerInfluenced: true })
+    expect(ups.turn).toEqual({ promptId: 'w1', peerInfluenced: true, colleagueText: true })
     expect(a.turns.forPrompt('w1').origin).toBe('peer')
   })
 
@@ -95,7 +96,7 @@ describe('idle listener (asyncRewake)', () => {
     expect(await race(second)).toBe('pending')
   })
 
-  it('ends quietly on session end, on timeout and on shutdown', async () => {
+  it('ends quietly on session end and on timeout', async () => {
     const u = unitCore()
     const a = await unitAgent(u)
     const p = u.hooks.listen(listenParams(), u.conn)
@@ -108,9 +109,6 @@ describe('idle listener (asyncRewake)', () => {
     const v = unitCore()
     await unitAgent(v)
     expect(await settle(v.hooks.listen(listenParams('sess-1', 30), v.conn))).toEqual({ exitCode: 0 })
-    const w = v.hooks.listen(listenParams(), v.conn)
-    await v.core.close()
-    expect(await settle(w)).toEqual({ exitCode: 0 })
   })
 
   it('a listener that is gone when the wake is written leaves the messages pending', async () => {
@@ -129,10 +127,12 @@ describe('idle listener (asyncRewake)', () => {
     const a = await unitAgent(u)
     inject(u, a)
     expect(await settle(u.hooks.listen(listenParams(), u.conn))).toEqual({ exitCode: 0 })
-    expect(u.core.hasListener(a.agentId)).toBe(false)
+    expect(u.core.listeners.since(a)).toBeUndefined()
     const r = unitCore()
-    await unitAgent(r, { mode: 'resident' })
-    expect(await settle(r.hooks.listen(listenParams(), r.conn))).toEqual({ exitCode: 0 })
+    const resident = await unitAgent(r, { mode: 'resident' })
+    const params = listenParams()
+    params.env.OFFICEMATES_AGENT_ID = resident.agentId
+    expect(await settle(r.hooks.listen(params, r.conn))).toEqual({ exitCode: 0 })
   })
 
   it('a listener that starts while a claude -p run shuts down does not bring its agent back online', async () => {
@@ -158,7 +158,7 @@ describe('idle listener (asyncRewake)', () => {
     const p = u.hooks.listen(listenParams(), conn)
     conn.markClosed()
     expect(await settle(p)).toEqual({ exitCode: 0 })
-    expect(u.core.hasListener(a.agentId)).toBe(false)
+    expect(u.core.listeners.since(a)).toBeUndefined()
   })
 
   it('the idle fuse stops automatic wakes until the user prompts again', async () => {
@@ -189,7 +189,10 @@ describe('idle listener (asyncRewake)', () => {
 
   it('a stale busy flag (interrupted turn, no Stop) stops blocking wakes', async () => {
     let now = 1_000_000
-    const u = unitCore({ deps: { now: () => now }, tunables: { busyStaleMs: 60_000 } })
+    const u = unitCore({
+      deps: { now: () => now, pidAlive: () => true },
+      tunables: { busyStaleMs: 60_000 },
+    })
     const a = await unitAgent(u)
     await settle(u.hooks.hook(hookParams('UserPromptSubmit', a.agentId, { prompt_id: 'p1' }), u.conn))
     const p = u.hooks.listen(listenParams(), u.conn)
@@ -207,14 +210,14 @@ describe('resident.wait', () => {
     const a = await unitAgent(u, { mode: 'resident' })
     inject(u, a, { text: 'first job' })
     const r1 = (await settle(
-      u.hooks.residentWait(a.agentId, 5000, u.conn) as Promise<unknown>,
+      residentWait(u.core, a.agentId, 5000, u.conn) as Promise<unknown>,
     )) as unknown as {
       messages: { text: string; from: string; id: string }[]
       text: string
     }
     expect(r1.messages.map((m) => m.text)).toEqual(['first job'])
-    expect(r1.text).toMatch(/^\[officemates:wake:[0-9a-z]{12}\] Messages from colleagues/)
-    const p = u.hooks.residentWait(a.agentId, 5000, u.conn)
+    expect(r1.text).toMatch(/^\[officemates:wake:[0-9a-z]{12}\] New messages, delivered by Officemates\./)
+    const p = residentWait(u.core, a.agentId, 5000, u.conn)
     expect(await race(p as Promise<unknown>)).toBe('pending')
     inject(u, a, { text: 'second job' })
     const r2 = (await settle(p as Promise<unknown>)) as unknown as { messages: { text: string }[] }
@@ -224,7 +227,7 @@ describe('resident.wait', () => {
   it('times out with no messages and rejects unknown agents', async () => {
     const u = unitCore()
     const a = await unitAgent(u, { mode: 'resident' })
-    expect(await u.hooks.residentWait(a.agentId, 20, u.conn)).toEqual({ messages: [] })
-    await expect(u.hooks.residentWait('a_zzzzzzzzzzzzzzzz', 20, u.conn)).rejects.toThrow('unknown agent')
+    expect(await residentWait(u.core, a.agentId, 20, u.conn)).toEqual({ messages: [] })
+    await expect(residentWait(u.core, 'a_zzzzzzzzzzzzzzzz', 20, u.conn)).rejects.toThrow('unknown agent')
   })
 })

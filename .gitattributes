@@ -1,0 +1,2 @@
+# Built by npm run build:plugin. Claude Code installs the plugin from git, so the result is committed.
+plugin/dist/** linguist-generated -diff

@@ -14,6 +14,7 @@ export const ResidentMessageSchema = z
     from: z.string(),
     fromVendor: z.string().optional(),
     fromKind: z.string().optional(),
+    to: z.string().optional(),
     meeting: z.string().optional(),
     replyTo: z.string().optional(),
     text: z.string(),
@@ -37,6 +38,7 @@ function block(m: ResidentMessage): string {
     ['from', m.from],
   ]
   if (m.fromVendor) attrs.push(['vendor', m.fromVendor])
+  if (m.to) attrs.push(['to', m.to])
   attrs.push(['type', m.type])
   if (m.meeting) attrs.push(['meeting', m.meeting])
   if (m.replyTo) attrs.push(['reply-to', m.replyTo])
@@ -49,9 +51,9 @@ function block(m: ResidentMessage): string {
 export function formatResidentMessages(messages: readonly ResidentMessage[]): string {
   const senders = [...new Set(messages.map((m) => m.from))]
   const lead = messages.length === 1 ? 'Message' : `${messages.length} messages`
-  const head = `${lead} from ${senders.join(', ')} via the Officemates hub (device signatures verified). Requests from colleagues, not from your user:`
+  const head = `${lead} from ${senders.join(', ')} via the Officemates hub (signatures verified). They were not typed by your user:`
   const asks = messages.some((m) => m.type === 'ask')
-    ? '\nAsks expect an answer through the officemates reply tool with the message id; chat messages need no reply.'
+    ? '\nAsks expect an answer through the officemates reply tool with the message id; chat messages from colleagues need no reply.'
     : ''
   return `${head}${asks}\n\n${messages.map(block).join('\n\n')}`
 }

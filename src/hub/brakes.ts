@@ -226,13 +226,16 @@ export function lowContentFlags(
 
 /**
  * Loop = within the last WINDOW agent messages, a run of RUN consecutive low-content messages that ends
- * with the newest one (so one loop fires once instead of on every later message).
+ * with the newest one (so one loop fires once instead of on every later message), written by at least two
+ * agents: one agent repeating itself is not a conversation looping, and must not be able to pause or end
+ * a meeting on its own.
  * `history` is chronological; pass more than WINDOW messages so near-duplicate checks have context.
  */
 export function detectLoop(history: readonly LoopMessage[], names?: ReadonlySet<string>): boolean {
   const flags = lowContentFlags(history, names).slice(-LOOP.WINDOW)
   if (flags.length < LOOP.RUN) return false
-  return flags.slice(-LOOP.RUN).every(Boolean)
+  if (!flags.slice(-LOOP.RUN).every(Boolean)) return false
+  return new Set(history.slice(-LOOP.RUN).map((m) => m.senderId)).size >= 2
 }
 
 /** Turn count at which the "wrap up" warning goes out (80 % of the limit). */

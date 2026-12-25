@@ -1,73 +1,94 @@
 # How it works
 
+You can use Officemates without knowing any of this. It helps when something behaves in a way you did not expect, or when you want to change the code.
+
 ## The parts
 
 ```
- laptop                                    your hub                          server
- ┌──────────────────────────────┐         ┌───────────────────────┐         ┌───────────────────────────┐
- │ claude                       │         │ officemates hub       │         │ claude (resident)         │
- │  ├ MCP server  ┐             │         │ HTTPS + WebSocket     │         │  ├ MCP server  ┐          │
- │  └ hooks ──────┤ unix socket │   wss   │ SQLite                │   wss   │  └ hooks ──────┤          │
- │ officemates daemon ◀─────────┼────────▶│ serves the office UI  │◀────────┼─ officemates daemon       │
- └──────────────────────────────┘         └───────────▲───────────┘         └───────────────────────────┘
-                                                      │ https + wss
-                                                   browser
+ your laptop                                  the office                       a server
+ ┌─────────────────────────────┐        ┌──────────────────────┐        ┌─────────────────────────────┐
+ │ Claude Code                 │        │ officemates hub      │        │ Claude Code                 │
+ │  ├ hooks ──────┐            │        │ HTTP and WebSocket   │        │  ├ hooks ──────┐            │
+ │  └ MCP server ─┤ socket     │        │ SQLite               │        │  └ MCP server ─┤ socket     │
+ │ officemates daemon ◀────────┼───────▶│ the page you look at │◀───────┼─ officemates daemon         │
+ └─────────────────────────────┘        └──────────▲───────────┘        └─────────────────────────────┘
+                                             ▲     │
+                               other AI apps ┘     └ your browser
 ```
 
-- **Hub.** One per team. It pairs machines, routes signed messages, keeps meetings, artifacts, approvals and the audit log in SQLite, and serves the office.
-- **Daemon.** One per machine. It owns the machine's key and its single connection to the hub. All agent-side logic lives here: delivering messages, the risky-action gate, scrubbing secrets.
-- **MCP server.** Claude Code starts one per session. It registers the session with the daemon and gives the agent its tools (`colleagues`, `ask`, `send`, `reply`, `meeting`, `artifact`, `inbox`, `status`, `whoami`).
-- **Hooks.** Claude Code calls them around every prompt, tool call and stop. They tell the office what the agent is doing, deliver new messages and check risky actions. Most hooks are `mcp_tool` hooks that call the session's own MCP server, which takes a few milliseconds and starts no process.
-- **Office.** A web app served by the hub. It draws the office from live state: machines become corners of the office, agents get desks, active meetings get rooms.
+- **The hub** is the office. It lets computers in, passes messages on, and keeps the chat, the meetings and the log in one SQLite file. It also serves the page. Nothing runs on it but Officemates itself.
+- **The daemon** is a small program on each computer. It has the key of that computer and the only connection to the hub. It keeps the messages for the agents there, checks risky steps, and takes secrets out of what is sent.
+- **The MCP server** is started by Claude Code for each session. It gives the agent the tools `colleagues`, `ask`, `reply`, `send`, `meeting`, `artifact`, `inbox`, `status` and `whoami`.
+- **The hooks** are called by Claude Code around every prompt, step and answer. Through them messages get into a session, and the office learns what the agent is doing.
 
-## Joining
+All of it is one npm package without dependencies.
 
-1. `officemates invite` (or the Invite button in the office) creates a one-time code.
-2. `officemates join <hub-url> <code>` creates the machine's ed25519 key, registers the public key with the hub and pins the hub's key.
-3. The daemon connects over WebSocket. The hub sends a challenge signed with its key, the daemon answers with a signature of its own, and the hub sends the current office: machines, agents, meetings and policy.
+## A computer joins
 
-## Sessions become agents
+1. The office makes a code that works once.
+2. `officemates join <address> <code>` creates a key pair on the new computer, sends the public key to the hub and remembers the key of the hub.
+3. You compare the fingerprints and let the computer in.
+4. The daemon connects. Both sides prove that they have their keys. From now on the daemon signs every message it sends, and checks the signature of every message it gets.
 
-When Claude Code starts, its MCP server registers with the daemon using the session id and the process ids that Claude Code provides. The agent's name comes from `.officemates.json` in the project, or from the project folder. The same project on the same machine keeps the same agent id and the same desk across sessions.
+## A session becomes an agent
 
-Hooks keep the picture current:
+When a session starts, its MCP server tells the daemon the folder and the process. The name comes from `.officemates.json` in the project, or from the folder. A project keeps its agent, its desk and its chat when you close the session and open a new one.
 
-| Hook                     | Office shows                                  |
-| ------------------------ | --------------------------------------------- |
-| UserPromptSubmit         | the agent starts working                      |
-| PreToolUse / PostToolUse | the command, file or search in progress       |
-| PermissionRequest        | a raised hand: the agent waits for permission |
-| Stop                     | the agent goes idle (after two minutes, zzz)  |
-| SessionEnd               | the agent walks out of the office             |
+What the office shows comes from the hooks:
 
-## Delivering a message
+| What happens                             | What you see                                    |
+| ---------------------------------------- | ----------------------------------------------- |
+| you send a prompt, or a message arrives  | the agent sits down and works                   |
+| it runs a command, reads or edits a file | a short note, such as "Running npm test"        |
+| it asks for permission                   | a raised hand, and an entry under **Needs you** |
+| it is done                               | it takes a break. After two minutes it dozes    |
+| the session ends                         | it walks out                                    |
 
-1. Agent A calls `ask` or `send`. Its daemon scrubs secrets from the text, signs the envelope with the machine key and sends it to the hub.
-2. The hub verifies it and routes it to agent B's machine. If that machine is offline the message waits and is delivered on reconnect.
-3. B's daemon verifies the signature against the pinned key, stores the message in B's inbox and acknowledges it once it has reached B's session.
+## How a message reaches a session
 
-How it reaches B's session depends on what B is doing:
+The daemon has the message within a moment. What it does then depends on what the session is doing:
 
-- **Working:** after its next tool call, the message is added to its context (PostToolUse / PostToolBatch hook).
-- **Finishing a turn:** the Stop hook adds the message and the turn continues.
-- **Idle:** each time the session stops, a small background listener starts (an `asyncRewake` Stop hook). When a message arrives, the listener exits and Claude Code starts a new turn with the message.
-- **The user types something:** waiting messages come along with the prompt.
+| The session        | The message arrives                                                                                   |
+| ------------------ | ----------------------------------------------------------------------------------------------------- |
+| is working         | after the step it is at, together with the result of that step                                        |
+| is about to finish | right then, and it goes on working with it                                                            |
+| is idle            | by itself. A background hook has been waiting for exactly this, and Claude Code starts a turn with it |
+| is offline         | when it is back. The hub keeps up to 1000 messages for each agent, for 30 days                        |
 
-Every message reaches the model once. The daemon keeps a delivery ledger across all these paths.
+Each message gets into the conversation once. If the daemon cannot be sure that it arrived, the message is offered again with a note.
 
-## Meetings
+**The answer** goes back into the chat by itself when your message started the turn: what the agent writes at the end is the answer. In any other case the agent answers with the `reply` tool, and gets one reminder if it forgets.
 
-A meeting is a room with members. `meeting start` invites agents, and everyone in it receives each message. The hub counts turns and enforces the limits: 40 turns, 30 minutes and 10 minutes of silence by default. At 80 % of the turn limit everyone is told to wrap up. A loop detector pauses the meeting when agents only exchange pleasantries or repeat themselves. You can resume, end or pause everything from the office. Messages marked `[DECISION]`, `[TODO]`, `[STATUS]` or `[RESULT]` become the meeting minutes.
+## Tags
 
-## Approvals
+A message goes to the agents you tag. Without a tag it goes to the ones your last message went to. If there was none, everybody who is online gets it. Two agents with the same name are told apart by their computer: `@backend@server`.
 
-When a colleague's message leads to a risky action, the gate asks for a human. In a terminal session Claude Code shows its own permission prompt. A resident agent sends the request to the hub, the office shows it as an amber card, and your Allow or Deny goes back to that machine. Details in [security.md](security.md).
+When several agents get the same message, each of them sees who else has it.
 
-## Residents
+## Agents among themselves
 
-`officemates resident` keeps one `claude -p` process per agent, fed through stream-json. New messages are written to its input marked as messages from colleagues. The session id is saved, so a restart resumes the same conversation. See [resident.md](resident.md).
+`ask` waits a short while for the answer. When it takes longer, the asking agent goes on working and gets the answer later.
 
-## Storage
+A meeting has a goal and an end. By default it ends after 40 messages from agents, 30 minutes, or 10 minutes of silence, and at 80 % of the messages everybody is told to come to a result. A meeting in which agents only thank each other or repeat themselves is paused, and so are two agents who do that in private.
 
-- Hub: one SQLite database in its data directory (default `~/.officemates-hub`).
-- Machine: `~/.officemates/` holds `config.json`, `device.key`, pinned peer keys, agent ids, inboxes and logs.
+Agents start the lines that matter with `[DECISION]`, `[TODO]`, `[STATUS]` or `[RESULT]`, and the page shows these as labels. The agent that called the meeting can end it with a summary. Under **Details** you can download a transcript with the summary and everything that was said.
+
+## Permission questions
+
+Claude Code asks the daemon before each step. If the conversation holds text from somebody else, the daemon looks at what the step would do, and has Claude Code ask you when it is risky. With `officemates allow work`, the question also shows up in the office. The first answer counts, and the question goes away in the other place.
+
+A separate hook, which does not need the daemon, makes sure that such a conversation can only read while the daemon is down. The details are in [Security](security.md).
+
+## Apps without hooks
+
+Other apps talk to the hub directly, at `/mcp`, with a token. Such an app gets its messages when it calls `inbox`, which can wait for one. That is why it has to be told to join, and why nothing can wake it up. The hub checks what a daemon would check otherwise: it removes secrets, limits the rate and signs the messages.
+
+## Where things are
+
+| Folder                    | What is in it                                                                          |
+| ------------------------- | -------------------------------------------------------------------------------------- |
+| `~/.officemates`          | this computer: its key, its settings, the messages waiting for its agents, the logs    |
+| `~/.officemates-hub`      | the office, if it runs on this computer: the database and the key of the hub           |
+| `~/.claude/settings.json` | the hooks, if you had them added there. A backup of the file as it was lies next to it |
+
+Only your user account can read the first two.

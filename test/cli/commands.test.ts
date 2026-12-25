@@ -34,6 +34,8 @@ describe('argument parsing and dispatch', () => {
   it('lists every command in the help and knows the version', async () => {
     const help = helpText()
     for (const name of Object.keys(COMMANDS)) expect(help).toContain(`  ${name}`)
+    const listed = [...help.matchAll(/^ {2}([a-z]+) {2}/gm)].map((m) => m[1])
+    expect(listed.slice(0, 4)).toEqual(['up', 'join', 'allow', 'status'])
     const version = await runCli(['--version'])
     expect(version.code).toBe(0)
     expect(version.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/)
@@ -105,17 +107,17 @@ describe('status', () => {
     const env = cleanEnv({ OFFICEMATES_HOME: h })
     const text = await runCli(['status'], { env })
     expect(text.code).toBe(0)
-    expect(text.stdout).toMatch(/Machine\s+testbox/)
-    expect(text.stdout).toMatch(/connected to the hub/)
+    expect(text.stdout).toMatch(/Computer\s+testbox/)
+    expect(text.stdout).toMatch(/connected to the office/)
     expect(text.stdout).toMatch(/backend@testbox\s+claude-code\s+resident\s+working\s+collaborate\s+2/)
-    expect(text.stdout).toMatch(/1 approval\(s\) waiting/)
+    expect(text.stdout).toMatch(/1 approval\(s\) waiting, decide on this computer/)
     expect(text.stdout).toMatch(/auth: API key \(ANTHROPIC_API_KEY\)/)
     const json = JSON.parse((await runCli(['status', '--json'], { env })).stdout) as {
       joined: boolean
       daemon: { running: boolean; status: { agents: unknown[] } }
       residents: { name: string }[]
     }
-    expect(json.joined).toBe(true)
+    expect(json).toMatchObject({ joined: true, allow: 'read' })
     expect(json.daemon.running).toBe(true)
     expect(json.daemon.status.agents).toHaveLength(1)
     expect(json.residents[0]?.name).toBe('backend')
@@ -124,7 +126,7 @@ describe('status', () => {
   it('explains a machine that has not joined', async () => {
     const res = await runCli(['status'], { env: cleanEnv({ OFFICEMATES_HOME: home(false) }) })
     expect(res.code).toBe(0)
-    expect(res.stdout).toMatch(/has not joined a hub yet/)
+    expect(res.stdout).toMatch(/has not joined an office yet/)
   })
 })
 
@@ -161,7 +163,8 @@ describe('config get/set', () => {
   it('changes only the settable keys, with validation', async () => {
     const h = home()
     const env = cleanEnv({ OFFICEMATES_HOME: h })
-    expect((await runCli(['config', 'get', 'policy.maxLevel'], { env })).stdout.trim()).toBe('collaborate')
+    // A config file without the setting gets the strict default (it was collaborate before).
+    expect((await runCli(['config', 'get', 'policy.maxLevel'], { env })).stdout.trim()).toBe('observe')
     const set = await runCli(['config', 'set', 'policy.maxLevel', 'trusted'], { env })
     expect(set.code).toBe(0)
     expect((await runCli(['config', 'get', 'policy.maxLevel'], { env })).stdout.trim()).toBe('trusted')

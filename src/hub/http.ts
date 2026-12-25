@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isIP } from 'node:net'
 import type { TLSSocket } from 'node:tls'
 import { type ErrorCode, isOfficematesError, OfficematesError } from '../shared/errors'
 
@@ -87,18 +88,20 @@ export function addressKey(ip: string): string {
 }
 
 /**
- * Whether X-Forwarded-* headers on this request come from our own reverse proxy: a loopback peer always, a
- * private-network peer (e.g. the bundled Caddy container) only when the hub runs behind a configured public
- * URL. Anyone else could write those headers themselves.
+ * Whether X-Forwarded-* headers on this request come from our own reverse proxy. Only a hub that runs
+ * behind a configured public URL has one, and then only a loopback or private-network peer (a proxy on the
+ * same machine, or the bundled Caddy container) can be it. Without a public URL nobody is trusted, not even
+ * loopback: a local TCP tunnel or port forward would otherwise let every client pick its own address.
  */
 export function fromTrustedProxy(req: IncomingMessage, behindProxy: boolean): boolean {
-  const peer = req.socket.remoteAddress ?? ''
-  return isLoopbackAddress(peer) || (behindProxy && isPrivateAddress(peer))
+  if (!behindProxy) return false
+  return isPrivateAddress(req.socket.remoteAddress ?? '')
 }
 
 /**
  * Client address for rate limiting. X-Forwarded-For counts only from a trusted proxy (fromTrustedProxy), and
- * then only its last hop, the one that proxy appended.
+ * then only its last hop, the one that proxy appended (it must be an IP address). The proxy must append
+ * the address it got the connection from: Caddy does by default, nginx with $proxy_add_x_forwarded_for.
  */
 export function clientIp(req: IncomingMessage, behindProxy: boolean): string {
   const peer = req.socket.remoteAddress ?? 'unknown'
@@ -109,7 +112,8 @@ export function clientIp(req: IncomingMessage, behindProxy: boolean): string {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  return hops[hops.length - 1] ?? peer
+  const last = hops[hops.length - 1]
+  return last && isIP(last) ? last : peer
 }
 
 /** TLS on this socket, or X-Forwarded-Proto: https from a trusted proxy (see fromTrustedProxy). */
@@ -158,16 +162,17 @@ export function hostnameOf(hostHeader: string): string | undefined {
 }
 
 /**
- * DNS rebinding guard for a hub bound to loopback. A web page on a domain that resolves to 127.0.0.1 talks
- * to the hub as its own origin, so Origin checks pass; the name in the Host header is what gives it away.
- * Accepted: localhost (and *.localhost), loopback addresses, and the public URL's host. Returns undefined
- * when the hub listens on other interfaces (proxies and LAN clients use arbitrary names there).
+ * DNS rebinding guard. A web page on a domain that resolves to the hub's address talks to the hub as its
+ * own origin, so Origin checks pass; the name in the Host header is what gives it away. Accepted on every
+ * bind: localhost (and *.localhost), loopback addresses and the public URL's host. A hub that listens on
+ * other interfaces also answers to any IP address typed as such: rebinding needs a domain name, and
+ * machines on a LAN or a tailnet often reach the hub by its address.
  */
 export function hostAllowlist(
   bindHost: string,
   publicUrl: string | undefined,
-): ((hostHeader: string | undefined) => boolean) | undefined {
-  if (!isLoopbackBind(bindHost)) return undefined
+): (hostHeader: string | undefined) => boolean {
+  const loopbackOnly = isLoopbackBind(bindHost)
   const names = new Set(['localhost', '::1'])
   if (publicUrl) {
     const h = hostnameOf(new URL(publicUrl).host)
@@ -178,12 +183,14 @@ export function hostAllowlist(
     if (hostHeader === undefined) return true
     const name = hostnameOf(hostHeader)
     if (!name) return false
-    return names.has(name) || name.endsWith('.localhost') || LOOPBACK_V4.test(name)
+    if (names.has(name) || name.endsWith('.localhost') || LOOPBACK_V4.test(name)) return true
+    return !loopbackOnly && isIP(name) !== 0
   }
 }
 
 export const HOST_REFUSED =
-  'This hub only answers to localhost. Reached through a proxy or another name? Start it with --public-url.'
+  'This office does not answer to that name. If you reach it through a proxy or another name, start it with ' +
+  '--public-url set to that address.'
 
 export function sendJson(
   res: ServerResponse,
@@ -216,13 +223,30 @@ export function sendError(res: ServerResponse, e: unknown): void {
   sendJson(res, HTTP_STATUS[err.code], { error }, headers)
 }
 
-/** Reads a JSON body up to `limit` bytes. An empty body reads as {}. */
-export async function readJsonBody(req: IncomingMessage, limit: number): Promise<unknown> {
+/** How long a client may go on sending a request that has its answer already. */
+const LATE_BODY_MS = 1000
+
+/**
+ * A request can be answered before its body has arrived, mostly because it is refused. The client may send
+ * the rest for a moment, so that it gets to read the answer. Then its socket is closed: a stranger must not
+ * hold one by never sending what it announced.
+ */
+export function dropUnfinishedRequest(req: IncomingMessage, res: ServerResponse): void {
+  res.once('finish', () => {
+    if (req.complete) return
+    setTimeout(() => {
+      if (!req.complete) req.socket.destroy()
+    }, LATE_BODY_MS).unref()
+  })
+}
+
+/** Reads a request body of at most `limit` bytes. */
+export async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   const declared = Number(first(req.headers['content-length']))
   if (Number.isFinite(declared) && declared > limit) {
     throw new OfficematesError('too_large', `request body is limited to ${limit} bytes`)
   }
-  const body = await new Promise<Buffer>((resolve, reject) => {
+  return new Promise<Buffer>((resolve, reject) => {
     const chunks: Buffer[] = []
     let size = 0
     let failed = false
@@ -250,6 +274,11 @@ export async function readJsonBody(req: IncomingMessage, limit: number): Promise
       }
     })
   })
+}
+
+/** Reads a JSON body up to `limit` bytes. An empty body reads as {}. */
+export async function readJsonBody(req: IncomingMessage, limit: number): Promise<unknown> {
+  const body = await readBody(req, limit)
   if (body.length === 0) return {}
   const type = first(req.headers['content-type'])?.toLowerCase() ?? ''
   if (!type.startsWith('application/json'))

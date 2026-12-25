@@ -32,6 +32,8 @@ log({
     CLAUDECODE: process.env.CLAUDECODE ?? null,
     CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID ?? null,
   },
+  // Names only: which variables the resident passed on.
+  envKeys: Object.keys(process.env).sort(),
 })
 if (process.env.FAKE_CLAUDE_FAIL_START) {
   process.stderr.write('Not logged in · Please run /login\n')

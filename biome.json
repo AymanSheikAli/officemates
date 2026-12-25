@@ -32,7 +32,7 @@
     "rules": {
       "preset": "recommended",
       "suspicious": { "noExplicitAny": "warn" },
-      "style": { "noNonNullAssertion": "off" }
+      "style": { "noNonNullAssertion": "off", "noDescendingSpecificity": "off" }
     }
   }
 }

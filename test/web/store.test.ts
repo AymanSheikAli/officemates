@@ -7,8 +7,17 @@ import type {
   Meeting,
   UiMessage,
 } from '../../src/shared/protocol'
-import { DEFAULT_POLICY, HubToUiFrameSchema } from '../../src/shared/protocol'
-import { applyFrame, initialState, MESSAGES_MAX, type OfficeState } from '../../web/src/state/reducer'
+import { DEFAULT_POLICY, HubToUiFrameSchema, TEAM_ROOM_ID } from '../../src/shared/protocol'
+import { type ChatView, messagesOf } from '../../web/src/chat/views'
+import {
+  addOlder,
+  applyFrame,
+  dropOlder,
+  initialState,
+  MESSAGES_MAX,
+  type OfficeState,
+  SNAPSHOT_NEWEST,
+} from '../../web/src/state/reducer'
 import {
   activeAgentMembers,
   approvedMachines,
@@ -132,6 +141,7 @@ function snapshot(parts: Partial<Extract<HubToUiFrame, { t: 'snapshot' }>> = {})
     approvals: [],
     messages: [],
     artifacts: [],
+    links: [],
     policy: DEFAULT_POLICY,
     stats: { machinesOnline: 0, agentsOnline: 0, activeMeetings: 0, messagesToday: 0, tokensToday: 0 },
     demo: false,
@@ -279,5 +289,125 @@ describe('store reducer', () => {
     store.apply(HubToUiFrameSchema.parse(snapshot()), 1.5, T0)
     store.apply({ t: 'toast', level: 'info', text: 'x' }, 2, T0)
     expect(seen).toEqual(['snapshot@1.5', 'toast@2'])
+  })
+
+  it('passes a result on to listeners although it changes nothing', () => {
+    const store = new Store()
+    const seen: string[] = []
+    store.subscribe((_s, ev) => {
+      if (ev) seen.push(ev.frame.t)
+    })
+    const before = store.get()
+    store.apply({ t: 'result', reqId: 'r1', ok: true }, 1, T0)
+    expect(seen).toEqual(['result'])
+    expect(store.get()).toBe(before)
+  })
+
+  it('takes a forgotten agent off the list and keeps the linked apps up to date', () => {
+    const m = machine('a')
+    const a = agent('x', m, 0)
+    let s = apply(initialState(), snapshot({ machines: [m], agents: [a] }))
+    const link = {
+      linkId: 'l_0000000000000000',
+      agentId: a.agentId,
+      name: 'cursor',
+      peerTalk: false,
+      createdAt: T0,
+    }
+    s = apply(s, { t: 'links', links: [link] }, { t: 'agent.removed', agentId: a.agentId })
+    expect(s.agents.size).toBe(0)
+    expect(s.links).toEqual([link])
+    expect(apply(s, { t: 'agent.removed', agentId: a.agentId })).toBe(s)
+  })
+})
+
+describe('message history', () => {
+  const TEAM: ChatView = { kind: 'team' }
+  const m = machine('a')
+  const a = agent('x', m, 0)
+  const b = agent('y', m, 1)
+  const mid = (k: number) => `m_${String(k).padStart(26, '0')}`
+  /** Every fourth message is team chat, the rest is talk between agents. */
+  const nth = (k: number): UiMessage =>
+    k % 4 === 0
+      ? msg(a, `t${k}`, { kind: 'room', roomId: TEAM_ROOM_ID }, { id: mid(k), ts: T0 + k })
+      : msg(a, `t${k}`, { kind: 'agent', agentId: b.agentId }, { id: mid(k), ts: T0 + k })
+  const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => nth(from + i))
+  /** What the hub sends when it has messages 0..to: the newest of everything and more of the team chat. */
+  const hubSnapshot = (to: number) => {
+    const all = range(0, to)
+    const newest = all.slice(-SNAPSHOT_NEWEST)
+    const team = all.filter((x) => x.to.kind === 'room').slice(-100)
+    return snapshot({
+      machines: [m],
+      agents: [a, b],
+      messages: [...team.filter((x) => !newest.includes(x)), ...newest],
+    })
+  }
+  const team = (s: OfficeState) =>
+    messagesOf(s.older.get('team')?.messages ?? [], s.messages, TEAM).map((x) => Number(x.id.slice(2)))
+  const fours = (from: number, to: number) =>
+    range(from, to)
+      .map((x) => Number(x.id.slice(2)))
+      .filter((k) => k % 4 === 0)
+
+  it('knows when a snapshot already holds everything', () => {
+    expect(apply(initialState(), snapshot({ messages: range(0, 5) })).complete).toBe(true)
+    expect(apply(initialState(), hubSnapshot(1000)).complete).toBe(false)
+  })
+
+  it('joins a snapshot after a short break without a gap', () => {
+    let s = apply(initialState(), hubSnapshot(1000))
+    s = addOlder(s, TEAM, mid(600), {
+      messages: range(400, 600).filter((x) => x.to.kind === 'room'),
+      more: true,
+    })
+    expect(team(s)).toEqual(fours(400, 1000))
+    s = apply(s, hubSnapshot(1100))
+    expect(team(s)).toEqual(fours(400, 1100))
+  })
+
+  it('drops what it had when too much was missed to join it', () => {
+    let s = apply(initialState(), hubSnapshot(1000))
+    s = addOlder(s, TEAM, mid(600), {
+      messages: range(400, 600).filter((x) => x.to.kind === 'room'),
+      more: true,
+    })
+    s = apply(s, hubSnapshot(5000))
+    expect(team(s)).toEqual(fours(4600, 5000))
+    expect(s.older.size).toBe(0)
+  })
+
+  it('never opens a hole in a chat somebody scrolled up in', () => {
+    let s = apply(initialState(), hubSnapshot(1000))
+    s = addOlder(s, TEAM, mid(600), {
+      messages: range(500, 600).filter((x) => x.to.kind === 'room'),
+      more: false,
+    })
+    for (const x of range(1000, 1000 + MESSAGES_MAX + 300))
+      s = applyFrame(s, { t: 'message', message: x }, T0)
+    expect(s.messages).toHaveLength(MESSAGES_MAX)
+    expect(team(s)).toEqual(fours(500, 1000 + MESSAGES_MAX + 300))
+    expect(s.older.get('team')?.more).toBe(false)
+  })
+
+  it('ignores a page that no longer fits', () => {
+    const s = apply(initialState(), hubSnapshot(1000))
+    expect(addOlder(s, TEAM, mid(4), { messages: [nth(0)], more: false })).toBe(s)
+    const twice = { messages: [nth(592), nth(596)], more: true }
+    const once = addOlder(s, TEAM, mid(600), twice)
+    expect(addOlder(once, TEAM, mid(600), twice)).toBe(once)
+    expect(dropOlder(once, TEAM).older.size).toBe(0)
+  })
+
+  it('updates how far a message got, in the live part and in older pages', () => {
+    let s = apply(initialState(), hubSnapshot(1000))
+    s = addOlder(s, TEAM, mid(600), { messages: [nth(596)], more: true })
+    const delivery = { state: 'acked' as const, recipients: 1, delivered: 1, acked: 1 }
+    const recipients = [{ agentId: b.agentId, state: 'acked' as const }]
+    s = apply(s, { t: 'message.delivery', id: mid(996), delivery, recipients })
+    s = apply(s, { t: 'message.delivery', id: mid(596), delivery, recipients })
+    expect(s.messages.find((x) => x.id === mid(996))?.recipients).toEqual(recipients)
+    expect(s.older.get('team')?.messages[0]?.delivery).toEqual(delivery)
   })
 })

@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { type HubHandle, startHub } from '../hub'
 import type { HubCore } from '../hub/core'
 import { errorMessage, isOfficematesError } from '../shared/errors'
@@ -22,6 +23,8 @@ export interface DemoOptions {
   port?: number
   /** Default 127.0.0.1. */
   host?: string
+  /** Allow plain http on an address other machines can reach (see StartHubOptions.insecure). */
+  insecure?: boolean
   /** Open the login link in the default browser. Default false (the CLI turns it on). */
   open?: boolean
   /** Compresses every duration (about 16x) for tests and screenshots; the approval window stays 2 s. */
@@ -34,7 +37,7 @@ export interface DemoOptions {
 export interface DemoHandle {
   /** Base URL of the demo hub. */
   url: string
-  /** Operator login link; the admin token travels in the fragment. Show it, never log it. */
+  /** One-time sign-in link; the token travels in the fragment. Show it, never log it. */
   loginUrl: string
   /** The seed in use, so a run can be replayed. */
   seed: number
@@ -54,7 +57,7 @@ async function startDemoHub(opts: DemoOptions, log: Logger): Promise<{ hub: HubH
   const host = opts.host ?? DEFAULTS.HUB_HOST
   const ports = opts.port === undefined ? [DEFAULTS.HUB_PORT, 0] : [opts.port]
   for (const [i, port] of ports.entries()) {
-    // A fresh directory per attempt: the admin token is only handed out on a hub's first start.
+    // A fresh, private directory per attempt (mkdtemp makes it 0700).
     const dataDir = mkdtempSync(join(tmpdir(), 'officemates-demo-'))
     try {
       const hub = await startHub({
@@ -64,6 +67,7 @@ async function startDemoHub(opts: DemoOptions, log: Logger): Promise<{ hub: HubH
         demo: true,
         name: DEMO_HUB_NAME,
         logger: log.child('hub'),
+        ...(opts.insecure ? { insecure: true } : {}),
       })
       return { hub, dataDir }
     } catch (e) {
@@ -74,6 +78,25 @@ async function startDemoHub(opts: DemoOptions, log: Logger): Promise<{ hub: HubH
     }
   }
   throw new Error('no port to start the demo hub on')
+}
+
+const attr = (v: string): string => v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
+
+/**
+ * A page in the demo's private data dir that forwards to the sign-in link. The browser opens this page,
+ * so the token never shows in the opener's command line, which other users of this computer can list.
+ */
+function writeOpener(dataDir: string, loginUrl: string): string {
+  const file = join(dataDir, 'open-demo.html')
+  const url = attr(loginUrl)
+  writeFileSync(
+    file,
+    '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">' +
+      `<meta http-equiv="refresh" content="0; url=${url}"><title>Officemates demo</title>` +
+      `<p><a href="${url}">Open the demo office</a></p>\n`,
+    { mode: 0o600 },
+  )
+  return pathToFileURL(file).href
 }
 
 /** Waits for `p` at most `ms`, without leaving a timer behind. */
@@ -107,6 +130,7 @@ async function runScenarios(stage: LiveStage, rng: Rng, log: Logger): Promise<vo
     log.debug('scenario', { id: scenario.id, round })
     try {
       await scenario.run({ stage, rng: rng.fork(`${scenario.id}:${n++}`), round })
+      await stage.team.askNext()
     } catch (e) {
       if (isAborted(e)) throw e
       // A machine the operator revoked (or that is reconnecting) makes its scenarios fail fast; that is
@@ -176,10 +200,9 @@ export async function startDemo(opts: DemoOptions = {}): Promise<DemoHandle> {
   }
 
   try {
-    const token = hub.adminToken
-    if (!token) throw new Error('the demo hub did not issue an admin token')
+    const link = hub.loginLink ?? hub.createLoginLink()
     // The 127.0.0.1 origin keeps the demo's session cookie apart from a real hub's on localhost.
-    const loginUrl = `${hub.url}/login#t=${encodeURIComponent(token)}`
+    const loginUrl = `${hub.url}/login#t=${encodeURIComponent(link.token)}`
     // Fast mode runs the story about 16x faster than the default per-agent message budget allows.
     if (opts.fast) core.policy.patch({ rate: { perAgentPerMinute: 600 } }, 'demo')
 
@@ -217,7 +240,7 @@ export async function startDemo(opts: DemoOptions = {}): Promise<DemoHandle> {
           core.approvals.decide(approvalId, 'allow', core.now())
           core.toast(
             'info',
-            `Demo autopilot approved "${summary.slice(0, 160)}" (no operator decision within ${windowS} s).`,
+            `The demo allowed "${summary.slice(0, 160)}" by itself: nobody answered within ${windowS} s.`,
           )
           return true
         } catch (e) {
@@ -235,7 +258,7 @@ export async function startDemo(opts: DemoOptions = {}): Promise<DemoHandle> {
     for (const a of agents) tasks.push(keep(stage.ambient(a.spec.name), `ambient work for ${a.spec.name}`))
     tasks.push(keep(runScenarios(stage, rng.fork('story'), log), 'story'))
 
-    if (opts.open) openBrowser(loginUrl, log)
+    if (opts.open) openBrowser(writeOpener(dataDir, loginUrl), log)
     log.info('demo office running', { url: hub.url, seed, fast: opts.fast ?? false })
     return { url: hub.url, loginUrl, seed, close }
   } catch (e) {

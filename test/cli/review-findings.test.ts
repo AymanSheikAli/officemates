@@ -2,15 +2,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import type { RunClaude } from '../../src/cli/claude-mcp'
 import { joinHub } from '../../src/cli/join'
 import { pidAlive } from '../../src/cli/lock'
 import type { InstallPlan } from '../../src/cli/self'
-import {
-  applyClaudeSetup,
-  planClaudeSetup,
-  type RunClaude,
-  uninstallClaude,
-} from '../../src/cli/setup-claude'
+import { applyClaudeSetup, planClaudeSetup, uninstallClaude } from '../../src/cli/setup-claude'
 import { type HubHandle, startHub } from '../../src/hub'
 import { loadMachineConfig } from '../../src/shared/config'
 import { silentLogger } from '../../src/shared/log'
@@ -75,7 +71,7 @@ describe('finding: join --force keeps the old daemon', () => {
       { env },
     )
     expect(first.code, first.stderr).toBe(0)
-    expect(first.stdout).toMatch(/Daemon:\s+started/)
+    expect(first.stdout).toMatch(/Connection\s+connected/)
     const before = runs(log)
     expect(before).toHaveLength(1)
     const oldDevice = loadMachineConfig(join(home, 'config.json')).deviceId
@@ -85,7 +81,6 @@ describe('finding: join --force keeps the old daemon', () => {
     )
     expect(again.code, again.stderr).toBe(0)
     expect(loadMachineConfig(join(home, 'config.json')).deviceId).not.toBe(oldDevice)
-    expect(again.stdout).not.toMatch(/Daemon:\s+running/)
     const after = runs(log)
     expect(after).toHaveLength(2)
     expect(pidAlive(before[0]?.pid ?? -1)).toBe(false)

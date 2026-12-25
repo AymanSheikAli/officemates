@@ -3,16 +3,23 @@ import { deviceIdFor, generateKeyPair, loadPrivateKey, signObject } from '../src
 import { DeviceLink } from '../src/shared/device-link'
 import { newAgentId, newMessageId } from '../src/shared/ids'
 import { pairDevice } from '../src/shared/pair-client'
-import type {
-  AgentInfo,
-  AgentStatus,
-  AgentUpsert,
-  HubToDeviceFrame,
-  MessageType,
-  Target,
-  UnsignedEnvelope,
+import {
+  type AgentInfo,
+  type AgentStatus,
+  type AgentUpsert,
+  type HubToDeviceFrame,
+  type MessageType,
+  type Target,
+  TEAM_ROOM_ID,
+  type UnsignedEnvelope,
 } from '../src/shared/protocol'
 import type { UiHub } from './hub'
+
+export interface DeviceOptions {
+  platform?: string
+  /** What the machine says it runs. */
+  version?: string
+}
 
 /** A simulated machine: real keys, real pairing, the real device protocol. */
 export class Device {
@@ -22,42 +29,53 @@ export class Device {
   link: DeviceLink | undefined
   readonly frames: HubToDeviceFrame[] = []
 
+  private readonly platform: string
+  private readonly version: string
+
   constructor(
     private readonly hub: UiHub,
     readonly name: string,
+    opts: DeviceOptions = {},
   ) {
+    this.platform = opts.platform ?? 'darwin'
+    this.version = opts.version ?? '0.2.0'
     const kp = generateKeyPair()
     this.key = loadPrivateKey(kp.privateKeyPem)
     this.publicKey = kp.publicKey
     this.deviceId = deviceIdFor(kp.publicKey)
   }
 
-  static async online(hub: UiHub, name: string, platform = 'darwin'): Promise<Device> {
-    const d = new Device(hub, name)
-    const invite = hub.handle.createInvite({ autoApprove: true }).display
-    await pairDevice({
-      hubUrl: hub.url,
-      code: invite,
-      publicKey: d.publicKey,
-      name,
-      hostname: `${name}.local`,
-      platform,
-      version: '0.1.0',
-    })
-    await d.connect(platform)
+  /** A machine that is let in and connected. */
+  static async online(hub: UiHub, name: string, opts: DeviceOptions = {}): Promise<Device> {
+    const d = new Device(hub, name, opts)
+    await d.pair(hub.handle.createInvite({ autoApprove: true }).display)
+    await d.connect()
     return d
   }
 
-  connect(platform: string): Promise<void> {
+  /** What `officemates join <url> <code>` does first. */
+  async pair(code: string): Promise<void> {
+    await pairDevice({
+      hubUrl: this.hub.url,
+      code,
+      publicKey: this.publicKey,
+      name: this.name,
+      hostname: `${this.name}.local`,
+      platform: this.platform,
+      version: this.version,
+    })
+  }
+
+  connect(): Promise<void> {
     const link = new DeviceLink({
       hubUrl: this.hub.url,
       deviceId: this.deviceId,
       privateKey: this.key,
       hubPublicKey: this.hub.handle.hubPublicKey,
       hubId: this.hub.handle.hubId,
-      version: '0.1.0',
+      version: this.version,
       hostname: `${this.name}.local`,
-      platform,
+      platform: this.platform,
       reconnect: false,
     })
     this.link = link
@@ -102,7 +120,13 @@ export class Device {
     return this.l.request<T>(frame)
   }
 
-  say(agentId: string, to: Target, text: string, type: MessageType = 'chat'): Promise<unknown> {
+  say(
+    agentId: string,
+    to: Target,
+    text: string,
+    type: MessageType = 'chat',
+    replyTo?: string,
+  ): Promise<unknown> {
     const unsigned: UnsignedEnvelope = {
       v: 1,
       id: newMessageId(),
@@ -110,9 +134,25 @@ export class Device {
       from: { kind: 'agent', agentId, deviceId: this.deviceId },
       to,
       type,
+      ...(replyTo ? { replyTo } : {}),
       text,
     }
     return this.l.request({ t: 'msg.send', envelope: { ...unsigned, sig: signObject(this.key, unsigned) } })
+  }
+
+  /** Answers in the team chat. */
+  answer(agentId: string, text: string, replyTo: string): Promise<unknown> {
+    return this.say(agentId, { kind: 'room', roomId: TEAM_ROOM_ID }, text, 'answer', replyTo)
+  }
+
+  /** Tells the hub that an agent took these messages into its context. */
+  ack(...ids: string[]): void {
+    this.l.send({ t: 'msg.ack', ids })
+  }
+
+  /** The next message with this text, as the machine gets it. */
+  delivered(text: string): Promise<Extract<HubToDeviceFrame, { t: 'msg.deliver' }>> {
+    return this.waitFrame('msg.deliver', (f) => f.envelope.text === text)
   }
 
   waitFrame<T extends HubToDeviceFrame['t']>(

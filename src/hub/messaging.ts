@@ -2,65 +2,46 @@ import { verifyObject } from '../shared/crypto'
 import { OfficematesError } from '../shared/errors'
 import { newMessageId, newRoomId } from '../shared/ids'
 import { DEFAULTS, LIMITS } from '../shared/limits'
-import type { Envelope, HubToDeviceFrame, Meeting, Principal, Target } from '../shared/protocol'
+import { type Envelope, type Meeting, type Principal, type Target, TEAM_ROOM_ID } from '../shared/protocol'
 import { cleanMultiline } from '../shared/text'
-import type { DeviceConn, HubCore } from './core'
-import type { AgentRow, DeliveryCursor, RoomRow, RoomStatus, StalledDelivery, StoredMessage } from './db'
+import type { HubCore } from './core'
+import { type AgentRow, partyPath, type RoomRow, type StoredMessage } from './db'
+import { giveUpOldestMail } from './db-give-up'
+import type { Dispatched } from './delivery'
+import { OPERATOR_ONLY } from './links'
 import { AmountWindow, SlidingWindowLimiter } from './ratelimit'
-import {
-  deliveryStatus,
-  type HandleLookup,
-  principalLabel,
-  type RoomInfo,
-  roomTopicOf,
-  uiMessage,
-} from './views'
+import { isTeamRoom } from './team'
+import { handleList } from './views'
 
-/** A message unacknowledged this long (since it last reached the machine, or was stored) has stalled. */
-export const STALL_MS = 5 * 60_000
-
-/** A backlog flush pauses while this much is still buffered for the machine. */
-const FLUSH_LOW_WATER = 1024 * 1024
-/** Messages read from the database per backlog page. */
-const FLUSH_PAGE = 100
-const FLUSH_WAIT_MS = 20
 /** One "queue full" toast per agent per this long. */
 const QUEUE_NOTICE_MS = 10 * 60_000
 /** Old messages deleted per batch (a few batches per housekeeping run). */
 const PRUNE_BATCH = 5000
 
-interface FlushOpts {
-  onlyUnsent: boolean
-  roomId?: string
-}
-
-/** A backlog being sent to one connection, page by page, as fast as the machine reads it. */
-interface Flush {
-  conn: DeviceConn
-  opts: FlushOpts
-  cursor: DeliveryCursor | undefined
-  /** Asked for again while running: one more pass when this one ends. */
-  again: FlushOpts | undefined
-  timer: NodeJS.Timeout | undefined
-}
-
-export interface SendResult {
-  /** Recipient agents whose machine got the message now. */
-  deliveredTo: number
-  /** Recipient agents it is stored for (machine offline, or held by a pause). */
-  queued: number
+export interface SendResult extends Dispatched {
   meeting?: Meeting
 }
 
-type MemberKey = { kind: 'agent' | 'operator'; id: string }
+/** What the operator may add to a message. */
+export interface SayOptions {
+  /** Team chat: the agents that get it. */
+  recipients?: readonly string[]
+  replyTo?: string
+}
 
-const dmKey = (a: MemberKey, b: MemberKey): string =>
-  [`${a.kind}:${a.id}`, `${b.kind}:${b.id}`].sort().join('|')
+/** The room and the readers of a message the operator is about to send. */
+interface Audience {
+  to: Target
+  room: RoomRow
+  recipients: AgentRow[]
+}
+
+const dmKey = (a: string, b: string): string => [`agent:${a}`, `agent:${b}`].sort().join('|')
 
 const err = (code: ConstructorParameters<typeof OfficematesError>[0], message: string) =>
   new OfficematesError(code, message)
 
-/** Routing, storage and at-least-once delivery of envelopes. */
+/** Who may say what to whom, and storing it. Delivery takes it from there. */
 export class Messaging {
   private readonly rate = new SlidingWindowLimiter([
     { windowMs: 60_000, max: DEFAULTS.RATE_PER_AGENT_PER_MINUTE },
@@ -68,7 +49,6 @@ export class Messaging {
   private readonly deviceRate = new SlidingWindowLimiter([{ windowMs: 60_000, max: 1 }])
   private readonly bytesPerMinute = new AmountWindow(60_000)
   private readonly bytesPerDay = new AmountWindow(24 * 60 * 60_000)
-  private readonly flushes = new Map<string, Flush>()
   private readonly queueNotices = new Map<string, number>()
 
   constructor(private readonly core: HubCore) {}
@@ -89,86 +69,97 @@ export class Messaging {
     this.db.pruneRooms(cutoff, PRUNE_BATCH)
   }
 
-  /** Text a machine's agents may store on the hub, per minute and per day. */
-  private bytesCheck(deviceId: string, bytes: number, now: number): void {
+  /** Text a machine's agents, or one linked app, may store on the hub, per minute and per day. */
+  private checkBytes(agent: AgentRow, bytes: number, now: number): void {
+    const [, party] = partyPath(this.core.links.partyOf(agent))
     const { deviceMessageBytesPerMinute: perMinute, deviceMessageBytesPerDay: perDay } = this.core.limits
     const wait = Math.max(
-      this.bytesPerMinute.retryAfter(deviceId, bytes, perMinute, now),
-      this.bytesPerDay.retryAfter(deviceId, bytes, perDay, now),
+      this.bytesPerMinute.retryAfter(party, bytes, perMinute, now),
+      this.bytesPerDay.retryAfter(party, bytes, perDay, now),
     )
     if (wait !== 0) {
       throw new OfficematesError(
         'rate_limited',
-        'slow down: the agents on this machine sent too much text recently; share long content as an artifact',
+        'slow down: the agents on this computer sent too much text recently; share long content as an artifact',
         wait > 0 ? { retryAfterMs: wait } : {},
       )
     }
-    this.bytesPerMinute.add(deviceId, bytes, now)
-    this.bytesPerDay.add(deviceId, bytes, now)
+  }
+
+  private countBytes(agent: AgentRow, bytes: number, now: number): void {
+    const [, party] = partyPath(this.core.links.partyOf(agent))
+    this.bytesPerMinute.add(party, bytes, now)
+    this.bytesPerDay.add(party, bytes, now)
   }
 
   /**
    * Message budget of the agent (policy.rate.perAgentPerMinute) and of its whole machine (limits): a
    * machine registers as many agents as it likes.
    */
-  rateCheck(agent: AgentRow, now: number): void {
-    const max = this.core.policy.settings.rate.perAgentPerMinute
-    const deviceMax = this.core.limits.deviceMessagesPerMinute
-    const mine = [{ windowMs: 60_000, max }]
-    const machine = [{ windowMs: 60_000, max: deviceMax }]
+  checkRate(agent: AgentRow, now: number): void {
+    const { party, max, deviceMax, mine, machine } = this.rateOf(agent)
     const waitAgent = this.rate.retryAfter(agent.id, now, mine)
-    const waitDevice = this.deviceRate.retryAfter(agent.deviceId, now, machine)
+    const waitDevice = this.deviceRate.retryAfter(party, now, machine)
     if (waitAgent > 0 || waitDevice > 0) {
       const message =
         waitAgent > 0
           ? `slow down: at most ${max} messages per minute`
-          : `slow down: the agents on this machine may send at most ${deviceMax} messages per minute together`
+          : `slow down: the agents on this computer may send at most ${deviceMax} messages per minute together`
       throw new OfficematesError('rate_limited', message, { retryAfterMs: Math.max(waitAgent, waitDevice) })
     }
-    this.rate.hit(agent.id, now, mine)
-    this.deviceRate.hit(agent.deviceId, now, machine)
   }
 
-  /** Agent messages wait while the hub is paused or their room is paused by a brake. */
-  isHeld(fromKind: Principal['kind'], roomStatus: RoomStatus | null): boolean {
-    return fromKind === 'agent' && (this.core.policy.paused || roomStatus === 'paused')
+  /** What `checkRate` lets through counts as a message. */
+  countMessage(agent: AgentRow, now: number): void {
+    const { party, mine, machine } = this.rateOf(agent)
+    this.rate.hit(agent.id, now, mine)
+    this.deviceRate.hit(party, now, machine)
+  }
+
+  private rateOf(agent: AgentRow) {
+    const [, party] = partyPath(this.core.links.partyOf(agent))
+    const max = this.core.policy.settings.rate.perAgentPerMinute
+    const deviceMax = this.core.limits.deviceMessagesPerMinute
+    const mine = [{ windowMs: 60_000, max }]
+    const machine = [{ windowMs: 60_000, max: deviceMax }]
+    return { party, max, deviceMax, mine, machine }
+  }
+
+  /** Whether the agent may send that much text now; throws the reason when it may not. */
+  checkBudget(agent: AgentRow, bytes: number, now: number): void {
+    this.checkRate(agent, now)
+    this.checkBytes(agent, bytes, now)
   }
 
   // ---------- agent messages ----------
 
   agentSend(deviceId: string, env: Envelope, now: number): SendResult {
     const db = this.db
-    if (env.from.kind !== 'agent') throw err('forbidden', 'machines can only send as their own agents')
-    if (env.from.deviceId !== deviceId) throw err('forbidden', 'from.deviceId does not match this machine')
+    if (env.from.kind !== 'agent') throw err('forbidden', 'computers can only send as their own agents')
+    if (env.from.deviceId !== deviceId) throw err('forbidden', 'from.deviceId does not match this computer')
     const sender = this.core.directory.ownAgent(deviceId, env.from.agentId)
-    if (env.type === 'system') throw err('forbidden', 'system messages come from the hub only')
+    if (env.type === 'system') throw err('forbidden', 'system messages come from the office only')
     if (Math.abs(now - env.ts) > LIMITS.CLOCK_SKEW_MS) {
       throw err('bad_request', 'message timestamp is outside the allowed window (check the clock)')
     }
     const device = db.getDevice(deviceId)
-    if (device?.status !== 'approved') throw err('forbidden', 'machine is not approved')
+    if (device?.status !== 'approved') throw err('forbidden', 'computer is not approved')
     if (!verifyObject(device.publicKey, env)) throw err('forbidden', 'invalid envelope signature')
     if (db.messageExists(env.id)) throw err('conflict', 'duplicate message id (replay rejected)')
     this.checkReply(env, sender)
     this.checkArtifactRef(env)
     const target = this.resolveTarget(env, sender)
-    this.rateCheck(sender, now)
-    this.bytesCheck(deviceId, Buffer.byteLength(env.text), now)
+    const bytes = Buffer.byteLength(env.text)
+    this.checkBudget(sender, bytes, now)
+    this.countMessage(sender, now)
+    this.countBytes(sender, bytes, now)
     // The DM room is created only once the message is known to go through.
     const { room, recipients } =
       target.kind === 'dm'
-        ? {
-            room: this.dmRoom(
-              env.from,
-              { kind: 'agent', id: sender.id },
-              { kind: 'agent', id: target.peer.id },
-              now,
-            ),
-            recipients: [target.peer],
-          }
+        ? { room: this.dmRoom(env.from, sender.id, target.peer.id, now), recipients: [target.peer] }
         : target
     const stored = this.store(env, room, recipients, now)
-    const result = this.dispatch(stored, room, recipients, now)
+    const result = this.core.delivery.dispatch(stored, room, recipients, now)
     const meeting = this.core.meetings.afterAgentMessage(room.id, now)
     return meeting ? { ...result, meeting } : result
   }
@@ -178,11 +169,12 @@ export class Messaging {
     if (!env.replyTo) return
     const original = this.db.getMessage(env.replyTo)
     if (!original) throw err('not_found', 'replyTo refers to an unknown message')
-    if (env.type !== 'answer') return
-    const to = original.envelope.to
-    const addressedToSender = to.kind === 'agent' && to.agentId === sender.id
-    const inSendersRoom = original.roomId !== null && this.db.wasMember(original.roomId, 'agent', sender.id)
-    if (!addressedToSender && !inSendersRoom) {
+    const inTeamChat = env.to.kind === 'room' && isTeamRoom(env.to.roomId)
+    if (env.type !== 'answer' && !inTeamChat) return
+    if (this.db.hasDelivery(env.replyTo, sender.id)) return
+    // The operator sees every message, so a reply in the team chat to somebody else's would mislead them.
+    if (inTeamChat) throw err('forbidden', 'you can only answer messages sent to you')
+    if (original.roomId === null || !this.db.wasMember(original.roomId, 'agent', sender.id)) {
       throw err('forbidden', 'you can only answer messages sent to you or to a meeting you are in')
     }
   }
@@ -206,10 +198,14 @@ export class Messaging {
     const to = env.to
     if (to.kind === 'agent') {
       if (to.agentId === sender.id) throw err('bad_request', 'cannot send a message to yourself')
-      return { kind: 'dm', peer: this.core.directory.liveAgent(to.agentId) }
+      const peer = this.core.directory.liveAgent(to.agentId)
+      this.requirePeerTalk(sender, [peer])
+      return { kind: 'dm', peer }
     }
     const room = this.db.getRoom(to.roomId)
     if (!room) throw err('not_found', 'unknown meeting')
+    // Every agent may write to the operator; the other agents never get it.
+    if (isTeamRoom(room.id)) return { kind: 'room', room, recipients: [] }
     if (room.kind === 'dm') {
       if (!this.db.isActiveMember(room.id, 'agent', sender.id)) throw err('not_found', 'unknown meeting')
     } else {
@@ -219,11 +215,18 @@ export class Messaging {
       }
     }
     const recipients = this.db.activeMemberAgents(room.id).filter((a) => a.id !== sender.id)
+    this.requirePeerTalk(sender, recipients)
     return { kind: 'room', room, recipients }
   }
 
-  /** The DM room for a pair, created on first use. */
-  dmRoom(createdBy: Principal, a: MemberKey, b: MemberKey, now: number): RoomRow {
+  /** Nothing gates what a linked app does with other agents' words, so it gets none until the operator says so. */
+  private requirePeerTalk(sender: AgentRow, recipients: readonly AgentRow[]): void {
+    if (this.core.links.isOperatorOnly(sender)) throw err('forbidden', 'you can only talk with the operator')
+    if (recipients.some((r) => this.core.links.isOperatorOnly(r))) throw err('forbidden', OPERATOR_ONLY)
+  }
+
+  /** The room of two agents, created on first use. */
+  private dmRoom(createdBy: Principal, a: string, b: string, now: number): RoomRow {
     const key = dmKey(a, b)
     const existing = this.db.getDmRoom(key)
     if (existing) return existing
@@ -249,55 +252,84 @@ export class Messaging {
     }
     this.db.tx(() => {
       this.db.insertRoom(room)
-      this.db.joinRoom(room.id, a.kind, a.id, now)
-      this.db.joinRoom(room.id, b.kind, b.id, now)
+      this.db.joinRoom(room.id, 'agent', a, now)
+      this.db.joinRoom(room.id, 'agent', b, now)
     })
     return room
   }
 
   // ---------- hub-originated messages ----------
 
-  operatorSay(to: Target, rawText: string, now: number): StoredMessage {
-    const operatorId = this.core.identity.operatorId
+  operatorSay(target: Target, rawText: string, now: number, opts: SayOptions = {}): StoredMessage {
     // Pasted text may carry terminal escapes or CRLF; the hub signs this one itself, so it cleans it.
     const text = cleanMultiline(rawText, LIMITS.TEXT_MAX)
     if (!text.trim()) throw err('bad_request', 'the message is empty')
-    let room: RoomRow
-    let recipients: AgentRow[]
-    if (to.kind === 'agent') {
-      const target = this.core.directory.liveAgent(to.agentId)
-      room = this.dmRoom(
-        { kind: 'operator', operatorId },
-        { kind: 'operator', id: operatorId },
-        { kind: 'agent', id: target.id },
-        now,
-      )
-      recipients = [target]
-    } else {
-      const found = this.db.getRoom(to.roomId)
-      if (found?.kind !== 'meeting') throw err('not_found', 'unknown meeting')
-      if (found.status === 'ended') throw err('conflict', 'this meeting has ended')
-      // Operators join a meeting by speaking in it.
-      this.db.joinRoom(found.id, 'operator', operatorId, now)
-      room = found
-      recipients = this.db.activeMemberAgents(found.id)
-    }
+    const { to, room, recipients } = this.audience(target, opts.recipients)
+    const answers = opts.replyTo !== undefined && this.asksOperator(opts.replyTo, recipients)
+    const { operatorId } = this.core.identity
+    // Operators join a meeting by speaking in it.
+    if (room.kind === 'meeting') this.db.joinRoom(room.id, 'operator', operatorId, now)
     const env = this.core.signEnvelope({
       v: 1,
       id: newMessageId(now),
       ts: now,
       from: { kind: 'operator', operatorId },
       to,
-      type: 'chat',
+      type: answers ? 'answer' : 'chat',
+      ...(opts.replyTo !== undefined ? { replyTo: opts.replyTo } : {}),
       text,
     })
     const stored = this.store(env, room, recipients, now)
-    this.dispatch(stored, room, recipients, now)
+    this.core.delivery.dispatch(stored, room, recipients, now)
     if (room.kind === 'meeting') {
       const updated = this.db.getRoom(room.id)
       if (updated) this.core.broadcastMeeting(updated)
     }
     return stored
+  }
+
+  private audience(target: Target, picked: readonly string[] | undefined): Audience {
+    if (target.kind === 'agent') {
+      if (picked) throw err('bad_request', 'recipients go with a message to the team chat only')
+      return this.teamAudience([target.agentId])
+    }
+    if (isTeamRoom(target.roomId)) {
+      if (!picked?.length) throw err('bad_request', 'pick at least one agent for this message')
+      return this.teamAudience(picked)
+    }
+    if (picked)
+      throw err('bad_request', 'a message to a meeting goes to everyone in it, not to picked agents')
+    const room = this.db.getRoom(target.roomId)
+    if (room?.kind !== 'meeting') throw err('not_found', 'unknown meeting')
+    if (room.status === 'ended') throw err('conflict', 'this meeting has ended')
+    return { to: target, room, recipients: this.db.activeMemberAgents(room.id) }
+  }
+
+  /** All or nothing: a message that reaches some of the picked agents only would look sent to all. */
+  private teamAudience(picked: readonly string[]): Audience {
+    const { found, missing } = this.core.directory.liveAgents(picked)
+    if (missing.length > 0) {
+      const names = handleList(missing, this.core.handleLookup(), 300)
+      throw err(
+        'not_found',
+        `Not sent: ${names} ${missing.length === 1 ? 'is' : 'are'} not in the office any more.`,
+      )
+    }
+    return { to: { kind: 'room', roomId: TEAM_ROOM_ID }, room: this.teamRoom(), recipients: found }
+  }
+
+  private teamRoom(): RoomRow {
+    const room = this.db.getRoom(TEAM_ROOM_ID)
+    if (!room) throw new Error('the team chat has no room in the database')
+    return room
+  }
+
+  /** The message is a question one of these agents is waiting on, so what the operator says answers it. */
+  private asksOperator(replyTo: string, recipients: readonly AgentRow[]): boolean {
+    const original = this.db.getMessage(replyTo)?.envelope
+    if (!original) throw err('not_found', 'The message you are replying to is not in the office any more.')
+    const { from } = original
+    return original.type === 'ask' && from.kind === 'agent' && recipients.some((r) => r.id === from.agentId)
   }
 
   system(room: RoomRow, to: Target, text: string, recipients: AgentRow[], now: number): StoredMessage {
@@ -311,11 +343,11 @@ export class Messaging {
       text: text.slice(0, LIMITS.TEXT_MAX),
     })
     const stored = this.store(env, room, recipients, now)
-    this.dispatch(stored, room, recipients, now)
+    this.core.delivery.dispatch(stored, room, recipients, now)
     return stored
   }
 
-  // ---------- storage and delivery ----------
+  // ---------- storage ----------
 
   private store(env: Envelope, room: RoomRow, recipients: AgentRow[], now: number): StoredMessage {
     const countsAsTurn = env.from.kind === 'agent' && room.kind === 'meeting'
@@ -323,12 +355,12 @@ export class Messaging {
     const dropped = new Map<string, string[]>()
     this.db.tx(() => {
       this.db.insertMessage(env, room.id, now)
-      for (const r of recipients) this.db.insertDelivery(env.id, r.deviceId, r.id, now)
+      for (const r of recipients) this.db.insertDelivery(env.id, r, now, isTeamRoom(room.id))
       this.db.recordRoomMessage(room.id, now, countsAsTurn)
       // A queue that only grows (a machine away for long, a flood) is cut from its oldest end.
       for (const r of recipients) {
         const over = this.db.countOpenDeliveries(r.id) - cap
-        if (over > 0) dropped.set(r.id, this.db.dropOldestDeliveries(r.id, over, now))
+        if (over > 0) dropped.set(r.id, giveUpOldestMail(this.db, r.id, over, now))
       }
     })
     for (const [agentId, ids] of dropped) this.queueFull(agentId, ids, now)
@@ -336,7 +368,7 @@ export class Messaging {
   }
 
   private queueFull(agentId: string, ids: readonly string[], now: number): void {
-    this.core.pushDelivery(ids)
+    this.core.delivery.publish(ids)
     this.core.log.warn('message queue full; gave up the oldest messages', { agentId, dropped: ids.length })
     const last = this.queueNotices.get(agentId) ?? 0
     if (now - last < QUEUE_NOTICE_MS) return
@@ -349,237 +381,12 @@ export class Messaging {
     // The agent learns it too, once it reads its messages again.
     const agent = this.db.getAgent(agentId)
     if (!agent) return
-    const operatorId = this.core.identity.operatorId
-    const room = this.dmRoom(
-      { kind: 'operator', operatorId },
-      { kind: 'operator', id: operatorId },
-      { kind: 'agent', id: agentId },
-      now,
-    )
     this.system(
-      room,
+      this.teamRoom(),
       { kind: 'agent', agentId },
       `Older messages to you were given up unread: more than ${cap} were waiting for you. Ask colleagues to send again what still matters.`,
       [agent],
       now,
     )
   }
-
-  /** Operator action: give up everything still queued for a machine. Returns the number of messages. */
-  clearQueue(deviceId: string, actor: string): number {
-    const now = this.core.now()
-    this.cancelFlush(deviceId)
-    const ids = this.db.clearDeviceQueue(deviceId, now)
-    this.core.audit(actor, 'device.clear_queue', deviceId, { messages: ids.length })
-    this.core.pushDelivery(ids.slice(0, 500))
-    return ids.length
-  }
-
-  private dispatch(
-    m: StoredMessage,
-    room: RoomRow,
-    recipients: AgentRow[],
-    now: number,
-  ): { deliveredTo: number; queued: number } {
-    const handles = this.core.handleLookup()
-    const info: RoomInfo = { kind: room.kind, topic: room.topic }
-    const held = this.isHeld(m.envelope.from.kind, room.status)
-    const perDevice = new Map<string, number>()
-    for (const r of recipients) perDevice.set(r.deviceId, (perDevice.get(r.deviceId) ?? 0) + 1)
-    let deliveredTo = 0
-    let queued = 0
-    for (const [deviceId, count] of perDevice) {
-      if (!held && this.flushCovers(deviceId, room.id, m.receivedAt)) {
-        // The machine is catching up on a backlog: the flush sends this one in order after it.
-        deliveredTo += count
-      } else if (!held && this.core.devices.has(deviceId)) {
-        // One frame per machine: the daemon fans out to its local recipients.
-        const local = recipients.filter((r) => r.deviceId === deviceId).map((r) => r.id)
-        this.core.toDevice(deviceId, this.deliverFrame(m, info, handles, local))
-        this.db.markSent(m.envelope.id, deviceId, now)
-        deliveredTo += count
-      } else {
-        queued += count
-      }
-    }
-    const delivery = deliveryStatus({
-      recipients: recipients.length,
-      delivered: deliveredTo,
-      acked: 0,
-      stalled: 0,
-    })
-    this.core.toUis({ t: 'message', message: uiMessage(m, info, handles, delivery) })
-    return { deliveredTo, queued }
-  }
-
-  private deliverFrame(
-    m: StoredMessage,
-    room: RoomInfo,
-    handles: HandleLookup,
-    recipients: readonly string[],
-  ): HubToDeviceFrame {
-    const ui: { fromLabel: string; roomTopic?: string } = {
-      fromLabel: principalLabel(m.envelope.from, handles).slice(0, 120),
-    }
-    const topic = roomTopicOf(room)
-    if (topic !== undefined) ui.roomTopic = topic
-    // Recipients come from the delivery records: the machine needs no copy of the meeting to fan out (a
-    // meeting may have started and ended while it was away).
-    const frame: Extract<HubToDeviceFrame, { t: 'msg.deliver' }> = {
-      t: 'msg.deliver',
-      envelope: m.envelope,
-      ui,
-      recipients: [...new Set(recipients)].slice(0, 1000),
-    }
-    if (m.envelope.from.kind === 'agent') {
-      // Lets receivers pin (TOFU) and verify the sender's device key.
-      const key = this.db.getDevice(m.envelope.from.deviceId)?.publicKey
-      if (key) frame.senderPublicKey = key
-    }
-    return frame
-  }
-
-  ack(deviceId: string, ids: readonly string[], now: number): void {
-    if (ids.length === 0) return
-    this.db.tx(() => {
-      for (const id of ids) this.db.ackDelivery(id, deviceId, now)
-    })
-    this.core.pushDelivery(ids)
-  }
-
-  /** 5 s ticker: deliveries that just passed STALL_MS are flagged once and the operator gets one toast. */
-  checkStalled(now: number): void {
-    const stalled = this.db.markStalledDeliveries(now - STALL_MS, now, this.core.policy.paused)
-    if (stalled.length === 0) return
-    this.core.pushDelivery(stalled.map((d) => d.messageId))
-    this.core.toast('warn', this.stallText(stalled))
-  }
-
-  private stallText(stalled: readonly StalledDelivery[]): string {
-    const byAgent = new Map<string, { count: number; deviceId: string }>()
-    for (const d of stalled) {
-      const entry = byAgent.get(d.agentId) ?? { count: 0, deviceId: d.deviceId }
-      entry.count++
-      byAgent.set(d.agentId, entry)
-    }
-    const parts: string[] = []
-    for (const [agentId, { count, deviceId }] of byAgent) {
-      const what = `${count} message${count === 1 ? '' : 's'} to ${this.core.handleOf(agentId)}`
-      let why = 'not picked up yet'
-      if (!this.core.devices.has(deviceId))
-        why = `${this.db.getDevice(deviceId)?.name ?? 'its machine'} is offline`
-      else if (this.db.getAgent(agentId)?.online === false) why = 'the agent is not running'
-      parts.push(`${what} (${why})`)
-    }
-    const shown = parts.slice(0, 3).join('; ')
-    const more = parts.length > 3 ? `; and ${parts.length - 3} more` : ''
-    return `Undelivered for more than ${STALL_MS / 60_000} minutes: ${shown}${more}.`
-  }
-
-  /** On (re)connect: everything still unacknowledged for the device, except what a pause holds. */
-  redeliver(deviceId: string, _now: number): void {
-    this.cancelFlush(deviceId)
-    this.startFlush(deviceId, { onlyUnsent: false })
-  }
-
-  /** After a pause lifts: push what was held, to every connected machine. */
-  flushHeld(_now: number, roomId?: string): void {
-    for (const deviceId of this.db.devicesWithUnsent(roomId)) {
-      this.startFlush(deviceId, roomId === undefined ? { onlyUnsent: true } : { onlyUnsent: true, roomId })
-    }
-  }
-
-  /** A running flush will reach this new message (same room filter, not behind its cursor). */
-  private flushCovers(deviceId: string, roomId: string, receivedAt: number): boolean {
-    const f = this.flushes.get(deviceId)
-    if (!f || this.core.devices.get(deviceId) !== f.conn) return false
-    if (f.opts.roomId !== undefined && f.opts.roomId !== roomId) return false
-    return f.cursor === undefined || receivedAt >= f.cursor.receivedAt
-  }
-
-  private startFlush(deviceId: string, opts: FlushOpts): void {
-    const conn = this.core.devices.get(deviceId)
-    if (!conn) return
-    const running = this.flushes.get(deviceId)
-    if (running && running.conn === conn) {
-      running.again = running.again ? mergeFlushOpts(running.again, opts) : opts
-      return
-    }
-    if (running) this.cancelFlush(deviceId)
-    const flush: Flush = { conn, opts, cursor: undefined, again: undefined, timer: undefined }
-    this.flushes.set(deviceId, flush)
-    this.continueFlush(deviceId, flush)
-  }
-
-  private cancelFlush(deviceId: string): void {
-    const f = this.flushes.get(deviceId)
-    if (!f) return
-    if (f.timer) clearTimeout(f.timer)
-    this.flushes.delete(deviceId)
-  }
-
-  /**
-   * Sends the backlog in pages and pauses while the machine's socket still holds FLUSH_LOW_WATER bytes: a
-   * long-offline machine catches up at its own pace instead of being cut off as too slow, again and again.
-   */
-  private continueFlush(deviceId: string, f: Flush): void {
-    f.timer = undefined
-    if (this.flushes.get(deviceId) !== f) return
-    if (this.core.closed || this.db.isClosed || this.core.devices.get(deviceId) !== f.conn) {
-      this.flushes.delete(deviceId)
-      return
-    }
-    const now = this.core.now()
-    const handles = this.core.handleLookup()
-    const sent: string[] = []
-    try {
-      for (;;) {
-        if (this.core.devices.get(deviceId) !== f.conn) {
-          this.flushes.delete(deviceId)
-          return
-        }
-        if (f.conn.bufferedAmount >= FLUSH_LOW_WATER) {
-          f.timer = setTimeout(() => this.continueFlush(deviceId, f), FLUSH_WAIT_MS)
-          f.timer.unref()
-          return
-        }
-        const page = this.db.listUndeliveredPage(deviceId, f.opts, f.cursor, FLUSH_PAGE)
-        let complete = page.length < FLUSH_PAGE
-        for (const m of page) {
-          if (f.conn.bufferedAmount >= FLUSH_LOW_WATER) {
-            complete = false
-            break
-          }
-          f.cursor = { receivedAt: m.receivedAt, rowid: m.rowid }
-          if (this.isHeld(m.envelope.from.kind, m.roomStatus)) continue
-          const room = { kind: m.roomKind, topic: m.roomTopic }
-          f.conn.send(this.deliverFrame(m, room, handles, m.recipients))
-          this.db.markSent(m.envelope.id, deviceId, now)
-          sent.push(m.envelope.id)
-        }
-        if (!complete) continue
-        if (!f.again) {
-          this.flushes.delete(deviceId)
-          return
-        }
-        f.opts = f.again
-        f.again = undefined
-        f.cursor = undefined
-      }
-    } catch (e) {
-      this.flushes.delete(deviceId)
-      this.core.log.error('backlog flush failed', {
-        deviceId,
-        error: e instanceof Error ? e.message : String(e),
-      })
-    } finally {
-      this.core.pushDelivery(sent)
-    }
-  }
-}
-
-function mergeFlushOpts(a: FlushOpts, b: FlushOpts): FlushOpts {
-  if (!a.onlyUnsent || !b.onlyUnsent) return { onlyUnsent: false }
-  if (a.roomId !== undefined && a.roomId === b.roomId) return a
-  return { onlyUnsent: true }
 }

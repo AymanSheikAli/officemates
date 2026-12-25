@@ -3,9 +3,10 @@ import { readJsonFile, writeJsonAtomic } from '../shared/config'
 import type { Logger } from '../shared/log'
 import type { Origin, TurnSnapshot } from './turns'
 
-// state/turns.json: which turns colleagues started or steered, per agent. A daemon restart under a running
-// session (`officemates daemon stop`, an upgrade, a crash) must not switch the gate off for a turn that is
-// still going. Entries expire after a day at most; prompt ids are unique, so stale ones never match.
+// state/turns.json: which turns colleagues started or steered, per agent, and whether the conversation holds
+// colleague text. A daemon restart under a running session (`officemates daemon stop`, an upgrade, a crash)
+// must not switch the gate off for a turn that is still going. Entries expire after 12 hours; prompt ids
+// are unique, so stale ones never match.
 
 export const TURN_STATE_TTL_MS = 12 * 60 * 60_000
 
@@ -35,6 +36,8 @@ function parseSnap(v: unknown): TurnSnapshot | undefined {
   if (!v || typeof v !== 'object') return undefined
   const r = v as Record<string, unknown>
   const snap: TurnSnapshot = { influencedSinceUser: r.influencedSinceUser === true, turns: [], subagents: [] }
+  if (r.conversation === true) snap.conversation = true
+  if (str(r.taint, 400)) snap.taint = r.taint
   const last = influenceOf(r.lastInfluence)
   if (last) snap.lastInfluence = last
   for (const t of Array.isArray(r.turns) ? r.turns.slice(0, 128) : []) {
@@ -100,7 +103,12 @@ export class TurnStore {
   }
 
   save(agentId: string, sessionId: string | undefined, snap: TurnSnapshot): void {
-    const empty = !snap.influencedSinceUser && snap.turns.length === 0 && snap.subagents.length === 0
+    const empty =
+      !snap.influencedSinceUser &&
+      !snap.conversation &&
+      !snap.taint &&
+      snap.turns.length === 0 &&
+      snap.subagents.length === 0
     if (empty && !this.agents.has(agentId)) return
     if (empty) this.agents.delete(agentId)
     else {

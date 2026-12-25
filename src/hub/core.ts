@@ -1,41 +1,47 @@
 import type { KeyObject } from 'node:crypto'
-import { signObject } from '../shared/crypto'
+import { sha256Hex, signObject } from '../shared/crypto'
 import { OfficematesError } from '../shared/errors'
+import { LIMITS } from '../shared/limits'
 import type { Logger } from '../shared/log'
-import type {
-  AgentInfo,
-  AgentUsage,
-  DeviceToHubFrame,
-  Envelope,
-  HubInfo,
-  HubToDeviceFrame,
-  HubToUiFrame,
-  MachineInfo,
-  Meeting,
-  Stats,
-  UiDeliveryFrame,
-  UiToHubFrame,
-  UnsignedEnvelope,
+import {
+  type AgentInfo,
+  type AgentUsage,
+  type DeviceToHubFrame,
+  type Envelope,
+  type HubInfo,
+  type HubToDeviceFrame,
+  type HubToUiFrame,
+  type LocalPolicy,
+  type MachineInfo,
+  type Meeting,
+  RECIPIENTS_MAX,
+  type Stats,
+  type Target,
+  type UiToHubFrame,
+  type UnsignedEnvelope,
 } from '../shared/protocol'
 import { AnonymousAudit } from './anon-audit'
 import { Approvals } from './approvals'
 import { Artifacts } from './artifacts'
 import { AuditChain } from './audit-chain'
 import type { AgentRow, DeviceRow, HubDb, RoomRow } from './db'
+import { Delivery } from './delivery'
 import { Directory } from './directory'
+import { History } from './history'
+import { Links } from './links'
 import { Meetings } from './meetings'
-import { Messaging } from './messaging'
+import { Messaging, type SayOptions } from './messaging'
 import { OperatorAuth } from './operator-auth'
 import { PolicyService } from './policy'
 import {
   agentHandle,
   agentInfo,
-  deliveryStatus,
   type HandleLookup,
   machineInfo,
   meetingView,
+  settledApproval,
   uiAgentInfo,
-  uiMessage,
+  uiMachineInfo,
 } from './views'
 
 /** WebSocket close codes the hub uses. Devices treat 4401/4403 as final; everything else reconnects. */
@@ -47,12 +53,16 @@ export const CLOSE = {
   replaced: 4409,
   pendingExpired: 4425,
   shutdown: 1001,
+  /** Too many connections still in the handshake; try again shortly. */
+  busy: 1013,
 } as const
 
 export interface DeviceConnInfo {
   version: string
   hostname: string
   platform: string
+  /** The machine's own safety settings, as its auth frame reported them (display only). */
+  localPolicy?: LocalPolicy
 }
 
 /** An authenticated (or pending) device socket, as the core sees it. */
@@ -74,9 +84,7 @@ export interface PendingConn extends DeviceConn {
 
 export interface UiConn {
   readonly sessionHash: string
-  /** Opened with `?delivery=1`: also gets UiDeliveryFrame updates. */
-  readonly deliveryUpdates: boolean
-  send(frame: HubToUiFrame | UiDeliveryFrame): void
+  send(frame: HubToUiFrame): void
   close(code: number, reason: string): void
 }
 
@@ -96,7 +104,6 @@ export interface HubCoreOptions {
   demo: boolean
 }
 
-const SNAPSHOT_MESSAGES = 200
 const SNAPSHOT_ARTIFACTS = 200
 const SNAPSHOT_APPROVALS = 50
 const SNAPSHOT_ENDED_MEETINGS = 20
@@ -125,12 +132,31 @@ export const DEFAULT_HUB_LIMITS = {
   approvalsPerDevicePerMinute: 60,
   /** Unacknowledged messages kept for one agent; older ones are given up when more arrive. */
   queuedPerAgent: 1000,
-  /** Newest versions kept per artifact name. */
+  /** Newest versions kept per artifact name and uploading machine (versions messages refer to stay). */
   artifactVersionsKept: 10,
   /** Messages (and their delivery records), settled approvals and idle rooms older than this are deleted. */
-  messageRetentionMs: 30 * 24 * 60 * 60_000,
+  messageRetentionMs: LIMITS.MESSAGE_KEEP_MS,
+  /**
+   * Device sockets still in the challenge, hub-wide, from addresses without a recent approved machine.
+   * When all are taken the oldest gives way to the new one.
+   */
+  preAuthSlots: 256,
+  /** More of them for addresses an approved machine connected from lately; strangers never get these. */
+  preAuthKnownSlots: 64,
+  /** Device sockets in the challenge per client address (an IPv6 /64 counts as one). Loopback is exempt. */
+  preAuthPerAddress: 8,
+  /** Device socket attempts per client address and minute. Loopback is exempt. */
+  deviceUpgradesPerAddressPerMinute: 120,
+  /**
+   * Device socket attempts per second from addresses without a recent approved machine, hub-wide (burst,
+   * then rate): bounds the handshake work strangers cause, however many addresses they use.
+   */
+  deviceUpgradesHubBurst: 200,
+  deviceUpgradesHubPerSecond: 50,
 }
 export type HubLimits = { -readonly [K in keyof typeof DEFAULT_HUB_LIMITS]: number }
+
+const targetId = (to: Target): string => (to.kind === 'agent' ? to.agentId : to.roomId)
 
 export function startOfLocalDay(now: number): number {
   const d = new Date(now)
@@ -162,8 +188,11 @@ export class HubCore {
    * is closed with a reconnectable code (the device link runs no liveness timer before `welcome`).
    */
   pendingHoldMs = 60_000
-  /** A device socket must answer the challenge this fast; the real client needs milliseconds. */
-  authTimeoutMs = 5_000
+  /**
+   * A device socket must answer the challenge this fast. The real client needs one round trip; a short
+   * hold keeps anonymous sockets from sitting on handshake slots.
+   */
+  authTimeoutMs = 2_000
   readonly limits: HubLimits = { ...DEFAULT_HUB_LIMITS }
 
   readonly devices = new Map<string, DeviceConn>()
@@ -174,14 +203,18 @@ export class HubCore {
   readonly policy: PolicyService
   readonly directory: Directory
   readonly messaging: Messaging
+  readonly delivery: Delivery
+  readonly history: History
   readonly meetings: Meetings
   readonly artifacts: Artifacts
   readonly approvals: Approvals
+  readonly links: Links
   readonly auth: OperatorAuth
   readonly auditChain: AuditChain
   readonly anonAudit: AnonymousAudit
 
   private lastStats = ''
+  private readonly housekeepers: ((now: number) => void)[] = []
 
   constructor(opts: HubCoreOptions) {
     this.db = opts.db
@@ -192,9 +225,12 @@ export class HubCore {
     this.policy = new PolicyService(this)
     this.directory = new Directory(this)
     this.messaging = new Messaging(this)
+    this.delivery = new Delivery(this)
+    this.history = new History(this)
     this.meetings = new Meetings(this)
     this.artifacts = new Artifacts(this)
     this.approvals = new Approvals(this)
+    this.links = new Links(this)
     this.auth = new OperatorAuth(this)
     this.auditChain = new AuditChain(this.db, this.log, () => this.closed)
     this.anonAudit = new AnonymousAudit((actor, action, target, detail) =>
@@ -224,6 +260,8 @@ export class HubCore {
   }
 
   audit(actor: string, action: string, target: string | null, detail: Record<string, unknown> = {}): void {
+    // Operator rows name the session and address behind them, so two browsers can be told apart.
+    if (actor === 'operator') detail = { ...this.auth.auditContext(), ...detail }
     try {
       this.db.appendAudit({ ts: this.now(), actor, action, target, detail })
     } catch (e) {
@@ -273,8 +311,9 @@ export class HubCore {
     return this.handleLookup()(agentId) ?? agentId
   }
 
+  /** What operators see of a machine. */
   machineView(d: DeviceRow): MachineInfo {
-    return machineInfo(d, this.devices.has(d.id), this.now())
+    return uiMachineInfo(d, this.devices.has(d.id), this.now())
   }
 
   agentView(a: AgentRow, machineName?: string): AgentInfo {
@@ -306,7 +345,7 @@ export class HubCore {
     return this.db
       .listDevices()
       .filter((d) => d.status !== 'pending')
-      .map((d) => this.machineView(d))
+      .map((d) => machineInfo(d, this.devices.has(d.id), this.now()))
   }
 
   broadcastMachine(deviceId: string): void {
@@ -323,20 +362,6 @@ export class HubCore {
     return info
   }
 
-  /** Sends current delivery states to the operator sockets that asked for live updates. */
-  pushDelivery(messageIds: readonly string[]): void {
-    if (messageIds.length === 0) return
-    const watchers = [...this.uis].filter((u) => u.deliveryUpdates)
-    if (watchers.length === 0) return
-    const counts = this.db.deliveryCounts([...new Set(messageIds)])
-    for (const [id, c] of counts) {
-      const delivery = deliveryStatus(c)
-      if (!delivery) continue
-      const frame: UiDeliveryFrame = { t: 'message.delivery', id, delivery }
-      for (const ui of watchers) ui.send(frame)
-    }
-  }
-
   broadcastMeeting(room: RoomRow): Meeting {
     const meeting = this.meetingView(room)
     this.toDevices({ t: 'meeting.update', meeting })
@@ -348,18 +373,18 @@ export class HubCore {
    * The welcome, then whatever part of the office did not fit in it as agent.update and meeting.update
    * frames. The office has no size limit (machines x agents x meetings), a frame does.
    */
-  welcomeFrames(deviceId: string): HubToDeviceFrame[] {
+  welcomeFrames(conn: DeviceConn): HubToDeviceFrame[] {
     const machines = new Map(this.db.listDevices().map((d) => [d.id, d.name]))
     const agents = this.db.listAgents().map((a) => this.agentView(a, machines.get(a.deviceId)))
     const meetings = this.db.listOpenMeetings().map((r) => this.meetingView(r))
     const welcome: Extract<HubToDeviceFrame, { t: 'welcome' }> = {
       t: 'welcome',
-      deviceId,
+      deviceId: conn.deviceId,
       hub: this.hubInfo(),
       peers: this.peers(),
       agents: [],
       meetings: [],
-      policy: this.policy.get(),
+      policy: this.policy.forMachine(conn.info.version),
     }
     const rest: HubToDeviceFrame[] = []
     let budget = WELCOME_BUDGET
@@ -385,22 +410,14 @@ export class HubCore {
   snapshot(): HubToUiFrame {
     const devices = this.db.listDevices()
     const machines = new Map(devices.map((d) => [d.id, d.name]))
-    const handles = this.handleLookup()
-    const rooms = new Map<string, RoomRow | undefined>()
-    const roomOf = (id: string | null) => {
-      if (id === null) return undefined
-      if (!rooms.has(id)) rooms.set(id, this.db.getRoom(id))
-      return rooms.get(id)
-    }
     const approvals = new Map(this.db.listPendingApprovals().map((a) => [a.approvalId, a]))
-    for (const a of this.db.listRecentApprovals(SNAPSHOT_APPROVALS)) approvals.set(a.approvalId, a)
+    for (const a of this.db.listRecentApprovals(SNAPSHOT_APPROVALS))
+      approvals.set(a.approvalId, settledApproval(a))
     const meetings = [
       ...this.db.listOpenMeetings(),
       ...this.db.listRecentEndedMeetings(SNAPSHOT_ENDED_MEETINGS),
     ].map((r) => this.meetingView(r))
     const usage = this.usageToday()
-    const recent = this.db.listRecentMessages(SNAPSHOT_MESSAGES)
-    const deliveries = this.db.deliveryCounts(recent.map((m) => m.envelope.id))
     return {
       t: 'snapshot',
       hub: this.hubInfo(),
@@ -410,10 +427,9 @@ export class HubCore {
         .map((a) => this.uiAgentView(this.agentView(a, machines.get(a.deviceId)), usage)),
       meetings,
       approvals: [...approvals.values()].sort((a, b) => a.createdAt - b.createdAt),
-      messages: recent.map((m) =>
-        uiMessage(m, roomOf(m.roomId), handles, deliveryStatus(deliveries.get(m.envelope.id))),
-      ),
+      messages: this.history.recent(),
       artifacts: this.db.listArtifacts(SNAPSHOT_ARTIFACTS),
+      links: this.links.list(),
       policy: this.policy.get(),
       stats: this.stats(this.now()),
       demo: this.demo,
@@ -462,7 +478,7 @@ export class HubCore {
       case 'msg.send':
         return this.messaging.agentSend(deviceId, frame.envelope, now)
       case 'msg.ack':
-        this.messaging.ack(deviceId, frame.ids, now)
+        this.delivery.ack(deviceId, frame.ids, now)
         return undefined
       case 'meeting.start':
         return {
@@ -483,37 +499,66 @@ export class HubCore {
       case 'approval.cancel':
         this.approvals.cancel(deviceId, frame.approvalId, now)
         return undefined
+      case 'approval.waiting':
+        this.approvals.reconcile(deviceId, frame.ids, now)
+        return undefined
     }
   }
 
-  /** Throws OfficematesError; the UI socket turns it into an error toast for that operator. */
-  handleUiFrame(frame: UiToHubFrame): void {
+  /**
+   * Returns the id of what the frame created, if anything. Throws OfficematesError, which the UI socket
+   * passes on to that operator.
+   */
+  handleUiFrame(frame: UiToHubFrame): string | undefined {
     const now = this.now()
     switch (frame.t) {
       case 'ping':
-        return
+        return undefined
       case 'operator.say':
-        this.messaging.operatorSay(frame.to, frame.text, now)
-        return
+        return this.operatorSay(frame, now)
+      case 'meeting.start':
+        return this.meetings.startByOperator(frame.topic, frame.agenda, frame.invite, now).meetingId
+      case 'agent.rename':
+        this.directory.renameAgent(frame.agentId, frame.name)
+        return undefined
+      case 'agent.forget':
+        this.directory.forgetOffline(frame.agentId, now)
+        return undefined
       case 'approval.decide':
         this.approvals.decide(frame.approvalId, frame.decision, now)
-        return
+        return undefined
       case 'meeting.end':
         this.meetings.endByOperator(frame.meetingId, now)
-        return
+        return undefined
       case 'meeting.resume':
         this.meetings.resume(frame.meetingId, now)
-        return
+        return undefined
       case 'control':
         this.policy.setPaused(frame.action === 'pause', now)
-        return
+        return undefined
       case 'policy.set':
         this.policy.patch(frame.patch)
-        return
+        return undefined
       case 'agent.level':
         this.policy.setAgentLevel(frame.agentId, frame.level)
-        return
+        return undefined
     }
+  }
+
+  private operatorSay(frame: Extract<UiToHubFrame, { t: 'operator.say' }>, now: number): string {
+    const opts: SayOptions = {}
+    if (frame.recipients) opts.recipients = frame.recipients
+    if (frame.replyTo !== undefined) opts.replyTo = frame.replyTo
+    const { envelope } = this.messaging.operatorSay(frame.to, frame.text, now, opts)
+    const recipients = this.db.operatorRecipients([envelope.id], RECIPIENTS_MAX).get(envelope.id) ?? []
+    this.audit('operator', 'operator.say', targetId(frame.to), {
+      to: frame.to.kind,
+      messageId: envelope.id,
+      textSha256: sha256Hex(envelope.text),
+      recipients: recipients.map((r) => r.agentId),
+      ...(envelope.replyTo !== undefined ? { replyTo: envelope.replyTo } : {}),
+    })
+    return envelope.id
   }
 
   // ---------- timers ----------
@@ -524,7 +569,8 @@ export class HubCore {
     const steps: [string, () => void][] = [
       ['meetings', () => this.meetings.checkTimers(now)],
       ['approvals', () => this.approvals.expire(now)],
-      ['deliveries', () => this.messaging.checkStalled(now)],
+      ['deliveries', () => this.delivery.checkStalled(now)],
+      ['links', () => this.links.tick()],
       ['heartbeats', () => this.checkHeartbeats(now)],
       ['sessions', () => this.checkSessions(now)],
       ['stats', () => this.pushStats(now)],
@@ -568,6 +614,11 @@ export class HubCore {
 
   private housekeepingAt = 0
 
+  /** Runs `fn` with every housekeeping pass (parts that live outside the core, such as the device sockets). */
+  addHousekeeper(fn: (now: number) => void): void {
+    this.housekeepers.push(fn)
+  }
+
   /** Every 10 minutes (or now, when forced): expiry, retention, limiter memory, audit summaries. */
   housekeeping(now: number, force = false): void {
     if (!force && now - this.housekeepingAt < 10 * 60_000) return
@@ -580,6 +631,13 @@ export class HubCore {
     this.approvals.prune(now)
     this.auth.prune(now)
     this.anonAudit.flush(now)
+    for (const fn of this.housekeepers) {
+      try {
+        fn(now)
+      } catch (e) {
+        this.log.error('housekeeping step failed', { error: e instanceof Error ? e.message : String(e) })
+      }
+    }
     this.auditChain.catchUp()
     this.auditChain.checkpoint(this.identity.id, this.identity.privateKey)
   }

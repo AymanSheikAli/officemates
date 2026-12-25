@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { deviceIdFor, fingerprint, handshakePayload, isPublicKey, verifyBytes } from '../shared/crypto'
 import { OfficematesError } from '../shared/errors'
-import { NAME_PATTERN, sanitizeName } from '../shared/ids'
+import { isReservedName, sanitizeName } from '../shared/ids'
 import { LIMITS } from '../shared/limits'
 import {
   type AgentInfo,
@@ -9,16 +9,25 @@ import {
   type AgentUpsert,
   type DeviceToHubFrame,
   type HubInfo,
+  LINK_PLATFORM,
   lineText,
   type MachineInfo,
   PublicKeySchema,
   type UsageDelta,
 } from '../shared/protocol'
 import { type IssuedInvite, issueInvite } from './admin'
-import { CLOSE, type DeviceConn, type HubCore, localDayKey, type PendingConn } from './core'
+import {
+  CLOSE,
+  type DeviceConn,
+  type DeviceConnInfo,
+  type HubCore,
+  localDayKey,
+  type PendingConn,
+} from './core'
 import type { AgentRow, DeviceRow, DeviceStatus } from './db'
 import { addressKey } from './http'
 import { checkInvite, type InviteOptions, inviteLookupHash } from './invites'
+import { freeSeat, reservedNameText, uniqueName } from './names'
 import { type RateWindow, SlidingWindowLimiter } from './ratelimit'
 
 /** Failed pairing / login attempts allowed per client address. */
@@ -47,25 +56,16 @@ export interface PairResult {
   name: string
 }
 
+const LINK_PLATFORM_TAKEN = `platform '${LINK_PLATFORM}' is the hub's own machine`
+
 type AuthFrame = Extract<DeviceToHubFrame, { t: 'auth' }>
 
 export type AuthOutcome =
   | { kind: 'approved' | 'pending'; device: DeviceRow }
   | { kind: 'reject'; code: 'unauthorized' | 'revoked'; message: string; closeCode: number }
 
-const NAME_MAX = LIMITS.NAME_MAX
-
-/** Appends -2, -3, ... (trimming the base so the result stays a valid name). */
-export function uniqueName(desired: string, taken: (name: string) => boolean): string {
-  if (!taken(desired)) return desired
-  for (let i = 2; i < 10_000; i++) {
-    const suffix = `-${i}`
-    const base = desired.slice(0, NAME_MAX - suffix.length).replace(/[-._]+$/, '')
-    const candidate = `${base || 'x'}${suffix}`
-    if (NAME_PATTERN.test(candidate) && !taken(candidate)) return candidate
-  }
-  throw new OfficematesError('conflict', 'could not find a free name')
-}
+/** Names remembered from renames the agent's machine has not confirmed yet. */
+const FORMER_NAMES_MAX = 10
 
 export class Directory {
   private readonly pairFailures = new SlidingWindowLimiter(FAILURE_WINDOWS)
@@ -89,6 +89,7 @@ export class Directory {
   /** POST /api/pair. Every failure counts against the caller's address. */
   pair(body: PairRequestBody, ip: string): PairResult {
     const now = this.core.now()
+    if (body.platform === LINK_PLATFORM) throw new OfficematesError('bad_request', LINK_PLATFORM_TAKEN)
     const address = addressKey(ip)
     const wait = this.pairFailures.retryAfter(address, now)
     if (wait > 0) {
@@ -106,13 +107,13 @@ export class Directory {
       return new OfficematesError(code, message)
     }
     const codeHash = inviteLookupHash(body.code)
-    if (!codeHash) throw fail('unauthorized', 'invalid invite code', 'malformed')
+    if (!codeHash) throw fail('unauthorized', 'this code is not valid', 'malformed')
     if (!isPublicKey(body.publicKey)) throw fail('bad_request', 'invalid public key', 'bad-key')
     const check = checkInvite(this.db.getInvite(codeHash), now)
     if (!check.ok) {
-      if (check.reason === 'unknown') throw fail('unauthorized', 'invalid invite code', 'unknown')
-      if (check.reason === 'used') throw fail('expired', 'this invite code was already used', 'used')
-      throw fail('expired', 'this invite code has expired; ask for a new one', 'expired')
+      if (check.reason === 'unknown') throw fail('unauthorized', 'this code is not valid', 'unknown')
+      if (check.reason === 'used') throw fail('expired', 'this code was already used', 'used')
+      throw fail('expired', 'this code has expired', 'expired')
     }
     const deviceId = deviceIdFor(body.publicKey)
     if (this.db.getDeviceByPublicKey(body.publicKey) || this.db.getDevice(deviceId)) {
@@ -124,7 +125,11 @@ export class Directory {
     }
     const invite = this.db.getInvite(codeHash)
     const status: 'approved' | 'pending' = invite?.autoApprove ? 'approved' : 'pending'
-    const name = uniqueName(sanitizeName(body.name, 'machine'), (n) => this.db.deviceNameTaken(n, null))
+    // Reserved names (hub, operator, ...) count as taken: the machine gets a suffixed name instead.
+    const name = uniqueName(
+      sanitizeName(body.name, 'machine'),
+      (n) => isReservedName(n) || this.db.deviceNameTaken(n, null),
+    )
     const ok = this.db.tx(() => {
       if (!this.db.useInvite(codeHash, now, deviceId)) return false
       this.db.insertDevice({
@@ -143,11 +148,11 @@ export class Directory {
       })
       return true
     })
-    if (!ok) throw fail('expired', 'this invite code was already used', 'used')
+    if (!ok) throw fail('expired', 'this code was already used', 'used')
     this.core.audit('anonymous', 'pair.ok', deviceId, { ip, name, status })
     this.core.log.info('device paired', { deviceId, name, status })
     this.core.broadcastMachine(deviceId)
-    if (status === 'pending') this.core.toast('info', `New machine '${name}' is waiting for approval.`)
+    if (status === 'pending') this.core.toast('info', `'${name}' wants to join the office.`)
     return { deviceId, status, hub: this.core.hubInfo(), name }
   }
 
@@ -167,11 +172,11 @@ export class Directory {
   // ---------- operator actions ----------
 
   approve(deviceId: string, actor: string): MachineInfo {
-    const device = this.requireDevice(deviceId)
+    const device = this.requireRealMachine(deviceId)
     if (device.status === 'revoked') {
       throw new OfficematesError(
         'conflict',
-        'a revoked machine cannot be approved; pair it again with a new key',
+        'a computer that was removed cannot be let in; it has to join again with a new key',
       )
     }
     if (device.status === 'pending') {
@@ -185,21 +190,22 @@ export class Directory {
 
   revoke(deviceId: string, actor: string): MachineInfo {
     const now = this.core.now()
-    const device = this.requireDevice(deviceId)
+    const device = this.requireRealMachine(deviceId)
     if (device.status !== 'revoked') {
       this.db.revokeDevice(deviceId, now)
       this.core.audit(actor, 'device.revoke', deviceId, { name: device.name })
       const conn = this.core.devices.get(deviceId)
       if (conn) {
-        conn.send({ t: 'error', code: 'revoked', message: 'this machine was revoked by the operator' })
+        conn.send({ t: 'error', code: 'revoked', message: 'this computer was removed from the office' })
         conn.close(CLOSE.revoked, 'revoked')
       }
       for (const pending of [...(this.core.pendingConns.get(deviceId) ?? [])]) {
-        pending.send({ t: 'error', code: 'revoked', message: 'this machine was revoked by the operator' })
+        pending.send({ t: 'error', code: 'revoked', message: 'this computer was removed from the office' })
         pending.close(CLOSE.revoked, 'revoked')
       }
       for (const a of this.db.setDeviceAgentsOffline(deviceId, now)) this.core.broadcastAgent(a)
       this.core.approvals.cancelForDevice(deviceId, now)
+      this.core.delivery.giveUpQueue(deviceId, now)
       this.core.broadcastMachine(deviceId)
       this.core.log.info('device revoked', { deviceId })
     }
@@ -207,9 +213,12 @@ export class Directory {
   }
 
   rename(deviceId: string, rawName: string, actor: string): MachineInfo {
-    const device = this.requireDevice(deviceId)
+    const device = this.requireRealMachine(deviceId)
     const name = sanitizeName(rawName, '')
-    if (!name) throw new OfficematesError('bad_request', 'invalid machine name')
+    if (!name) throw new OfficematesError('bad_request', 'invalid computer name')
+    if (isReservedName(name)) {
+      throw new OfficematesError('bad_request', reservedNameText(name))
+    }
     if (name !== device.name) {
       if (this.db.deviceNameTaken(name, deviceId))
         throw new OfficematesError('conflict', `'${name}' is already used`)
@@ -224,8 +233,20 @@ export class Directory {
 
   private requireDevice(deviceId: string): DeviceRow {
     const d = this.db.getDevice(deviceId)
-    if (!d) throw new OfficematesError('not_found', 'unknown machine')
+    if (!d) throw new OfficematesError('not_found', 'unknown computer')
     return d
+  }
+
+  /** The machine an operator action is for. The hub's own one, which carries the MCP connections, is off limits. */
+  requireRealMachine(deviceId: string): DeviceRow {
+    const device = this.requireDevice(deviceId)
+    if (this.core.links.isLinkMachine(deviceId)) {
+      throw new OfficematesError(
+        'conflict',
+        `The hub runs '${device.name}' itself, for MCP connections. Remove a connection instead.`,
+      )
+    }
+    return device
   }
 
   // ---------- device connections ----------
@@ -237,10 +258,15 @@ export class Directory {
       this.auditAuthFailure(ip, frame.deviceId, reason)
       return { kind: 'reject', code: 'unauthorized', message, closeCode: CLOSE.unauthorized }
     }
+    // The hub's own machine never connects from outside, and no other machine may look like it.
+    if (frame.platform === LINK_PLATFORM || this.core.links.isLinkMachine(frame.deviceId)) {
+      return reject('link-machine', LINK_PLATFORM_TAKEN)
+    }
     const device = this.db.getDevice(frame.deviceId)
-    if (!device) return reject('unknown-device', 'unknown device; pair it again with an invite code')
+    if (!device)
+      return reject('unknown-device', 'the office does not know this computer; join again with a new code')
     if (Math.abs(now - frame.ts) > LIMITS.CLOCK_SKEW_MS) {
-      return reject('clock-skew', 'clock skew with the hub is too large; fix the system clock')
+      return reject('clock-skew', 'the clock of this computer is too far off; set it right')
     }
     if (
       !verifyBytes(device.publicKey, handshakePayload.auth(this.core.identity.id, nonce, frame.ts), frame.sig)
@@ -252,7 +278,7 @@ export class Directory {
       return {
         kind: 'reject',
         code: 'revoked',
-        message: 'this machine was revoked',
+        message: 'this computer was removed from the office',
         closeCode: CLOSE.revoked,
       }
     }
@@ -287,11 +313,26 @@ export class Directory {
     this.core.devices.set(id, conn)
     if (previous && previous !== conn) previous.close(CLOSE.replaced, 'replaced by a newer connection')
     this.db.touchDevice(id, now, conn.info)
-    for (const frame of this.core.welcomeFrames(id)) conn.send(frame)
-    this.core.messaging.redeliver(id, now)
+    this.recordLocalPolicy(id, conn.info)
+    for (const frame of this.core.welcomeFrames(conn)) conn.send(frame)
+    this.core.delivery.redeliver(id)
     this.core.approvals.resendDecisions(id, now)
     this.core.broadcastMachine(id)
     this.core.log.info('device connected', { deviceId: id })
+  }
+
+  /**
+   * Keeps what the machine says it enforces on itself (shown in the office; the hub never acts on it).
+   * A change is written to the audit log, so a machine that loosened its own settings shows up there.
+   */
+  private recordLocalPolicy(deviceId: string, info: DeviceConnInfo): void {
+    const device = this.db.getDevice(deviceId)
+    if (!this.db.setDeviceLocalPolicy(deviceId, info.localPolicy)) return
+    this.core.audit('device', 'device.local_policy', deviceId, {
+      name: device?.name ?? null,
+      before: device?.localPolicy ?? null,
+      after: info.localPolicy ?? null,
+    })
   }
 
   deviceDisconnected(conn: DeviceConn): void {
@@ -312,29 +353,54 @@ export class Directory {
     const agent = this.db.getAgent(agentId)
     if (!agent) throw new OfficematesError('not_found', `unknown agent ${agentId} (register it first)`)
     if (agent.deviceId !== deviceId)
-      throw new OfficematesError('forbidden', 'agent belongs to another machine')
+      throw new OfficematesError('forbidden', 'agent belongs to another computer')
     return agent
   }
 
   /** A known agent on a machine that is not revoked. */
   liveAgent(agentId: string): AgentRow {
-    const agent = this.db.getAgent(agentId)
-    const device = agent ? this.db.getDevice(agent.deviceId) : undefined
-    if (!agent || !device || device.status === 'revoked') {
-      throw new OfficematesError('not_found', `unknown agent ${agentId}`)
-    }
+    const agent = this.findLiveAgent(agentId)
+    if (!agent) throw new OfficematesError('not_found', `unknown agent ${agentId}`)
     return agent
+  }
+
+  private findLiveAgent(agentId: string): AgentRow | undefined {
+    const agent = this.db.getAgent(agentId)
+    if (!agent || this.db.getDevice(agent.deviceId)?.status === 'revoked') return undefined
+    return agent
+  }
+
+  /** The agents behind these ids (each once), and the ids that lead to none. */
+  liveAgents(agentIds: readonly string[]): { found: AgentRow[]; missing: string[] } {
+    const found: AgentRow[] = []
+    const missing: string[] = []
+    for (const id of new Set(agentIds)) {
+      const agent = this.findLiveAgent(id)
+      if (agent) found.push(agent)
+      else missing.push(id)
+    }
+    return { found, missing }
   }
 
   upsertAgent(deviceId: string, u: AgentUpsert, now: number): AgentInfo {
     const existing = this.db.getAgent(u.agentId)
     if (existing && existing.deviceId !== deviceId) {
-      throw new OfficematesError('forbidden', 'agent id belongs to another machine')
+      throw new OfficematesError('forbidden', 'agent id belongs to another computer')
     }
-    if (!existing) this.makeRoomForAgent(deviceId)
-    // Names are unique per machine. A clash (another session, or an old id for the same folder) gets a
-    // suffix instead of an error so registration never fails; the reply carries the final name.
-    const name = uniqueName(u.name, (n) => this.db.agentNameTaken(deviceId, n, u.agentId))
+    if (!existing) {
+      // A forgotten agent's id stays tied to its machine: another machine taking it over would receive
+      // the messages colleagues still address to it.
+      const tombstone = this.db.getAgentTombstone(u.agentId)
+      if (tombstone && tombstone.deviceId !== deviceId) {
+        throw new OfficematesError('forbidden', 'agent id belongs to another computer')
+      }
+      this.makeRoomForAgent(deviceId, now)
+    }
+    // The operator renamed it while its machine was away, and the machine still uses an older name: the
+    // operator's stays, and the reply tells the machine.
+    const replaced = existing ? this.db.agentRenamedFrom(u.agentId) : []
+    const outdated = existing !== undefined && replaced.includes(u.name)
+    const name = outdated ? existing.name : this.freeAgentName(deviceId, u)
     const row: AgentRow = {
       id: u.agentId,
       deviceId,
@@ -346,7 +412,7 @@ export class Directory {
       project: u.project ?? null,
       model: u.model ?? null,
       tools: u.capabilities.tools,
-      seat: existing?.seat ?? this.freeSeat(deviceId),
+      seat: existing?.seat ?? freeSeat(this.db.usedSeats(deviceId)),
       level: existing?.level ?? null,
       createdAt: existing?.createdAt ?? now,
       lastSeenAt: now,
@@ -355,7 +421,53 @@ export class Directory {
         existing && existing.status.state !== 'offline' ? existing.status : { state: 'idle', since: now },
     }
     this.db.upsertAgent(row)
+    if (replaced.length > 0 && !outdated) this.db.renameAgent(row.id, name, [])
     return this.core.broadcastAgent(row)
+  }
+
+  /**
+   * Names are unique per machine. A clash (another session, or an old id for the same folder) gets a suffix
+   * instead of an error so registration never fails; the reply carries the final name. Reserved names
+   * (operator, hub, ...) count as taken.
+   */
+  private freeAgentName(deviceId: string, u: AgentUpsert): string {
+    return uniqueName(u.name, (n) => isReservedName(n) || this.db.agentNameTaken(deviceId, n, u.agentId))
+  }
+
+  /** Operator action. The agent's machine takes the name from the update and keeps it. */
+  renameAgent(agentId: string, name: string): AgentInfo {
+    const agent = this.liveAgent(agentId)
+    if (name === agent.name) return this.core.agentView(agent)
+    if (isReservedName(name)) throw new OfficematesError('bad_request', reservedNameText(name))
+    if (this.db.agentNameTaken(agent.deviceId, name, agentId)) {
+      const machine = this.db.getDevice(agent.deviceId)?.name ?? 'this computer'
+      throw new OfficematesError(
+        'conflict',
+        `Another agent on ${machine} is already called '${name}'. Pick another name.`,
+      )
+    }
+    const former = [...this.db.agentRenamedFrom(agentId), agent.name].filter((n) => n !== name)
+    this.db.renameAgent(agentId, name, former.slice(-FORMER_NAMES_MAX))
+    this.core.audit('operator', 'agent.rename', agentId, { from: agent.name, to: name })
+    const info = this.core.broadcastAgent({ ...agent, name })
+    // A link goes by its agent's name.
+    if (this.core.links.isLinkMachine(agent.deviceId)) this.core.links.broadcast()
+    return info
+  }
+
+  /** Operator action: takes an offline agent off the list, until a session of it starts again. */
+  forgetOffline(agentId: string, now: number): void {
+    const agent = this.db.getAgent(agentId)
+    if (!agent) throw new OfficematesError('not_found', 'This agent is not in the office any more.')
+    const handle = this.core.handleOf(agentId)
+    if (this.core.links.isLinkMachine(agent.deviceId)) {
+      throw new OfficematesError('conflict', `${handle} is an MCP connection. Remove the connection instead.`)
+    }
+    if (agent.online) {
+      throw new OfficematesError('conflict', `${handle} is online. End its session first, then remove it.`)
+    }
+    this.forgetAgent(agent, now)
+    this.core.audit('operator', 'agent.forget', agentId, { handle })
   }
 
   /**
@@ -363,27 +475,42 @@ export class Directory {
    * limit, the machine's least recently seen offline agent is forgotten (its desk freed); with every agent
    * online, a new one is refused.
    */
-  private makeRoomForAgent(deviceId: string): void {
+  private makeRoomForAgent(deviceId: string, now: number): void {
     const max = this.core.limits.agentsPerDevice
     for (let n = this.db.countAgentsByDevice(deviceId); n >= max; n--) {
       const oldest = this.db.oldestOfflineAgent(deviceId)
       if (!oldest) {
         throw new OfficematesError(
           'conflict',
-          `this machine already has ${max} agents online; stop one before starting another`,
+          `this computer already has ${max} agents online; stop one before starting another`,
         )
       }
-      this.db.deleteAgent(oldest.id)
-      this.core.log.info('forgot an old offline agent to make room', { deviceId, agentId: oldest.id })
+      this.core.log.info('forgetting an old offline agent to make room', { deviceId, agentId: oldest.id })
+      this.forgetAgent(oldest, now)
     }
   }
 
-  /** Smallest seat index not taken by any agent of this machine (desks stay reserved). */
-  private freeSeat(deviceId: string): number {
-    const used = new Set(this.db.usedSeats(deviceId))
-    let seat = 0
-    while (used.has(seat)) seat++
-    return seat
+  /** Forgets an offline agent: a tombstone keeps its id, and it leaves the meetings it was still in. */
+  private forgetAgent(agent: AgentRow, now: number): void {
+    const handle = this.core.handleOf(agent.id)
+    const unread = this.db.forgetAgent(agent.id, now)
+    this.agentForgotten(agent.id, handle, now)
+    this.core.delivery.publish(unread)
+  }
+
+  /** Tells everybody about an agent the database has already forgotten, and ends meetings it leaves empty. */
+  agentForgotten(agentId: string, handle: string, now: number): void {
+    this.core.toUis({ t: 'agent.removed', agentId })
+    for (const room of this.db.listOpenMeetings()) {
+      if (!this.db.wasMember(room.id, 'agent', agentId)) continue
+      if (this.db.activeMemberAgents(room.id).length === 0) {
+        this.core.meetings.end(room, 'ended', now, {
+          notice: `Meeting '${room.topic}' ended: ${handle} was removed from the office and nobody else is in it.`,
+        })
+      } else {
+        this.core.broadcastMeeting(room)
+      }
+    }
   }
 
   /** The session went away. The desk stays reserved and messages keep queueing for it. */

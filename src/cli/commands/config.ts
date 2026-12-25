@@ -1,23 +1,34 @@
 import { existsSync } from 'node:fs'
+import { listResidentStates } from '../../resident/state'
 import { loadMachineConfig, type MachineConfig, saveMachineConfig } from '../../shared/config'
 import { homePaths, officematesHome } from '../../shared/paths'
 import { parseCommandArgs } from '../args'
-import { probeDaemon } from '../daemon-control'
+import { applyToDaemon, type LocalPolicyKey, looseningWarning, loosens } from '../local-policy'
 import { CliError, out, style, tildify, UsageError } from '../ui'
 
-const HELP = `Usage: officemates config get [key]
+const HELP = `Usage: officemates config get [key] [--json]
        officemates config set <key> <value>
 
-Machine settings (in ~/.officemates/config.json):
-  policy.maxLevel   observe | collaborate | trusted   the most any agent here may be trusted by the
-                                                      hub (default collaborate; the hub can only lower it)
-  shareActivity     full | kind-only | off            how much tool detail the office sees (default full)
-  autoJoin          all | marked                      which sessions join: all, or only projects with a
-                                                      .officemates.json file (default all)
+Settings of this computer (in ~/.officemates/config.json). The policy.* settings protect it: the office
+cannot loosen them, and each defaults to the strict value. \`officemates allow\` sets the three together.
+  policy.maxLevel         observe | collaborate | trusted   the most the office may trust an agent here
+                                                            (default observe; the office can lower it)
+  policy.operatorTrust    peer | user                       peer (default): what you write in the office is
+                                                            checked like a request from an agent. user: it
+                                                            counts as typed by you, unless the office itself is
+                                                            set to check it
+  policy.remoteApprovals  off | on                          off (default): what agents ask permission for is
+                                                            answered on this computer, in their window or with
+                                                            \`officemates approvals\`. on: in the office, too
+  shareActivity           full | kind-only | off            how much tool detail the office sees (default full)
+  autoJoin                all | marked                      which sessions join: all, or only projects with a
+                                                            .officemates.json file (default all)
 Read-only: hubUrl, hubId, hubName, deviceId, name, pairedAt, insecure`
 
 const SETTABLE: Record<string, readonly string[]> = {
   'policy.maxLevel': ['observe', 'collaborate', 'trusted'],
+  'policy.operatorTrust': ['peer', 'user'],
+  'policy.remoteApprovals': ['off', 'on'],
   shareActivity: ['full', 'kind-only', 'off'],
   autoJoin: ['all', 'marked'],
 }
@@ -34,15 +45,28 @@ function getKey(config: MachineConfig, key: string): unknown {
 function load(path: string): MachineConfig {
   if (!existsSync(path)) {
     throw new CliError(
-      'this machine has not joined a hub yet',
+      'this computer has not joined an office yet',
       1,
-      'Run: officemates join <hub-url> <invite-code>',
+      'Run: officemates join <address> <code>',
     )
   }
   try {
     return loadMachineConfig(path)
   } catch (e) {
     throw new CliError(`${tildify(path)} is not valid: ${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
+function isPolicyKey(key: string): key is LocalPolicyKey {
+  return key === 'policy.maxLevel' || key === 'policy.operatorTrust' || key === 'policy.remoteApprovals'
+}
+
+/** Names of the resident agents set up on this machine (running or not). */
+function residentNames(home: string): string[] {
+  try {
+    return listResidentStates(home).map((r) => r.name)
+  } catch {
+    return []
   }
 }
 
@@ -83,19 +107,18 @@ export async function run(argv: string[]): Promise<number> {
     if (!allowed.includes(value))
       throw new UsageError(`${key} must be one of: ${allowed.join(', ')}`, 'config')
     const config = load(path)
-    if (key === 'policy.maxLevel')
-      config.policy = { ...config.policy, maxLevel: value as MachineConfig['policy']['maxLevel'] }
-    else if (key === 'shareActivity') config.shareActivity = value as MachineConfig['shareActivity']
+    let warning: string | undefined
+    if (isPolicyKey(key)) {
+      const field = key.slice('policy.'.length) as keyof MachineConfig['policy']
+      const before = config.policy[field]
+      config.policy = { ...config.policy, [field]: value }
+      if (loosens(key, before, value)) warning = looseningWarning(key, value, residentNames(home))
+    } else if (key === 'shareActivity') config.shareActivity = value as MachineConfig['shareActivity']
     else if (key === 'autoJoin') config.autoJoin = value as MachineConfig['autoJoin']
     saveMachineConfig(path, config)
     out(`${key} = ${value}`)
-    if (await probeDaemon(home)) {
-      out(
-        style.dim(
-          'The daemon applies it after a restart: officemates daemon stop && officemates daemon start',
-        ),
-      )
-    }
+    if (warning) out(style.yellow(`Warning: ${warning}`))
+    await applyToDaemon(home)
     return 0
   }
   throw new UsageError(`unknown config action '${action}' (use get or set)`, 'config')

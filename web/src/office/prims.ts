@@ -53,10 +53,6 @@ export function toFloor(ctx: Ctx, z = 0): void {
 export function toWallY(ctx: Ctx, y: number, ztop: number): void {
   ctx.transform(HX, HY, 0, ZH, -y * HX, y * HY - ztop * ZH)
 }
-/** Draw (u = y, v = down from ztop) on the wall plane x. */
-export function toWallX(ctx: Ctx, x: number, ztop: number): void {
-  ctx.transform(-HX, HY, 0, ZH, x * HX, x * HY - ztop * ZH)
-}
 
 // ---------------------------------------------------------------- paths
 export function pathPoly(ctx: Ctx, pts: readonly Pt[]): void {
@@ -328,7 +324,6 @@ export function glowAt(ctx: Ctx, x: number, y: number, r: number, col: string, a
 // ---------------------------------------------------------------- text
 export const FONT =
   'ui-rounded, "SF Pro Rounded", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
-export const MONO = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace'
 
 const twCache = new Map<string, number>()
 export function textW(ctx: Ctx, font: string, s: string): number {
@@ -354,32 +349,4 @@ export function ellipsize(ctx: Ctx, font: string, s: string, maxW: number): stri
     else hi = mid - 1
   }
   return `${s.slice(0, lo).trimEnd()}…`
-}
-
-/** Word wrap to at most maxLines lines; the last line is ellipsized when text remains. */
-export function wrapText(ctx: Ctx, font: string, text: string, maxW: number, maxLines: number): string[] {
-  const words = text.replace(/\s+/g, ' ').trim().split(' ').filter(Boolean)
-  const lines: string[] = []
-  let cur = ''
-  let i = 0
-  while (i < words.length) {
-    const w = words[i] as string
-    const next = cur ? `${cur} ${w}` : w
-    if (cur && textW(ctx, font, next) > maxW) {
-      lines.push(cur)
-      cur = ''
-      if (lines.length === maxLines) break
-      continue
-    }
-    cur = next
-    i++
-  }
-  if (cur && lines.length < maxLines) lines.push(cur)
-  const leftover = i < words.length
-  const out = lines.map((l) => (textW(ctx, font, l) > maxW ? ellipsize(ctx, font, l, maxW) : l))
-  if (leftover && out.length) {
-    const last = out[out.length - 1] as string
-    out[out.length - 1] = ellipsize(ctx, font, `${last} ${words.slice(i).join(' ')}`, maxW)
-  }
-  return out
 }

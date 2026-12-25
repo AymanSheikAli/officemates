@@ -83,11 +83,11 @@ async function openOrdersIndex({ stage, rng }: ScenarioContext, p: number): Prom
       )
       await m.say(
         'reviewer',
-        "CONCURRENTLY can't run inside a transaction and our migrate tool wraps each file in one. [TODO] db-migrator: give it its own file with the no-transaction marker and a DROP INDEX CONCURRENTLY down step.",
+        "CONCURRENTLY can't run inside a transaction and our migrate tool wraps each file in one.\n[TODO] db-migrator: give it its own file with the no-transaction marker and a DROP INDEX CONCURRENTLY down step.",
       )
       const decision = await m.say(
         'db-migrator',
-        '[DECISION] partial index on open orders, built concurrently: staging today, production once approved.',
+        '[DECISION] Partial index on open orders, built concurrently: staging today, production once approved.',
       )
       await m.share('db-migrator', {
         name: `${migration}.sql`,
@@ -126,9 +126,9 @@ async function openOrdersIndex({ stage, rng }: ScenarioContext, p: number): Prom
       }
       await m.say(
         'db-migrator',
-        'The operator held the production build. It stays on staging; production waits for the low-traffic window. [TODO] db-migrator: re-request at 02:00 UTC.',
+        'The production build was declined for now. The index stays on staging; production waits for the low-traffic window.\n[TODO] db-migrator: re-request at 02:00 UTC.',
       )
-      return `Partial index for open orders agreed and live on staging. The production build was held by the operator and is planned for 02:00 UTC.`
+      return `Partial index for open orders agreed and live on staging. The production build was declined for now and is planned for 02:00 UTC.`
     },
   )
 
@@ -222,11 +222,11 @@ async function currency({ stage, rng }: ScenarioContext, p: number): Promise<voi
       )
       await m.say(
         'reviewer',
-        'Please log every changed id so the change is reversible. [TODO] db-migrator: write order id, old and new currency to currency_backfill_audit.',
+        'Please log every changed id so the change is reversible.\n[TODO] db-migrator: write order id, old and new currency to currency_backfill_audit.',
       )
       const decision = await m.say(
         'db-migrator',
-        `[DECISION] batched backfill of ${fmt(batch)} rows, succeeded payments only, with an audit table for rollback.`,
+        `[DECISION] Batched backfill of ${fmt(batch)} rows, succeeded payments only, with an audit table for rollback.`,
       )
       await m.share('db-migrator', {
         name: 'backfill_orders_currency.sql',
@@ -265,9 +265,9 @@ async function currency({ stage, rng }: ScenarioContext, p: number): Promise<voi
       }
       await m.say(
         'db-migrator',
-        'The operator stopped the production backfill; nothing was written. The dry-run report stays attached. [TODO] backend: keep reading payments.currency in exports until it runs.',
+        'The production backfill was declined; nothing was written. The dry-run report stays attached.\n[TODO] backend: keep reading payments.currency in exports until it runs.',
       )
-      return 'Backfill plan agreed (batches, succeeded payments only, audit table). The production run was declined by the operator; exports keep reading payments.currency until it is approved.'
+      return 'Backfill plan agreed (batches, succeeded payments only, audit table). The production run was declined; exports keep reading payments.currency until it is approved.'
     },
   )
 
@@ -341,7 +341,7 @@ async function dropColumn({ stage, rng }: ScenarioContext, p: number): Promise<v
       )
       await m.say(
         'reviewer',
-        'I grepped all repos: total_cents only survives in two shop-web fixtures that nobody imports. [TODO] reviewer: delete them and add total_cents to the forbidden-identifiers lint.',
+        'I grepped all repos: total_cents only survives in two shop-web fixtures that nobody imports.\n[TODO] reviewer: delete them and add total_cents to the forbidden-identifiers lint.',
       )
       await m.say(
         'db-migrator',
@@ -349,7 +349,7 @@ async function dropColumn({ stage, rng }: ScenarioContext, p: number): Promise<v
       )
       const decision = await m.say(
         'backend',
-        '[DECISION] drop total_cents now that the export runs clean on total_amount. [TODO] db-migrator: run the drop on production after approval.',
+        '[DECISION] Drop total_cents now that the export runs clean on total_amount.\n[TODO] db-migrator: run the drop on production after approval.',
       )
       await m.share('db-migrator', {
         name: `${migration}.sql`,
@@ -378,9 +378,9 @@ async function dropColumn({ stage, rng }: ScenarioContext, p: number): Promise<v
       }
       await m.say(
         'db-migrator',
-        `The operator kept the column for now; ${migration} is merged but not applied. [TODO] db-migrator: re-request after the quarter-end close.`,
+        `The drop was declined for now; ${migration} is merged but not applied.\n[TODO] db-migrator: re-request after the quarter-end close.`,
       )
-      return `Agreed to drop orders.total_cents; nothing reads it any more. The production drop was declined by the operator and waits until after the quarter-end close.`
+      return `Agreed to drop orders.total_cents; nothing reads it any more. The production drop was declined and waits until after the quarter-end close.`
     },
   )
 

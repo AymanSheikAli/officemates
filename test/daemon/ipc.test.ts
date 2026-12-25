@@ -24,7 +24,7 @@ function offlineHome(): string {
     deviceId: deviceIdFor(kp.publicKey),
     name: 'lonely',
     pairedAt: 0,
-    policy: { maxLevel: 'collaborate' },
+    policy: { maxLevel: 'collaborate', operatorTrust: 'peer', remoteApprovals: 'off' },
     shareActivity: 'full',
     autoJoin: 'all',
     insecure: false,
@@ -166,7 +166,7 @@ describe('daemon IPC', () => {
 
   it('refuses to start before the machine joined a hub', async () => {
     await expect(startDaemon({ home: tempDir('omx-'), logger: new MemoryLogger() })).rejects.toThrow(
-      /has not joined a hub/,
+      /has not joined an office/,
     )
   })
 

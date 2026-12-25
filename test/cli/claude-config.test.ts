@@ -16,6 +16,7 @@ import {
   buildClaudeHooks,
   COMMAND_HOOK_EVENTS,
   DENY_HOOK_RULE,
+  type HooksConfig,
   hookInput,
   isOfficematesHandler,
   MCP_TOOL_HOOK_EVENTS,
@@ -23,6 +24,7 @@ import {
   PLUGIN_MCP_SERVER,
 } from '../../src/cli/claude-hooks'
 import type { InstallPlan } from '../../src/cli/self'
+import { GUARD_SCRIPT, GUARD_TAG } from '../../src/hooks/gate-file'
 
 const plan: InstallPlan = {
   node: '/opt/node/bin/node',
@@ -51,28 +53,51 @@ describe('hook set (SPEC 13.2)', () => {
       expect(handler.input.session_id).toBe('${session_id}')
     }
     for (const event of COMMAND_HOOK_EVENTS) {
-      expect(hooks[event]?.[0]?.hooks).toEqual([
-        expect.objectContaining({
-          type: 'command',
-          command: '/opt/node/bin/node',
-          args: ['/opt/officemates/dist/hook.mjs', event],
-        }),
-      ])
+      expect(hooks[event]?.[0]?.hooks[0]).toMatchObject({
+        type: 'command',
+        command: '/opt/node/bin/node',
+        args: ['/opt/officemates/dist/hook.mjs', event],
+      })
     }
   })
 
-  it('adds the asyncRewake listener on Stop only when asked, with a long timeout', () => {
-    const stop = hooks.Stop?.[0]?.hooks ?? []
-    expect(stop).toHaveLength(2)
-    expect(stop[1]).toMatchObject({
+  it('starts an idle listener wherever a session may be left idle, only when asked', () => {
+    const listener = {
       type: 'command',
+      command: '/opt/node/bin/node',
       args: ['/opt/officemates/dist/hook.mjs', 'listen'],
       async: true,
       asyncRewake: true,
-      timeout: 86_400,
-    })
+      timeout: 604_800,
+    }
+    const listening = (set: HooksConfig) =>
+      Object.keys(set).filter((e) => set[e]?.[0]?.hooks.some((h) => 'asyncRewake' in h))
+    expect(listening(hooks).sort()).toEqual(['SessionStart', 'Stop', 'StopFailure', 'UserPromptSubmit'])
+    for (const e of listening(hooks)) expect(hooks[e]?.[0]?.hooks.at(-1)).toEqual(listener)
     const resident = buildClaudeHooks({ mcpServer: 'officemates', hookCommand: plan.hook, listener: false })
-    expect(resident.Stop?.[0]?.hooks).toHaveLength(1)
+    expect(listening(resident)).toEqual([])
+  })
+
+  it('guards tool calls with a command of its own, for residents too', () => {
+    for (const listener of [true, false]) {
+      const set = buildClaudeHooks({ mcpServer: 'officemates', hookCommand: plan.hook, listener })
+      expect(set.PreToolUse?.[0]).toMatchObject({ matcher: '*' })
+      expect(set.PreToolUse?.[0]?.hooks[1]).toEqual({
+        type: 'command',
+        command: '/bin/sh',
+        args: [
+          '-c',
+          GUARD_SCRIPT,
+          GUARD_TAG,
+          '/opt/node/bin/node',
+          '/opt/officemates/dist/hook.mjs',
+          'guard',
+        ],
+        timeout: 30,
+      })
+    }
+    // Claude Code replaces placeholders of this form in hook arguments.
+    expect(GUARD_SCRIPT).not.toContain('${')
   })
 
   it('uses tool matchers only on tool events and never duplicates a handler on one event', () => {
@@ -114,7 +139,17 @@ describe('hook set (SPEC 13.2)', () => {
         args: ['/x/officemates/dist/hook.mjs', 'Stop'],
       }),
     ).toBe(true)
+    // Also from a folder without our name in it.
+    const guard = buildClaudeHooks({
+      mcpServer: 'officemates',
+      hookCommand: (event) => ({ command: 'node', args: ['/x/dist/hook.mjs', event] }),
+      listener: false,
+    }).PreToolUse?.[0]?.hooks[1]
+    expect(isOfficematesHandler(guard)).toBe(true)
     expect(isOfficematesHandler({ type: 'command', command: '/usr/bin/say done' })).toBe(false)
+    expect(isOfficematesHandler({ type: 'command', command: '/bin/sh', args: ['-c', 'true', 'x'] })).toBe(
+      false,
+    )
   })
 })
 

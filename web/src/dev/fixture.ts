@@ -1,344 +1,33 @@
-// A simulated hub for ?fixture=1: it plays a scripted office story as real protocol frames (the same
-// snapshot + deltas the hub sends) and answers operator frames and REST calls, so the UI runs with no hub.
+// A simulated hub for ?fixture=1: it plays a scripted office as real protocol frames (the same snapshot and
+// updates the hub sends) and answers the browser's frames and REST calls, so the page runs with no hub.
 // Deterministic: a fixed epoch, seeded ids and scripted times, which makes ?t=SECONDS screenshots exact.
-// Pure and DOM-free so the unit tests can validate every frame against the shared schemas.
+// Pure and DOM-free, so the unit tests can check every frame against the shared schemas.
 
 import {
-  type Activity,
   type AgentInfo,
-  type AgentStatus,
   type Approval,
-  type ArtifactMeta,
-  DEFAULT_POLICY,
-  type HubInfo,
-  type HubToUiFrame,
+  LINK_PLATFORM,
+  type LinkInfo,
   type MachineInfo,
   type Meeting,
-  type MeetingMember,
-  type PolicyBundle,
-  type Principal,
-  type Stats,
-  type Target,
+  TEAM_ROOM_ID,
   type UiMessage,
   type UiToHubFrame,
 } from '../../../src/shared/protocol'
+import { belongsTo, type ChatView } from '../chat/views'
+import { ANSWERS } from './cast'
+import { scheduleCrowd, seedCrowd } from './crowd'
+import { B32, B64U, pick } from './seed'
+import { SimOffice, type TimedFrame } from './sim-office'
+import { afterDecision, LOOP, scheduleStory, seedStory } from './story'
+
+export type { TimedFrame } from './sim-office'
 
 /** 2026-11-12 09:30 UTC: a fixed clock so screenshots never change. */
 export const FIXTURE_EPOCH = Date.UTC(2026, 10, 12, 9, 30, 0)
-/** Seconds per story loop. */
-export const LOOP = 56
 
-/**
- * 'story': the five-agent office story (?fixture=1). 'crowd': a busy hub for layout checks (?fixture=crowd):
- * 8 machines, 30 agents, 5 meetings (one more than there are rooms), direct messages, three blocking
- * approvals at once (one a long multi-line command), an agent waiting for input and a terminal prompt.
- */
+/** 'story': a small shop team (?fixture=1). 'crowd': a busy office for layout checks (?fixture=crowd). */
 export type Scenario = 'story' | 'crowd'
-
-export interface TimedFrame {
-  t: number
-  frame: HubToUiFrame
-}
-
-const B32 = '0123456789abcdefghjkmnpqrstvwxyz'
-const B64U = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'
-
-function mulberry(seed: number): () => number {
-  let s = seed >>> 0
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0
-    let t = s
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}
-
-function pick(rnd: () => number, alphabet: string, n: number): string {
-  let s = ''
-  for (let i = 0; i < n; i++) s += alphabet[Math.floor(rnd() * alphabet.length)]
-  return s
-}
-
-function ulidAt(ms: number, rnd: () => number): string {
-  let t = Math.floor(ms)
-  let time = ''
-  for (let i = 0; i < 10; i++) {
-    time = B32[t % 32] + time
-    t = Math.floor(t / 32)
-  }
-  return time + pick(rnd, B32, 16)
-}
-
-interface AgentDef {
-  key: string
-  name: string
-  machine: string
-  seat: number
-  vendor: AgentInfo['vendor']
-  role: string
-  mode: AgentInfo['mode']
-  cwd: string
-  project: string
-}
-
-const MACHINES = [
-  { key: 'macbook-pro', hostname: 'macbook-pro.local', platform: 'darwin', version: '0.1.0' },
-  { key: 'frankfurt-api', hostname: 'api-fra-1', platform: 'linux', version: '0.1.0' },
-  { key: 'ci-runner', hostname: 'ci-runner-07', platform: 'linux', version: '0.1.0' },
-] as const
-
-const AGENTS: AgentDef[] = [
-  {
-    key: 'frontend',
-    name: 'frontend',
-    machine: 'macbook-pro',
-    seat: 0,
-    vendor: 'claude-code',
-    role: 'Frontend: cart and checkout pages',
-    mode: 'interactive',
-    cwd: '/Users/sam/shop/web',
-    project: 'shop',
-  },
-  {
-    key: 'designer',
-    name: 'designer',
-    machine: 'macbook-pro',
-    seat: 1,
-    vendor: 'codex',
-    role: 'Design system and tokens',
-    mode: 'interactive',
-    cwd: '/Users/sam/shop/design',
-    project: 'shop',
-  },
-  {
-    key: 'backend',
-    name: 'backend',
-    machine: 'frankfurt-api',
-    seat: 0,
-    vendor: 'claude-code',
-    role: 'Orders API',
-    mode: 'resident',
-    cwd: '/srv/shop/api',
-    project: 'shop',
-  },
-  {
-    key: 'db-migrator',
-    name: 'db-migrator',
-    machine: 'frankfurt-api',
-    seat: 1,
-    vendor: 'claude-code',
-    role: 'Database migrations',
-    mode: 'resident',
-    cwd: '/srv/shop/db',
-    project: 'shop',
-  },
-  {
-    key: 'reviewer',
-    name: 'reviewer',
-    machine: 'ci-runner',
-    seat: 0,
-    vendor: 'codex',
-    role: 'Code review and CI',
-    mode: 'resident',
-    cwd: '/home/ci/shop',
-    project: 'shop',
-  },
-]
-
-/** Desk activity per agent, cycled while they work. */
-const TOOLS: Record<string, Activity[]> = {
-  frontend: [
-    { kind: 'edit', label: 'src/pages/Cart.tsx' },
-    { kind: 'bash', label: 'npm test' },
-    { kind: 'search', label: 'grep useOrders' },
-    { kind: 'edit', label: 'src/hooks/useOrders.ts' },
-    { kind: 'bash', label: 'git diff' },
-  ],
-  designer: [
-    { kind: 'edit', label: 'tokens/colors.json' },
-    { kind: 'bash', label: 'npx storybook' },
-    { kind: 'search', label: 'grep --radius' },
-    { kind: 'edit', label: 'Button.module.css' },
-    { kind: 'bash', label: 'git diff' },
-  ],
-  backend: [
-    { kind: 'search', label: 'grep OrderDto' },
-    { kind: 'edit', label: 'api/orders.ts' },
-    { kind: 'bash', label: 'npm test' },
-    { kind: 'bash', label: 'git diff' },
-    { kind: 'edit', label: 'openapi/orders.yaml' },
-  ],
-  'db-migrator': [
-    { kind: 'edit', label: '0042_orders_currency.sql' },
-    { kind: 'bash', label: 'migrate up --dry-run' },
-    { kind: 'read', label: 'schema/orders.sql' },
-  ],
-  reviewer: [
-    { kind: 'bash', label: 'git diff main' },
-    { kind: 'search', label: 'grep TODO' },
-    { kind: 'bash', label: 'npm run lint' },
-    { kind: 'edit', label: 'review.md' },
-    { kind: 'web', label: 'docs: cursor pagination' },
-  ],
-}
-
-interface Variant {
-  topic: string
-  agenda: string
-  ask: string
-  answer: string
-  lines: [string, string, string, string]
-  summary: string
-}
-
-const VARIANTS: Variant[] = [
-  {
-    topic: 'Orders API',
-    agenda: '1. Fields for the cart page\n2. /orders response shape\n3. Rollout',
-    ask: 'Can you expose order totals for the cart page?',
-    answer: 'On it. Which fields do you need?',
-    lines: [
-      'Need total, currency, items[]',
-      'Shipping v2 of /orders',
-      'Add pagination?',
-      'Yes, cursor-based. In v2.',
-    ],
-    summary:
-      '[DECISION] /orders v2 returns total, currency and items[] with cursor pagination.\n[TODO] frontend wires the cart page to v2.\n[STATUS] migration 0042 adds orders.currency.',
-  },
-  {
-    topic: 'Checkout errors',
-    agenda: '1. 502s on /checkout\n2. Retry policy\n3. Alerting',
-    ask: 'Seeing 502s from /checkout since the deploy. Anything on your side?',
-    answer: 'Looking. Can you send a request id?',
-    lines: [
-      'req 7f3a, 14:02 UTC, cart of 12 items',
-      'Found it: payload over the proxy limit',
-      'Raise the limit or paginate items?',
-      'Paginate. Patch is up in v2.1.',
-    ],
-    summary:
-      '[DECISION] Paginate checkout items instead of raising the proxy limit.\n[TODO] backend ships v2.1.',
-  },
-  {
-    topic: 'Release 1.4',
-    agenda: '1. Scope freeze\n2. Changelog\n3. Rollout window',
-    ask: 'Is /orders v2 safe to ship in 1.4?',
-    answer: 'Yes, behind the v2 header. Want the changelog line?',
-    lines: [
-      'Please, and the migration note',
-      'Changelog draft attached',
-      'Rollout after 18:00?',
-      'Agreed. I will watch the dashboards.',
-    ],
-    summary:
-      '[DECISION] Ship 1.4 after 18:00 with /orders v2 behind a header.\n[TODO] reviewer signs off the changelog.',
-  },
-]
-
-const ORDERS_YAML = `openapi: 3.1.0
-info:
-  title: Orders API
-  version: 2.0.0
-paths:
-  /orders:
-    get:
-      summary: List orders
-      parameters:
-        - name: cursor
-          in: query
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, maximum: 100, default: 25 }
-      responses:
-        '200':
-          description: A page of orders
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  items:
-                    type: array
-                    items: { $ref: '#/components/schemas/Order' }
-                  nextCursor: { type: string, nullable: true }
-    post:
-      summary: Create an order
-components:
-  schemas:
-    Order:
-      type: object
-      required: [id, total, currency, items]
-      properties:
-        id: { type: string }
-        total: { type: integer, description: Minor units }
-        currency: { type: string, minLength: 3, maxLength: 3 }
-        items:
-          type: array
-          items:
-            type: object
-            properties:
-              sku: { type: string }
-              qty: { type: integer }
-`
-
-const TOKENS_CSS = `:root {
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 16px;
-  --radius-pill: 999px;
-  --clay-terra: #de8b6c;
-  --clay-sage: #9cb699;
-}
-`
-
-export const CROWD: { name: string; platform: string; agents: string[] }[] = [
-  {
-    name: 'studio-mac',
-    platform: 'darwin',
-    agents: ['frontend', 'designer', 'copywriter', 'a11y-checker', 'storybook', 'i18n'],
-  },
-  {
-    name: 'api-eu-west-1',
-    platform: 'linux',
-    agents: ['backend', 'db-migrator', 'cache-warmer', 'payments', 'search-indexer'],
-  },
-  {
-    name: 'ci-runner-07',
-    platform: 'linux',
-    agents: ['reviewer', 'release-bot', 'flaky-test-hunter', 'security-scan'],
-  },
-  { name: 'design-ipad', platform: 'darwin', agents: ['illustrator', 'motion', 'icons', 'prototype'] },
-  {
-    name: 'data-warehouse-analytics-cluster-node-01',
-    platform: 'linux',
-    agents: ['analyst', 'a-very-long-agent-name-for-the-integration-tests', 'etl', 'dashboards'],
-  },
-  { name: 'edge-node', platform: 'linux', agents: ['cdn-purger', 'waf-tuner', 'latency-probe'] },
-  { name: 'qa-laptop', platform: 'darwin', agents: ['tester', 'e2e-runner'] },
-  { name: 'ml-gpu', platform: 'linux', agents: ['trainer', 'evaluator'] },
-]
-
-const CROWD_VENDORS: AgentInfo['vendor'][] = ['claude-code', 'codex', 'gemini', 'opencode', 'cursor', 'other']
-const CROWD_KINDS: Activity['kind'][] = ['edit', 'bash', 'read', 'search', 'web', 'tool', 'think']
-
-/** A restore script long enough that the approval card has to clip it. */
-export const CROWD_RESTORE = [
-  'cd /srv/app && \\',
-  '  pg_ctl stop -D /var/lib/postgresql/data -m fast && \\',
-  '  rm -rf /var/lib/postgresql/data/* && \\',
-  '  pg_basebackup -h replica.internal -U replicator -D /var/lib/postgresql/data -P -R && \\',
-  '  chown -R postgres:postgres /var/lib/postgresql/data && \\',
-  '  pg_ctl start -D /var/lib/postgresql/data && \\',
-  '  psql -c "select pg_is_in_recovery()"',
-].join('\n')
-
-interface Sched {
-  t: number
-  run: () => void
-}
 
 export interface RestResponse {
   status: number
@@ -347,1031 +36,495 @@ export interface RestResponse {
   text?: string
 }
 
+type Frame<T extends UiToHubFrame['t']> = Extract<UiToHubFrame, { t: T }>
+
+interface AuditRow {
+  seq: number
+  ts: number
+  actor: string
+  action: string
+  target: string | null
+  detail: Record<string, unknown>
+}
+
+/** Something the person asked for that the hub refuses, in the words it uses. */
+class Refused extends Error {}
+
 /** The simulated hub. Call advance(t) with a non-decreasing scene time; it returns the frames due by then. */
 export class FixtureHub {
-  readonly epoch: number
-  private readonly rnd: () => number
-  private readonly hub: HubInfo
-  private readonly operatorId: string
-  private readonly machines = new Map<string, MachineInfo>()
-  private readonly agents = new Map<string, AgentInfo>()
-  private readonly meetings = new Map<string, Meeting>()
-  private readonly approvals = new Map<string, Approval>()
-  private readonly artifacts: ArtifactMeta[] = []
-  private readonly contents = new Map<string, string>()
-  private readonly messages: UiMessage[] = []
-  private policy: PolicyBundle = structuredClone(DEFAULT_POLICY)
-  private readonly ids = new Map<string, string>()
-  private queue: Sched[] = []
-  private out: TimedFrame[] = []
-  private now = 0
+  private readonly office: SimOffice
   private started = false
-  private loopsQueued = -1
-  private readonly audit: {
-    seq: number
-    ts: number
-    actor: string
-    action: string
-    target: string | null
-    detail: Record<string, unknown>
-  }[] = []
+  private rounds = -1
+  private readonly audit: AuditRow[] = []
+  private readonly answered = new Map<string, number>()
+  private invites: { id: string; createdAt: number; expiresAt: number; autoApprove: boolean }[] = []
 
   constructor(
     epoch = FIXTURE_EPOCH,
     readonly scenario: Scenario = 'story',
   ) {
-    this.epoch = epoch
-    this.rnd = mulberry(0x0ff1ce)
-    this.hub = {
-      id: `h_${pick(this.rnd, B32, 16)}`,
-      name: scenario === 'crowd' ? 'platform team' : 'shop team',
-      publicKey: pick(this.rnd, B64U, 43),
-      version: '0.1.0',
-    }
-    this.operatorId = `o_${pick(this.rnd, B32, 16)}`
-    if (scenario === 'crowd') this.seedCrowd()
-    else this.seed()
+    this.office = new SimOffice(epoch, scenario === 'crowd' ? 'platform team' : 'shop team')
+    if (scenario === 'crowd') seedCrowd(this.office)
+    else seedStory(this.office)
+    this.openingLog()
   }
 
-  // ---------- time ----------
-
-  wall(t: number = this.now): number {
-    return Math.round(this.epoch + t * 1000)
+  wall(t?: number): number {
+    return this.office.wall(t)
   }
 
-  private emit(frame: HubToUiFrame): void {
-    // Frames leave as copies, like JSON over a socket: the store must never share objects with this hub.
-    this.out.push({ t: this.now, frame: structuredClone(frame) })
-  }
-
-  private at(t: number, run: () => void): void {
-    this.queue.push({ t, run })
+  agentId(name: string): string {
+    return this.office.agentId(name)
   }
 
   /** Frames for everything scheduled up to t (inclusive), in order, each stamped with its own time. */
   advance(t: number): TimedFrame[] {
+    this.runTo(t)
+    return this.office.take()
+  }
+
+  private runTo(t: number): void {
     if (!this.started) {
       this.started = true
-      this.now = 0
-      this.emit(this.snapshot())
+      this.office.open()
+      if (this.scenario === 'crowd') scheduleCrowd(this.office)
     }
-    while (this.loopsQueued < Math.floor(t / LOOP) + 1) {
-      this.loopsQueued++
-      this.scheduleLoop(this.loopsQueued)
+    if (this.scenario === 'story')
+      while (this.rounds < Math.floor(t / LOOP) + 1) scheduleStory(this.office, ++this.rounds)
+    this.office.runUntil(t)
+  }
+
+  /** What a person did to get this far: started the hub, signed in and let the computers join. */
+  private openingLog(): void {
+    this.log('hub.start', 'hub', null, {}, -3600)
+    this.log('login.ok', 'operator', null, { browser: 'Chrome on macOS', ip: '127.0.0.1' }, -3560)
+    for (const [i, { deviceId, name }] of [...this.office.machines.values()].entries()) {
+      const t = -3500 + i * 120
+      this.log('invite.create', 'operator', null, { autoApprove: false }, t)
+      this.log('pair.ok', 'anonymous', deviceId, { name, status: 'pending' }, t + 45)
+      this.log('device.approve', 'operator', deviceId, { name }, t + 55)
     }
-    for (;;) {
-      this.queue.sort((a, b) => a.t - b.t)
-      const next = this.queue[0]
-      if (!next || next.t > t) break
-      this.queue.shift()
-      this.now = Math.max(this.now, next.t)
-      next.run()
+  }
+
+  private log(
+    action: string,
+    actor: string,
+    target: string | null,
+    detail: Record<string, unknown> = {},
+    t = this.office.now,
+  ): void {
+    this.audit.push({ seq: this.audit.length + 1, ts: this.wall(t), actor, action, target, detail })
+  }
+
+  // ---------- frames from the browser ----------
+
+  /** Applies a frame at time t and returns the frames it causes; answers that take time come later. */
+  handle(frame: UiToHubFrame, t: number): TimedFrame[] {
+    this.runTo(t)
+    const reqId = 'reqId' in frame ? frame.reqId : undefined
+    try {
+      const id = this.apply(frame)
+      if (reqId) this.office.emit({ t: 'result', reqId, ok: true, ...(id ? { id } : {}) })
+    } catch (e) {
+      if (!(e instanceof Refused)) throw e
+      if (reqId) this.office.emit({ t: 'result', reqId, ok: false, error: e.message })
+      else this.office.toast('error', e.message)
     }
-    this.now = Math.max(this.now, t)
-    const out = this.out
-    this.out = []
-    return out
+    return this.office.take()
   }
 
-  // ---------- ids ----------
-
-  private id(key: string, prefix: string, n = 16): string {
-    let v = this.ids.get(key)
-    if (!v) {
-      v = `${prefix}${pick(this.rnd, B32, n)}`
-      this.ids.set(key, v)
-    }
-    return v
-  }
-
-  private deviceId(machine: string): string {
-    return this.id(`device:${machine}`, 'd_')
-  }
-
-  agentId(key: string): string {
-    return this.id(`agent:${key}`, 'a_')
-  }
-
-  /** Fixture key of an agent id (any scenario). */
-  private keyOf(agentId: string): string | undefined {
-    for (const [k, v] of this.ids) if (v === agentId && k.startsWith('agent:')) return k.slice(6)
-    return undefined
-  }
-
-  private messageId(): string {
-    return `m_${ulidAt(this.wall(), this.rnd)}`
-  }
-
-  private sig(): string {
-    return pick(this.rnd, B64U, 86)
-  }
-
-  private sha(): string {
-    return pick(this.rnd, '0123456789abcdef', 64)
-  }
-
-  // ---------- seed state ----------
-
-  private seedCrowd(): void {
-    const t0 = this.wall(0)
-    CROWD.forEach((m, i) => {
-      const fp = pick(this.rnd, B32, 16)
-      const deviceId = this.deviceId(m.name)
-      this.machines.set(deviceId, {
-        deviceId,
-        name: m.name,
-        hostname: `${m.name}.internal`,
-        platform: m.platform,
-        publicKey: pick(this.rnd, B64U, 43),
-        fingerprint: `${fp.slice(0, 4)}-${fp.slice(4, 8)}-${fp.slice(8, 12)}-${fp.slice(12, 16)}`,
-        status: 'approved',
-        online: true,
-        version: '0.1.0',
-        createdAt: t0 - (60 - i) * 86_400_000,
-        lastSeenAt: t0,
-      })
-      m.agents.forEach((name, seat) => {
-        const kind = CROWD_KINDS[(i * 3 + seat) % CROWD_KINDS.length] ?? 'edit'
-        const label =
-          i === 0 && seat === 1
-            ? 'pnpm --filter @shop/checkout test -- --runInBand --coverage --reporter=verbose'
-            : kind === 'think'
-              ? `${name} plan`
-              : `${kind} src/${name}/index.ts`
-        this.agents.set(this.agentId(name), {
-          agentId: this.agentId(name),
-          name,
-          role: `${name} role`,
-          vendor: CROWD_VENDORS[(i + seat) % CROWD_VENDORS.length] ?? 'other',
-          mode: seat % 3 === 2 ? 'resident' : 'interactive',
-          cwd: `/work/${name}`,
-          project: 'platform',
-          capabilities: { tools: true },
-          deviceId,
-          handle: `${name}@${m.name}`,
-          online: true,
-          status: { state: 'working', activity: { kind, label }, since: t0 - 30_000 },
-          seat,
-          level: 'collaborate',
-          lastSeenAt: t0,
+  private apply(frame: UiToHubFrame): string | undefined {
+    switch (frame.t) {
+      case 'ping':
+        return undefined
+      case 'operator.say':
+        return this.say(frame)
+      case 'meeting.start':
+        return this.startMeeting(frame)
+      case 'meeting.end':
+        this.office.endMeeting(this.meeting(frame.meetingId), 'operator')
+        return undefined
+      case 'meeting.resume': {
+        const meeting = this.meeting(frame.meetingId)
+        if (meeting.status !== 'paused') return undefined
+        meeting.status = 'active'
+        this.office.emit({ t: 'meeting.update', meeting })
+        return undefined
+      }
+      case 'agent.rename':
+        this.rename(frame)
+        return undefined
+      case 'agent.forget':
+        this.forget(frame.agentId)
+        return undefined
+      case 'agent.level': {
+        const agent = this.agent(frame.agentId)
+        agent.level = frame.level
+        const { policy } = this.office
+        this.setPolicy({ ...policy, agents: { ...policy.agents, [agent.agentId]: frame.level } })
+        this.office.emit({ t: 'agent.update', agent })
+        return undefined
+      }
+      case 'approval.decide':
+        this.decide(frame)
+        return undefined
+      case 'control':
+        this.setPolicy({ ...this.office.policy, paused: frame.action === 'pause' })
+        if (frame.action === 'pause') this.denyAll()
+        this.log(`hub.${frame.action}`, 'operator', null)
+        return undefined
+      case 'policy.set': {
+        const { defaultLevel, operatorTrust, meeting, rate } = frame.patch
+        this.setPolicy({
+          ...this.office.policy,
+          ...(defaultLevel ? { defaultLevel } : {}),
+          ...(operatorTrust ? { operatorTrust } : {}),
+          ...(meeting ? { meeting } : {}),
+          ...(rate ? { rate } : {}),
         })
-      })
-    })
-    const idle = (key: string, ago: number, note?: string) => {
-      const a = this.agent(key)
-      a.status = { state: 'idle', since: t0 - ago, ...(note ? { note } : {}) }
-    }
-    idle('i18n', 5 * 60_000, 'nothing queued; waiting for copy from the copywriter agent')
-    idle('etl', 5 * 60_000)
-    idle('motion', 30_000, 'idle')
-    this.agent('icons').status = {
-      state: 'waiting',
-      activity: { kind: 'bash', label: 'rm -rf node_modules' },
-      since: t0 - 10_000,
+        return undefined
+      }
     }
   }
 
-  private scheduleCrowd(): void {
-    // five meetings for four rooms: the last one stays at the members' desks as a huddle
-    const ids: string[] = []
-    const meet = (t: number, host: string, topic: string, invite: string[]) =>
-      this.at(t, () => {
-        ids.push(this.startMeeting(host, topic, '1. Status\n2. Next steps', invite))
-      })
-    meet(1.0, 'frontend', 'Checkout redesign: cart totals, currency and the empty states for EU shoppers', [
-      'designer',
-      'copywriter',
-      'backend',
-      'payments',
-      'tester',
-      'illustrator',
-      'a11y-checker',
-    ])
-    meet(1.4, 'reviewer', 'Release 1.4', ['release-bot', 'security-scan'])
-    meet(1.8, 'analyst', 'Incident 4411', ['etl', 'dashboards', 'cdn-purger'])
-    meet(2.2, 'trainer', 'Eval set', ['evaluator', 'search-indexer'])
-    meet(2.6, 'waf-tuner', 'Bot traffic', ['latency-probe', 'e2e-runner'])
-    const say = (t: number, who: string, room: number, text: string) =>
-      this.at(t, () => {
-        const id = ids[room]
-        if (id) this.roomMessage(who, id, text)
-      })
-    say(12.0, 'frontend', 0, 'Can we ship the cart page today? Totals need currency.')
-    say(12.4, 'reviewer', 1, 'Changelog is ready, two blockers left.')
-    say(12.8, 'analyst', 2, 'p95 latency doubled at 09:12 UTC, looks like the cache.')
-    say(13.2, 'trainer', 3, 'New eval set has 4k samples.')
-    say(13.6, 'waf-tuner', 4, 'Blocking the scraper ASN now.')
-    say(
-      14.4,
-      'backend',
-      0,
-      'Yes. I will add total, currency and items[] to /orders v2 and bump the schema version.',
-    )
-    say(15.0, 'dashboards', 2, 'Confirmed.')
-    this.at(15.6, () => this.directMessage('storybook', 'flaky-test-hunter', 'ask', 'Which test is flaky?'))
-    this.at(15.8, () => this.directMessage('cache-warmer', 'motion', 'chat', 'Cache warmed.'))
-    this.at(16.0, () => this.directMessage('prototype', 'cdn-purger', 'ask', 'Purge /assets please'))
-    // three decisions at once, the first a long multi-line restore script
-    const ask = (
-      t: number,
-      key: string,
-      summary: string,
-      detail: string,
-      kind: Approval['kind'] = 'blocking',
-    ) =>
-      this.at(t, () => {
-        this.requestApproval(key, 'Bash', summary, detail, ['Destructive command'], kind)
-        this.setStatus(key, 'waiting', { kind: 'bash', label: detail.split('\n')[0] ?? detail })
-      })
-    ask(18.0, 'db-migrator', 'Restore the database from the replica', CROWD_RESTORE)
-    ask(18.3, 'cache-warmer', 'Clean the data dir', 'cd /srv/app && \\\n  rm -rf /var/lib/postgresql/data/*')
-    ask(18.6, 'flaky-test-hunter', 'Force-push main', 'git push --force origin main')
-    ask(19.0, 'prototype', 'Install a package', 'npm install sharp@0.34', 'terminal')
-    for (let t = 5; t <= 40; t += 5) this.at(t, () => this.emit({ t: 'stats', stats: this.stats() }))
+  private setPolicy(policy: SimOffice['policy']): void {
+    this.office.policy = policy
+    this.office.emit({ t: 'policy', policy })
   }
 
-  private seed(): void {
-    const t0 = this.wall(0)
-    MACHINES.forEach((m, i) => {
-      const fp = pick(this.rnd, B32, 16)
-      this.machines.set(this.deviceId(m.key), {
-        deviceId: this.deviceId(m.key),
-        name: m.key,
-        hostname: m.hostname,
-        platform: m.platform,
-        publicKey: pick(this.rnd, B64U, 43),
-        fingerprint: `${fp.slice(0, 4)}-${fp.slice(4, 8)}-${fp.slice(8, 12)}-${fp.slice(12, 16)}`,
-        status: 'approved',
-        online: true,
-        version: m.version,
-        createdAt: t0 - (40 - i) * 86_400_000,
-        lastSeenAt: t0,
-      })
-    })
-    for (const a of AGENTS) {
-      const deviceId = this.deviceId(a.machine)
-      const reviewer = a.key === 'reviewer'
-      const dozing = a.key === 'db-migrator'
-      const status: AgentStatus = reviewer
-        ? { state: 'offline', since: t0 - 20 * 60_000 }
-        : dozing
-          ? { state: 'idle', since: t0 - 5 * 60_000 }
-          : { state: 'working', activity: (TOOLS[a.key] ?? [])[0] as Activity, since: t0 - 30_000 }
-      this.agents.set(this.agentId(a.key), {
-        agentId: this.agentId(a.key),
-        name: a.name,
-        role: a.role,
-        vendor: a.vendor,
-        mode: a.mode,
-        cwd: a.cwd,
-        project: a.project,
-        capabilities: { tools: true },
-        deviceId,
-        handle: `${a.name}@${a.machine}`,
-        online: !reviewer,
-        status,
-        seat: a.seat,
-        level: 'collaborate',
-        lastSeenAt: reviewer ? t0 - 20 * 60_000 : t0,
-      })
-    }
-    // A little history so the transcript is not empty on load.
-    this.now = -540
-    this.artifact('designer', 'tokens.css', 'text/css', TOKENS_CSS, undefined, 'Radius scale v3', false)
-    this.directMessage(
-      'designer',
-      'frontend',
-      'chat',
-      'Pushed the new radius scale to tokens.css (v3).',
-      undefined,
-      false,
-    )
-    this.now = -510
-    this.directMessage(
-      'frontend',
-      'designer',
-      'chat',
-      'Looks great. Wiring it into the cart page now.',
-      undefined,
-      false,
-    )
-    this.now = -900
-    const standup = this.startMeeting('frontend', 'Morning standup', 'Status round', ['designer'], false)
-    this.now = -880
-    this.roomMessage('frontend', standup, 'Cart page today, then the checkout copy.', false)
-    this.now = -860
-    this.roomMessage('designer', standup, 'Tokens v3 first, then the empty states.', false)
-    this.now = -840
-    this.endMeeting(
-      standup,
-      '[STATUS] frontend: cart page. designer: tokens v3, empty states.',
-      'ended',
-      false,
-    )
-    this.now = -700
-    const old = this.requestApproval(
-      'reviewer',
-      'Bash',
-      'Publish a dry-run build',
-      'npm publish --dry-run',
-      ['network access'],
-      'blocking',
-      false,
-    )
-    this.now = -690
-    this.decide(old, 'allow', false)
-    this.now = 0
-    for (const [i, action] of [
-      'hub.start',
-      'login.ok',
-      'pair.ok',
-      'pair.ok',
-      'pair.ok',
-      'approval.decide',
-    ].entries()) {
-      this.audit.push({
-        seq: i + 1,
-        ts: t0 - (3_600_000 - i * 400_000),
-        actor: i === 0 ? 'hub' : 'operator',
-        action,
-        target: null,
-        detail: {},
-      })
-    }
-  }
-
-  snapshot(): HubToUiFrame {
-    return {
-      t: 'snapshot',
-      hub: this.hub,
-      machines: [...this.machines.values()],
-      agents: [...this.agents.values()],
-      meetings: [...this.meetings.values()],
-      approvals: [...this.approvals.values()],
-      messages: this.messages.slice(-200),
-      artifacts: [...this.artifacts].reverse(),
-      policy: this.policy,
-      stats: this.stats(),
-      demo: true,
-    }
-  }
-
-  private stats(): Stats {
-    let online = 0
-    for (const a of this.agents.values()) if (a.online) online++
-    let machinesOnline = 0
-    for (const m of this.machines.values()) if (m.online && m.status === 'approved') machinesOnline++
-    let live = 0
-    for (const m of this.meetings.values()) if (m.status !== 'ended') live++
-    const today = this.messages.filter((m) => m.ts >= this.epoch - 9 * 3_600_000).length
-    return {
-      machinesOnline,
-      agentsOnline: online,
-      activeMeetings: live,
-      messagesToday: today,
-      tokensToday: 182_400 + Math.floor(this.now * 830),
-    }
-  }
-
-  // ---------- hub actions ----------
-
-  private agent(key: string): AgentInfo {
-    const a = this.agents.get(this.agentId(key))
-    if (!a) throw new Error(`unknown fixture agent ${key}`)
+  private agent(id: string): AgentInfo {
+    const a = this.office.agents.get(id)
+    if (!a) throw new Refused('This agent is not in the office any more.')
     return a
   }
 
-  private setStatus(key: string, state: AgentStatus['state'], activity?: Activity, note?: string): void {
-    const a = this.agent(key)
-    const status: AgentStatus = { state, since: this.wall() }
-    if (activity) status.activity = activity
-    if (note) status.note = note
-    a.status = status
-    this.emit({ t: 'agent.status', agentId: a.agentId, status })
-  }
-
-  private setOnline(key: string, online: boolean): void {
-    const a = this.agent(key)
-    a.online = online
-    a.lastSeenAt = this.wall()
-    a.status = online ? { state: 'idle', since: this.wall() } : { state: 'offline', since: this.wall() }
-    this.emit({ t: 'agent.update', agent: { ...a } })
-  }
-
-  private principal(key: string): Principal {
-    const a = this.agent(key)
-    return { kind: 'agent', agentId: a.agentId, deviceId: a.deviceId }
-  }
-
-  private push(m: UiMessage, emit: boolean): UiMessage {
-    this.messages.push(m)
-    if (this.messages.length > 400) this.messages.splice(0, this.messages.length - 400)
-    if (emit) this.emit({ t: 'message', message: m })
+  private meeting(id: string): Meeting {
+    const m = this.office.meetings.get(id)
+    if (!m) throw new Refused('This meeting does not exist.')
     return m
   }
 
-  private directMessage(
-    from: string,
-    to: string,
-    type: UiMessage['type'],
-    text: string,
-    replyTo?: string,
-    emit = true,
-  ): UiMessage {
-    const target = this.agent(to)
-    const m: UiMessage = {
-      v: 1,
-      id: this.messageId(),
-      ts: this.wall(),
-      from: this.principal(from),
-      to: { kind: 'agent', agentId: target.agentId },
-      type,
-      text,
-      sig: this.sig(),
-      fromLabel: this.agent(from).handle,
-      toLabel: target.handle,
+  private say(frame: Frame<'operator.say'>): string {
+    const o = this.office
+    if (frame.to.kind === 'room' && frame.to.roomId !== TEAM_ROOM_ID) {
+      const meeting = this.meeting(frame.to.roomId)
+      if (meeting.status === 'ended') throw new Refused('This meeting has ended.')
+      if (!meeting.members.some((x) => x.kind === 'operator'))
+        meeting.members.push({ kind: 'operator', id: o.operatorId, joinedAt: this.wall() })
+      o.inMeeting('operator', meeting, frame.text)
+      const speaker = meeting.members.find((x) => x.kind === 'agent')
+      const name = speaker && o.keyOf(speaker.id)
+      if (name) o.after(2.2, () => o.inMeeting(name, meeting, 'Noted, thanks.'))
+      return o.messages[o.messages.length - 1]?.id ?? ''
     }
-    if (replyTo) m.replyTo = replyTo
-    return this.push(m, emit)
+    const ids = frame.to.kind === 'agent' ? [frame.to.agentId] : (frame.recipients ?? [])
+    if (ids.length === 0) throw new Refused('Nobody was chosen for this message.')
+    for (const id of ids) this.agent(id)
+    const m = o.fromOperator(
+      ids,
+      frame.text,
+      o.messages.find((x) => x.id === frame.replyTo),
+    )
+    this.log('operator.say', 'operator', m.id, { recipients: ids })
+    for (const [i, id] of ids.entries()) this.answerLater(m, id, i)
+    return m.id
   }
 
-  private roomMessage(
-    from: string,
-    meetingId: string,
-    text: string,
-    emit = true,
-    extra: Partial<UiMessage> = {},
-  ): UiMessage {
-    const meeting = this.meetings.get(meetingId)
-    if (!meeting) throw new Error('unknown fixture meeting')
-    const m: UiMessage = {
-      v: 1,
-      id: this.messageId(),
-      ts: this.wall(),
-      from: this.principal(from),
-      to: { kind: 'room', roomId: meetingId },
-      type: 'chat',
-      text,
-      sig: this.sig(),
-      fromLabel: this.agent(from).handle,
-      toLabel: meeting.topic,
-      roomTopic: meeting.topic,
-      ...extra,
-    }
-    this.push(m, emit)
-    meeting.turns += 1
-    meeting.lastMessageAt = this.wall()
-    if (emit) this.emit({ t: 'meeting.update', meeting: structuredClone(meeting) })
-    return m
+  /** The message arrives, the agent reads it, works for a moment and answers. */
+  private answerLater(m: UiMessage, agentId: string, i: number): void {
+    const o = this.office
+    const name = o.keyOf(agentId)
+    if (!name || !o.agents.get(agentId)?.online) return
+    const here = () => o.agents.get(agentId)?.online === true && !o.policy.paused
+    o.after(0.3 + i * 0.08, () => here() && o.reach(m, agentId, 'delivered'))
+    o.after(1 + i * 0.3, () => {
+      if (!here()) return
+      o.reach(m, agentId, 'acked')
+      o.setStatus(name, 'working', { kind: 'think', label: 'thinking' })
+    })
+    o.after(3.4 + i * 1.3, () => {
+      if (!here()) return
+      const lines = ANSWERS[name] ?? ['Done.']
+      const n = this.answered.get(name) ?? 0
+      this.answered.set(name, n + 1)
+      o.toOperator(name, lines[n % lines.length] as string, { replyTo: m.id })
+      o.setStatus(name, 'idle')
+    })
   }
 
-  private startMeeting(host: string, topic: string, agenda: string, invite: string[], emit = true): string {
-    const id = `r_${ulidAt(this.wall(), this.rnd)}`
-    const now = this.wall()
-    const members: MeetingMember[] = [host, ...invite].map((k) => ({
-      kind: 'agent',
-      id: this.agentId(k),
-      joinedAt: now,
-    }))
-    const m: Meeting = {
-      meetingId: id,
-      topic,
-      agenda,
-      createdBy: this.principal(host),
-      createdAt: now,
-      status: 'active',
-      members,
-      turns: 0,
-      maxTurns: this.policy.meeting.maxTurns,
-      deadline: now + this.policy.meeting.maxMinutes * 60_000,
-      lastMessageAt: now,
-    }
-    this.meetings.set(id, m)
-    if (emit) {
-      this.emit({ t: 'meeting.update', meeting: structuredClone(m) })
-      for (const k of invite) {
-        const target = this.agent(k)
-        this.push(
-          {
-            v: 1,
-            id: this.messageId(),
-            ts: now,
-            from: { kind: 'system' },
-            to: { kind: 'agent', agentId: target.agentId },
-            type: 'system',
-            text: `${this.agent(host).handle} invited you to meeting '${topic}' (${id}). Join with join_meeting or just reply in it.`,
-            sig: this.sig(),
-            fromLabel: 'officemates',
-            toLabel: target.handle,
-            roomTopic: topic,
-          },
-          true,
-        )
-      }
-    }
-    return id
+  private startMeeting(frame: Frame<'meeting.start'>): string {
+    const o = this.office
+    const names = frame.invite.map((id) => {
+      this.agent(id)
+      return o.keyOf(id) as string
+    })
+    const meeting = o.startMeeting('operator', frame.topic, frame.agenda ?? '', names)
+    for (const [i, name] of names.entries())
+      o.after(11 + i * 2, () => o.inMeeting(name, meeting, 'I am here. Where do we start?'))
+    return meeting.meetingId
   }
 
-  private endMeeting(
-    id: string,
-    summary: string | undefined,
-    reason: NonNullable<Meeting['endReason']>,
-    emit = true,
-  ): void {
-    const m = this.meetings.get(id)
-    if (!m || m.status === 'ended') return
-    m.status = 'ended'
-    m.endedAt = this.wall()
-    m.endReason = reason
-    if (summary) m.summary = summary
-    if (emit) this.emit({ t: 'meeting.update', meeting: structuredClone(m) })
+  private rename(frame: Frame<'agent.rename'>): void {
+    const agent = this.agent(frame.agentId)
+    const machine = this.office.machines.get(agent.deviceId)
+    const taken = [...this.office.agents.values()].some(
+      (a) => a !== agent && a.deviceId === agent.deviceId && a.name === frame.name,
+    )
+    if (taken) throw new Refused(`There is already an agent called ${frame.name} on ${machine?.name}.`)
+    agent.name = frame.name
+    agent.handle = `${frame.name}@${machine?.name}`
+    this.office.emit({ t: 'agent.update', agent })
   }
 
-  private artifact(
-    by: string,
-    name: string,
-    mime: string,
-    content: string,
-    roomId?: string,
-    note?: string,
-    emit = true,
-  ): ArtifactMeta {
-    const base: Record<string, number> = { 'tokens.css': 3, 'orders.openapi.yaml': 2 }
-    const version = this.artifacts.filter((a) => a.name === name).length + (base[name] ?? 1)
-    const meta: ArtifactMeta = {
-      name,
-      version,
-      mime,
-      size: new TextEncoder().encode(content).length,
-      sha256: this.sha(),
-      by: this.principal(by),
-      createdAt: this.wall(),
+  private forget(agentId: string): void {
+    const agent = this.agent(agentId)
+    if (agent.online) throw new Refused(`${agent.name} is online. Only offline agents can be removed.`)
+    this.office.agents.delete(agentId)
+    this.office.emit({ t: 'agent.removed', agentId })
+  }
+
+  /** Nothing waits through a pause: what asks is denied, and may ask again later. */
+  private denyAll(): void {
+    const o = this.office
+    for (const a of o.approvals.values()) {
+      if (a.status !== 'pending' || a.kind === 'terminal') continue
+      o.settle(a, 'denied', 'denied by operator', 'system')
+      const name = o.keyOf(a.agentId)
+      if (name) afterDecision(o, name, false)
     }
-    if (roomId) meta.roomId = roomId
-    if (note) meta.note = note
-    this.artifacts.push(meta)
-    this.contents.set(`${name}@${version}`, content)
-    if (emit) this.emit({ t: 'artifact.update', artifact: meta })
-    return meta
   }
 
-  private requestApproval(
-    key: string,
-    tool: string,
-    summary: string,
-    detail: string,
-    reasons: string[],
-    kind: Approval['kind'],
-    emit = true,
-  ): string {
-    const a = this.agent(key)
-    const id = `p_${ulidAt(this.wall(), this.rnd)}`
-    const approval: Approval = {
-      approvalId: id,
+  private decide(frame: Frame<'approval.decide'>): void {
+    const o = this.office
+    const a: Approval | undefined = o.approvals.get(frame.approvalId)
+    if (!a) throw new Refused('This request does not exist any more.')
+    if (a.status !== 'pending') throw new Refused(`This was already decided: ${a.status}.`)
+    if (a.kind === 'terminal') throw new Refused('This one is answered in the window of the agent.')
+    const allowed = frame.decision === 'allow'
+    o.settle(a, allowed ? 'allowed' : 'denied', allowed ? 'allowed by operator' : 'denied by operator')
+    this.log('approval.decide', 'operator', a.approvalId, {
+      decision: frame.decision,
+      tool: a.tool,
       agentId: a.agentId,
-      deviceId: a.deviceId,
-      kind,
-      tool,
-      summary,
-      detail,
-      reasons,
-      status: 'pending',
-      createdAt: this.wall(),
-      expiresAt: this.wall() + 5 * 60_000,
-    }
-    this.approvals.set(id, approval)
-    if (emit) {
-      this.emit({ t: 'approval.update', approval: { ...approval } })
-      this.emit({ t: 'toast', level: 'info', text: `${a.handle} asks for approval: ${summary}` })
-    }
-    return id
-  }
-
-  private decide(id: string, decision: 'allow' | 'deny', emit = true): boolean {
-    const a = this.approvals.get(id)
-    if (a?.status !== 'pending') return false
-    a.status = decision === 'allow' ? 'allowed' : 'denied'
-    a.decidedAt = this.wall()
-    a.decidedBy = this.operatorId
-    if (emit) this.emit({ t: 'approval.update', approval: { ...a } })
-    return true
-  }
-
-  // ---------- the story ----------
-
-  private cycleTools(key: string, from: number, to: number, period: number, offset = 0): void {
-    const list = TOOLS[key] ?? []
-    let i = offset
-    for (let t = from; t < to - 0.4; t += period) {
-      const act = list[i % list.length] as Activity
-      this.at(t, () => this.setStatus(key, 'working', act))
-      i++
-    }
-  }
-
-  private scheduleLoop(k: number): void {
-    if (this.scenario === 'crowd') {
-      if (k === 0) this.scheduleCrowd()
-      return
-    }
-    const L = k * LOOP
-    const v = VARIANTS[k % VARIANTS.length] as Variant
-    const T = (t: number) => L + t
-    let dmAsk: UiMessage | undefined
-    let meetingId = ''
-    let approvalId = ''
-
-    if (k === 0) {
-      this.at(T(4.0), () => {
-        const deviceId = this.deviceId('studio-imac')
-        const fp = pick(this.rnd, B32, 16)
-        const m: MachineInfo = {
-          deviceId,
-          name: 'studio-imac',
-          hostname: 'studio-imac.local',
-          platform: 'darwin',
-          publicKey: pick(this.rnd, B64U, 43),
-          fingerprint: `${fp.slice(0, 4)}-${fp.slice(4, 8)}-${fp.slice(8, 12)}-${fp.slice(12, 16)}`,
-          status: 'pending',
-          online: true,
-          version: '0.1.0',
-          createdAt: this.wall(),
-          lastSeenAt: this.wall(),
-        }
-        this.machines.set(deviceId, m)
-        this.emit({ t: 'machine.update', machine: { ...m } })
-        this.emit({ t: 'toast', level: 'info', text: 'studio-imac paired and is waiting for approval' })
-      })
-    }
-
-    // reviewer arrives through the door
-    this.at(T(1.2), () => this.setOnline('reviewer', true))
-    this.at(T(2.0), () => this.setStatus('reviewer', 'working', TOOLS.reviewer?.[0]))
-    this.cycleTools('reviewer', T(5.5), T(13.0), 3.3, 1)
-
-    // frontend asks backend by DM
-    this.cycleTools('frontend', T(0.3), T(5.2), 2.6, k)
-    this.at(T(5.2), () => this.setStatus('frontend', 'working', { kind: 'message', label: 'ask → backend' }))
-    this.at(T(5.6), () => {
-      dmAsk = this.directMessage('frontend', 'backend', 'ask', v.ask)
     })
-    this.cycleTools('frontend', T(6.6), T(13.0), 2.9, k + 2)
-    this.cycleTools('backend', T(0.2), T(6.0), 3.1, k)
-    this.at(T(6.2), () => this.setStatus('backend', 'working', { kind: 'read', label: 'inbox: frontend' }))
-    this.at(T(7.4), () =>
-      this.setStatus('backend', 'working', { kind: 'think', label: 'orders response shape' }),
-    )
-    this.at(T(9.3), () => {
-      this.setStatus('backend', 'working', { kind: 'message', label: 'answer → frontend' })
-      this.directMessage('backend', 'frontend', 'answer', v.answer, dmAsk?.id)
-    })
-    this.cycleTools('backend', T(10.2), T(13.0), 1.4, k + 4)
-    this.cycleTools('designer', T(0.4), T(35.0), 3.7, k)
-
-    // backend calls a meeting
-    this.at(T(13.0), () => {
-      meetingId = this.startMeeting('backend', v.topic, v.agenda, ['frontend', 'reviewer'])
-      for (const key of ['backend', 'frontend', 'reviewer'])
-        this.setStatus(key, 'working', { kind: 'message', label: v.topic })
-    })
-    // Everyone is seated by about 23 s (a calm walk across the floor); the talk starts then.
-    this.at(T(23.8), () => this.roomMessage('frontend', meetingId, v.lines[0]))
-    this.at(T(26.4), () => this.roomMessage('backend', meetingId, v.lines[1]))
-    this.at(T(27.0), () => {
-      const name = k % 3 === 2 ? 'CHANGELOG.md' : 'orders.openapi.yaml'
-      const meta = this.artifact(
-        'backend',
-        name,
-        name.endsWith('.md') ? 'text/markdown' : 'application/yaml',
-        name.endsWith('.md')
-          ? '## 1.4\n\n- /orders v2 behind the v2 header\n- Migration 0042 adds orders.currency\n'
-          : ORDERS_YAML,
-        meetingId,
-        'cursor pagination, currency',
-      )
-      this.roomMessage('backend', meetingId, `Shared ${meta.name} v${meta.version}`, true, {
-        type: 'artifact',
-        artifact: {
-          name: meta.name,
-          version: meta.version,
-          mime: meta.mime,
-          size: meta.size,
-          sha256: meta.sha256,
-        },
-      })
-    })
-    this.at(T(29.4), () => this.roomMessage('reviewer', meetingId, v.lines[2]))
-    this.at(T(32.0), () => this.roomMessage('backend', meetingId, v.lines[3]))
-    this.at(T(34.2), () => {
-      this.endMeeting(meetingId, v.summary, 'ended')
-    })
-    this.cycleTools('backend', T(36.5), T(LOOP), 3.4, k + 1)
-    this.cycleTools('frontend', T(36.5), T(LOOP), 3.6, k + 3)
-    this.at(T(35.0), () => this.setStatus('designer', 'working', { kind: 'think', label: 'spacing scale' }))
-    this.cycleTools('designer', T(36.6), T(39.0), 3.9, k + 2)
-    // A permission prompt in designer's own terminal: shown in the office, answered there.
-    let terminalId = ''
-    this.at(T(39.0), () => {
-      terminalId = this.requestApproval(
-        'designer',
-        'Bash',
-        'Install a package',
-        'npm install sharp@0.34',
-        ['Network access'],
-        'terminal',
-        false,
-      )
-      const a = this.approvals.get(terminalId)
-      if (a) this.emit({ t: 'approval.update', approval: { ...a } })
-      this.setStatus('designer', 'waiting', { kind: 'bash', label: 'npm install sharp' })
-    })
-    this.at(T(42.6), () => {
-      const a = this.approvals.get(terminalId)
-      if (a?.status === 'pending') {
-        a.status = 'cancelled'
-        a.decidedAt = this.wall()
-        a.decidedBy = 'device'
-        this.emit({ t: 'approval.update', approval: { ...a } })
-      }
-      this.setStatus('designer', 'working', { kind: 'bash', label: 'npm install sharp' })
-    })
-    this.cycleTools('designer', T(44.2), T(LOOP), 3.9, k + 3)
-    this.cycleTools('reviewer', T(36.0), T(45.6), 3.5, k + 3)
-    // reviewer clocks off and walks out; gone before the next loop brings it back
-    this.at(T(45.6), () => this.setOnline('reviewer', false))
-
-    // db-migrator wakes, needs an approval, migrates, goes idle
-    this.at(T(19.0), () => this.setStatus('db-migrator', 'working', TOOLS['db-migrator']?.[0]))
-    this.at(T(20.3), () => this.setStatus('db-migrator', 'working', TOOLS['db-migrator']?.[1]))
-    this.at(T(21.2), () => {
-      approvalId = this.requestApproval(
-        'db-migrator',
-        'Bash',
-        'Apply migration 0042 to the orders table',
-        'ALTER TABLE orders ADD COLUMN currency char(3)',
-        ['Schema change on a shared database', 'Requested during a turn started by backend@frankfurt-api'],
-        'blocking',
-      )
-      this.setStatus('db-migrator', 'waiting', { kind: 'bash', label: 'migrate up' })
-    })
-    // Nobody clicked: the demo approves on the operator's behalf, like `officemates demo` does.
-    this.at(T(27.2), () => {
-      if (this.decide(approvalId, 'allow')) this.afterDecision('db-migrator', 'allow')
-    })
-    this.at(T(38.0), () => this.setStatus('db-migrator', 'idle', undefined, 'applied 0042_orders_currency'))
-
-    // periodic stats
-    for (let t = 5; t <= LOOP; t += 5) this.at(T(t), () => this.emit({ t: 'stats', stats: this.stats() }))
-  }
-
-  private afterDecision(key: string, decision: 'allow' | 'deny'): void {
-    if (decision === 'allow') this.setStatus(key, 'working', { kind: 'bash', label: 'migrate up' })
-    else this.setStatus(key, 'idle', undefined, 'migration denied')
-  }
-
-  // ---------- operator frames ----------
-
-  /** Applies an operator frame at time t and returns the frames it causes (including scheduled replies). */
-  handle(frame: UiToHubFrame, t: number): TimedFrame[] {
-    this.advanceTo(t)
-    switch (frame.t) {
-      case 'ping':
-        break
-      case 'approval.decide': {
-        const a = this.approvals.get(frame.approvalId)
-        if (!a) this.emit({ t: 'toast', level: 'error', text: 'unknown approval' })
-        else if (a.status !== 'pending')
-          this.emit({ t: 'toast', level: 'error', text: `this approval is already ${a.status}` })
-        else if (a.kind === 'terminal')
-          this.emit({ t: 'toast', level: 'error', text: "this approval is answered in the agent's terminal" })
-        else if (this.decide(frame.approvalId, frame.decision)) {
-          const key = this.keyOf(a.agentId)
-          if (key) this.afterDecision(key, frame.decision)
-          this.audit.push({
-            seq: this.audit.length + 1,
-            ts: this.wall(),
-            actor: 'operator',
-            action: 'approval.decide',
-            target: a.approvalId,
-            detail: { decision: frame.decision, tool: a.tool },
-          })
-        }
-        break
-      }
-      case 'operator.say':
-        this.operatorSay(frame.to, frame.text)
-        break
-      case 'meeting.end': {
-        const m = this.meetings.get(frame.meetingId)
-        if (m && m.status !== 'ended') this.endMeeting(frame.meetingId, undefined, 'operator')
-        break
-      }
-      case 'meeting.resume': {
-        const m = this.meetings.get(frame.meetingId)
-        if (m && m.status === 'paused') {
-          m.status = 'active'
-          this.emit({ t: 'meeting.update', meeting: structuredClone(m) })
-        }
-        break
-      }
-      case 'control':
-        this.policy = { ...this.policy, paused: frame.action === 'pause' }
-        this.emit({ t: 'policy', policy: this.policy })
-        this.emit({
-          t: 'toast',
-          level: 'info',
-          text: frame.action === 'pause' ? 'All agents paused' : 'Agents resumed',
-        })
-        break
-      case 'policy.set':
-        this.policy = {
-          ...this.policy,
-          ...(frame.patch.defaultLevel ? { defaultLevel: frame.patch.defaultLevel } : {}),
-          ...(frame.patch.operatorTrust ? { operatorTrust: frame.patch.operatorTrust } : {}),
-          ...(frame.patch.meeting ? { meeting: frame.patch.meeting } : {}),
-          ...(frame.patch.rate ? { rate: frame.patch.rate } : {}),
-        }
-        this.emit({ t: 'policy', policy: this.policy })
-        break
-      case 'agent.level': {
-        const a = this.agents.get(frame.agentId)
-        if (a) {
-          a.level = frame.level
-          this.policy = { ...this.policy, agents: { ...this.policy.agents, [frame.agentId]: frame.level } }
-          this.emit({ t: 'policy', policy: this.policy })
-          this.emit({ t: 'agent.update', agent: { ...a } })
-        }
-        break
-      }
-    }
-    const out = this.out
-    this.out = []
-    return out
-  }
-
-  private advanceTo(t: number): void {
-    const pending = this.advance(t)
-    this.out = pending
-  }
-
-  private operatorSay(to: Target, text: string): void {
-    const now = this.wall()
-    if (to.kind === 'agent') {
-      const target = this.agents.get(to.agentId)
-      if (!target) return
-      this.push(
-        {
-          v: 1,
-          id: this.messageId(),
-          ts: now,
-          from: { kind: 'operator', operatorId: this.operatorId },
-          to,
-          type: 'chat',
-          text,
-          sig: this.sig(),
-          fromLabel: 'operator',
-          toLabel: target.handle,
-        },
-        true,
-      )
-      const key = this.keyOf(to.agentId)
-      if (key && target.online)
-        this.at(this.now + 2.4, () => {
-          this.push(
-            {
-              v: 1,
-              id: this.messageId(),
-              ts: this.wall(),
-              from: this.principal(key),
-              to: { kind: 'agent', agentId: target.agentId },
-              type: 'chat',
-              text: 'Got it, on it.',
-              sig: this.sig(),
-              fromLabel: target.handle,
-              toLabel: 'operator',
-            },
-            true,
-          )
-        })
-      return
-    }
-    const m = this.meetings.get(to.roomId)
-    if (!m || m.status === 'ended') {
-      this.emit({ t: 'toast', level: 'error', text: 'this meeting has ended' })
-      return
-    }
-    if (!m.members.some((x) => x.kind === 'operator'))
-      m.members.push({ kind: 'operator', id: this.operatorId, joinedAt: now })
-    this.push(
-      {
-        v: 1,
-        id: this.messageId(),
-        ts: now,
-        from: { kind: 'operator', operatorId: this.operatorId },
-        to,
-        type: 'chat',
-        text,
-        sig: this.sig(),
-        fromLabel: 'operator',
-        toLabel: m.topic,
-        roomTopic: m.topic,
-      },
-      true,
-    )
-    this.emit({ t: 'meeting.update', meeting: structuredClone(m) })
-    const host =
-      m.createdBy.kind === 'agent' ? this.keyOf((m.createdBy as { agentId: string }).agentId) : undefined
-    if (host)
-      this.at(this.now + 2.2, () => {
-        if (m.status !== 'ended') this.roomMessage(host, m.meetingId, 'Noted, thanks.')
-      })
+    const name = o.keyOf(a.agentId)
+    if (name) afterDecision(o, name, allowed)
   }
 
   // ---------- REST ----------
 
   rest(method: string, path: string, body: unknown, t: number): RestResponse {
-    this.advanceTo(t)
+    this.runTo(t)
     const url = new URL(path, 'http://fixture.invalid')
-    const p = url.pathname
-    let m: RegExpExecArray | null
-    if (p === '/api/session')
+    const route = `${method} ${url.pathname}`
+    const input = (body ?? {}) as Record<string, unknown>
+    const o = this.office
+    const json = (value: unknown, status = 200): RestResponse => ({ status, body: value })
+    const missing = (what: string) =>
+      json({ error: { code: 'not_found', message: `This ${what} does not exist.` } }, 404)
+
+    switch (route) {
+      case 'GET /api/session': {
+        const { id, name, version } = o.hub
+        return json({ authenticated: true, hub: { id, name, version }, demo: true })
+      }
+      case 'POST /api/login':
+      case 'POST /api/logout':
+        return json({ ok: true })
+      case 'GET /api/sessions':
+        return json({ sessions: this.sessions() })
+      case 'POST /api/sessions/sign-out-others':
+        return json({ signedOut: 1 })
+      case 'POST /api/login-links':
+        return json({
+          url: `https://office.example.test/login#t=${pick(o.rnd, B64U, 43)}`,
+          expiresAt: this.wall() + 10 * 60_000,
+        })
+      case 'GET /api/invites':
+        return json({ invites: this.invites })
+      case 'POST /api/invites':
+        return json(this.invite(input))
+      case 'GET /api/links':
+        return json({ links: o.links })
+      case 'POST /api/links':
+        return this.createLink(input)
+      case 'GET /api/machines':
+        return json({ machines: [...o.machines.values()] })
+      case 'GET /api/messages':
+        return json(this.history(url.searchParams))
+      case 'GET /api/audit':
+        return json({ rows: [...this.audit].reverse(), chainOk: true })
+    }
+    let m = /^POST \/api\/machines\/([^/]+)\/(approve|revoke|rename)$/.exec(route)
+    if (m) return this.changeMachine(m[1] ?? '', m[2] ?? '', input) ?? missing('computer')
+    m = /^POST \/api\/invites\/([^/]+)\/revoke$/.exec(route)
+    if (m) {
+      this.invites = this.invites.filter((i) => i.id !== m?.[1])
+      return json({ ok: true })
+    }
+    if (/^POST \/api\/sessions\/[^/]+\/sign-out$/.test(route)) return json({ ok: true })
+    m = /^POST \/api\/links\/([^/]+?)(\/revoke)?$/.exec(route)
+    if (m) return this.changeLink(m[1] ?? '', m[2] !== undefined, input) ?? missing('connection')
+    m = /^GET \/api\/artifacts\/([^/]+)$/.exec(route)
+    if (m) {
+      const version = url.searchParams.get('version')
+      const file = o.file(decodeURIComponent(m[1] ?? ''), version ? Number(version) : undefined)
+      return file ? json(file) : missing('file')
+    }
+    m = /^GET \/api\/meetings\/([^/]+)\/export$/.exec(route)
+    if (m) {
+      const meeting = o.meetings.get(m[1] ?? '')
+      return meeting ? { status: 200, body: null, text: this.transcript(meeting) } : missing('meeting')
+    }
+    return missing('page')
+  }
+
+  private sessions(): unknown[] {
+    const row = (id: string, browser: string, days: number, current: boolean) => ({
+      id,
+      createdAt: this.wall() - days * 86_400_000,
+      lastSeenAt: this.wall() - (current ? 0 : 3 * 3_600_000),
+      expiresAt: this.wall() + 20 * 86_400_000,
+      address: current ? '127.0.0.1' : '100.64.0.7',
+      browser,
+      current,
+    })
+    return [row('s1', 'Chrome on macOS', 6, true), row('s2', 'Safari on iOS', 2, false)]
+  }
+
+  private invite(input: Record<string, unknown>): unknown {
+    const o = this.office
+    const code = pick(o.rnd, B32, 10).toUpperCase()
+    const display = `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`
+    const ttl = typeof input.ttlMinutes === 'number' ? input.ttlMinutes : 15
+    const expiresAt = this.wall() + ttl * 60_000
+    this.invites.push({
+      id: pick(o.rnd, B32, 12),
+      createdAt: this.wall(),
+      expiresAt,
+      autoApprove: input.autoApprove === true,
+    })
+    return {
+      code: display,
+      expiresAt,
+      joinCommand: `officemates join https://office.example.test ${display}`,
+    }
+  }
+
+  /** The page of a chat that ends before `before`, like GET /api/messages. */
+  private history(q: URLSearchParams): { messages: UiMessage[]; more: boolean } {
+    const id = q.get('id') ?? ''
+    const kind = q.get('view')
+    const view: ChatView =
+      kind === 'agent' || kind === 'meeting' ? { kind, id } : { kind: kind === 'talk' ? 'talk' : 'team' }
+    const all = this.office.messages.filter((m) => belongsTo(m, view))
+    const end = q.has('before') ? all.findIndex((m) => m.id === q.get('before')) : all.length
+    const from = Math.max(0, end - Number(q.get('limit') ?? 50))
+    return { messages: end < 0 ? [] : all.slice(from, end), more: from > 0 && end > 0 }
+  }
+
+  private changeMachine(id: string, action: string, input: Record<string, unknown>): RestResponse | null {
+    const o = this.office
+    const machine = o.machines.get(id)
+    if (!machine) return null
+    const before = machine.name
+    if (action === 'approve') {
+      machine.status = 'approved'
+      this.firstAgent(machine)
+    } else if (action === 'rename') machine.name = String(input.name)
+    else {
+      machine.status = 'revoked'
+      machine.online = false
+      for (const a of o.agents.values())
+        if (a.deviceId === id && a.online) o.setOnline(o.keyOf(a.agentId) ?? '', false)
+    }
+    o.emit({ t: 'machine.update', machine })
+    this.log(`device.${action}`, 'operator', id, { name: before, from: before, to: machine.name })
+    return { status: 200, body: { machine: { ...machine } } }
+  }
+
+  /** Somebody starts a session on the computer that was just let in. */
+  private firstAgent(machine: MachineInfo): void {
+    const o = this.office
+    const name = 'retoucher'
+    if (o.agents.has(o.agentId(name))) return
+    o.after(5, () => {
+      if (machine.status !== 'approved') return
+      o.addAgent({
+        name,
+        machine: machine.name,
+        seat: 0,
+        vendor: 'claude-code',
+        role: 'Product photos',
+        mode: 'interactive',
+        cwd: '/Users/studio/photos',
+        project: 'photos',
+      })
+      o.setOnline(name, true)
+    })
+  }
+
+  private createLink(input: Record<string, unknown>): RestResponse {
+    const o = this.office
+    const name = String(input.name ?? '')
+    if (o.links.some((l) => l.name === name))
       return {
-        status: 200,
-        body: {
-          authenticated: true,
-          hub: { id: this.hub.id, name: this.hub.name, version: this.hub.version },
-          demo: true,
-        },
+        status: 409,
+        body: { error: { code: 'conflict', message: `There is already a connection called ${name}.` } },
       }
-    if (p === '/api/logout') return { status: 200, body: { ok: true } }
-    if (p === '/api/login') return { status: 200, body: { ok: true } }
-    if (p === '/api/invites' && method === 'POST') {
-      const code = pick(this.rnd, B32, 10).toUpperCase()
-      const display = `${code.slice(0, 4)}-${code.slice(4, 8)}-${code.slice(8)}`
-      const ttl = (body as { ttlMinutes?: number } | null)?.ttlMinutes ?? 15
-      return {
-        status: 200,
-        body: {
-          code: display,
-          expiresAt: this.wall() + ttl * 60_000,
-          joinCommand: `officemates join https://office.example.test ${display}`,
-        },
-      }
+    if (!o.machines.has(o.deviceId('mcp')))
+      o.addMachine({ name: 'mcp', hostname: 'hub', platform: LINK_PLATFORM, ageDays: 0 })
+    o.addAgent({
+      name,
+      machine: 'mcp',
+      seat: o.links.length,
+      vendor: 'other',
+      role: '',
+      mode: 'interactive',
+      cwd: '',
+      project: '',
+      status: { state: 'offline', since: this.wall() },
+    })
+    const link: LinkInfo = {
+      linkId: o.id(`link:${name}`, 'l_'),
+      agentId: o.agentId(name),
+      name,
+      peerTalk: input.peerTalk === true,
+      createdAt: this.wall(),
     }
-    if (p === '/api/machines' && method === 'GET')
-      return { status: 200, body: { machines: [...this.machines.values()] } }
-    m = /^\/api\/machines\/([^/]+)\/(approve|revoke|rename)$/.exec(p)
-    if (m && method === 'POST') {
-      const machine = this.machines.get(m[1] ?? '')
-      if (!machine) return { status: 404, body: { error: { code: 'not_found', message: 'unknown machine' } } }
-      if (m[2] === 'approve') machine.status = 'approved'
-      else if (m[2] === 'revoke') {
-        machine.status = 'revoked'
-        machine.online = false
-        for (const a of this.agents.values()) {
-          if (a.deviceId !== machine.deviceId || !a.online) continue
-          a.online = false
-          a.status = { state: 'offline', since: this.wall() }
-          this.emit({ t: 'agent.update', agent: { ...a } })
-        }
-      } else {
-        const name = String((body as { name?: unknown } | null)?.name ?? '')
-          .toLowerCase()
-          .replace(/[^a-z0-9._-]+/g, '-')
-          .slice(0, 48)
-        if (/^[a-z0-9][a-z0-9._-]{0,47}$/.test(name)) machine.name = name
-      }
-      this.emit({ t: 'machine.update', machine: { ...machine } })
-      return { status: 200, body: { machine: { ...machine } } }
-    }
-    m = /^\/api\/artifacts\/([^/]+)$/.exec(p)
-    if (m && method === 'GET') {
-      const name = decodeURIComponent(m[1] ?? '')
-      const v = url.searchParams.get('version')
-      const list = this.artifacts.filter((a) => a.name === name)
-      const meta = v ? list.find((a) => a.version === Number(v)) : list[list.length - 1]
-      if (!meta) return { status: 404, body: { error: { code: 'not_found', message: 'unknown artifact' } } }
-      return {
-        status: 200,
-        body: { artifact: meta, content: this.contents.get(`${meta.name}@${meta.version}`) ?? '' },
-      }
-    }
-    m = /^\/api\/meetings\/([^/]+)\/export$/.exec(p)
-    if (m && method === 'GET') {
-      const meeting = this.meetings.get(m[1] ?? '')
-      if (!meeting) return { status: 404, body: { error: { code: 'not_found', message: 'unknown meeting' } } }
-      const lines = this.messages
-        .filter((x) => x.to.kind === 'room' && x.to.roomId === meeting.meetingId)
-        .map((x) => `- **${x.fromLabel}**: ${x.text}`)
-      const text = `# ${meeting.topic}\n\n${meeting.summary ? `## Summary\n\n${meeting.summary}\n\n` : ''}## Transcript\n\n${lines.join('\n')}\n`
-      return { status: 200, body: null, text }
-    }
-    if (p === '/api/audit' && method === 'GET') {
-      const rows = [...this.audit]
-        .reverse()
-        .map((r) => ({ ...r, prevHash: '0'.repeat(64), hash: 'f'.repeat(64) }))
-      return { status: 200, body: { rows, chainOk: true } }
-    }
-    return { status: 404, body: { error: { code: 'not_found', message: 'no such endpoint' } } }
+    o.links.push(link)
+    o.emit({ t: 'links', links: o.links })
+    // The person pastes the setup into the app, and it connects.
+    o.after(6, () => {
+      if (!o.links.includes(link)) return
+      link.lastUsedAt = this.wall()
+      link.client = 'cursor 2.4'
+      o.emit({ t: 'links', links: o.links })
+      o.setOnline(name, true)
+    })
+    const token = `omk_${pick(o.rnd, B64U, 43)}`
+    return { status: 200, body: { link, token, url: 'https://office.example.test/mcp' } }
+  }
+
+  private changeLink(id: string, revoke: boolean, input: Record<string, unknown>): RestResponse | null {
+    const o = this.office
+    const at = o.links.findIndex((l) => l.linkId === id)
+    const link = o.links[at]
+    if (!link) return null
+    if (revoke) {
+      o.links.splice(at, 1)
+      o.agents.delete(link.agentId)
+      o.emit({ t: 'agent.removed', agentId: link.agentId })
+    } else link.peerTalk = input.peerTalk === true
+    o.emit({ t: 'links', links: o.links })
+    return { status: 200, body: revoke ? { ok: true } : { link } }
+  }
+
+  private transcript(meeting: Meeting): string {
+    const lines = this.office.messages
+      .filter((x) => x.to.kind === 'room' && x.to.roomId === meeting.meetingId)
+      .map((x) => `- **${x.fromLabel}**: ${x.text}`)
+    const summary = meeting.summary ? `## Summary\n\n${meeting.summary}\n\n` : ''
+    return `# ${meeting.topic}\n\n${summary}## Transcript\n\n${lines.join('\n')}\n`
   }
 }

@@ -1,552 +1,87 @@
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import { canonicalJson } from '../shared/canonical'
 import { OfficematesError } from '../shared/errors'
 import type {
   AgentStatus,
   AgentUsage,
   Approval,
-  ApprovalResolution,
   ArtifactMeta,
   Envelope,
   Level,
-  Meeting,
-  Principal,
-  Target,
+  LocalPolicy,
+  MessageRecipient,
   UsageDelta,
-  Vendor,
 } from '../shared/protocol'
 import { AUDIT_GENESIS, type AuditRecord, auditHash, type ChainCheck, verifyAuditRows } from './audit'
+import { DbConnection } from './db-connection'
+import { giveUpMail } from './db-give-up'
+import {
+  type AgentRow,
+  type ArtifactOwner,
+  type ArtifactRecord,
+  type AuditInput,
+  type DeliveryCounts,
+  type DeliveryCursor,
+  type DeviceRow,
+  type InviteRow,
+  json,
+  type LoginLinkRow,
+  type MeetingEndReason,
+  type MemberRow,
+  num,
+  optJson,
+  optNum,
+  optStr,
+  type Party,
+  partyPath,
+  type RoomRow,
+  type RoomStatus,
+  type SessionRow,
+  type StalledDelivery,
+  type StoredMessage,
+  statusJson,
+  str,
+  toAgent,
+  toApproval,
+  toArtifactMeta,
+  toAudit,
+  toDevice,
+  toInvite,
+  toLoginLink,
+  toMember,
+  toRecipient,
+  toRoom,
+  toSession,
+  toStoredMessage,
+  type UndeliveredMessage,
+  type UndeliveredPageItem,
+} from './db-rows'
+import { getMeta, migrate, setMeta } from './db-schema'
 import { databaseClass } from './sqlite'
+import { TEAM_DM_KEY } from './team'
 
-// Every SQL statement the hub runs lives in this file.
+export * from './db-rows'
 
 export const DB_FILE = 'hub.db'
-export const SCHEMA_VERSION = 1
-
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS meta (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS devices (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  public_key TEXT NOT NULL UNIQUE,
-  fingerprint TEXT NOT NULL,
-  hostname TEXT NOT NULL,
-  platform TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'revoked')),
-  version TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  approved_at INTEGER,
-  revoked_at INTEGER,
-  last_seen_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS invites (
-  code_hash TEXT PRIMARY KEY,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  used_at INTEGER,
-  used_by TEXT,
-  auto_approve INTEGER NOT NULL,
-  created_by TEXT NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS agents (
-  id TEXT PRIMARY KEY,
-  device_id TEXT NOT NULL REFERENCES devices(id),
-  name TEXT NOT NULL,
-  role TEXT,
-  vendor TEXT NOT NULL,
-  mode TEXT NOT NULL,
-  cwd TEXT,
-  project TEXT,
-  model TEXT,
-  tools INTEGER NOT NULL,
-  seat INTEGER NOT NULL,
-  level TEXT,
-  created_at INTEGER NOT NULL,
-  last_seen_at INTEGER NOT NULL,
-  online INTEGER NOT NULL,
-  status_json TEXT NOT NULL,
-  UNIQUE (device_id, name)
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS rooms (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('dm', 'meeting')),
-  dm_key TEXT UNIQUE,
-  topic TEXT,
-  agenda TEXT,
-  created_by_json TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'ended')),
-  turns INTEGER NOT NULL DEFAULT 0,
-  max_turns INTEGER NOT NULL,
-  deadline INTEGER NOT NULL,
-  last_message_at INTEGER NOT NULL,
-  summary TEXT,
-  ended_at INTEGER,
-  end_reason TEXT,
-  warned INTEGER NOT NULL DEFAULT 0,
-  paused_at INTEGER,
-  loop_floor INTEGER NOT NULL DEFAULT 0
-) STRICT;
-CREATE INDEX IF NOT EXISTS rooms_kind_status ON rooms (kind, status);
-
-CREATE TABLE IF NOT EXISTS room_members (
-  room_id TEXT NOT NULL REFERENCES rooms(id),
-  member_kind TEXT NOT NULL CHECK (member_kind IN ('agent', 'operator')),
-  member_id TEXT NOT NULL,
-  joined_at INTEGER NOT NULL,
-  left_at INTEGER,
-  PRIMARY KEY (room_id, member_kind, member_id)
-) STRICT;
-CREATE INDEX IF NOT EXISTS room_members_member ON room_members (member_kind, member_id);
-
-CREATE TABLE IF NOT EXISTS messages (
-  id TEXT PRIMARY KEY,
-  room_id TEXT REFERENCES rooms(id),
-  from_json TEXT NOT NULL,
-  to_json TEXT NOT NULL,
-  type TEXT NOT NULL,
-  reply_to TEXT,
-  text TEXT NOT NULL,
-  artifact_json TEXT,
-  redactions_json TEXT,
-  sig TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  received_at INTEGER NOT NULL,
-  from_agent TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS messages_room ON messages (room_id, received_at);
-CREATE INDEX IF NOT EXISTS messages_received ON messages (received_at);
-
-CREATE TABLE IF NOT EXISTS deliveries (
-  message_id TEXT NOT NULL REFERENCES messages(id),
-  device_id TEXT NOT NULL,
-  agent_id TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  sent_at INTEGER,
-  acked_at INTEGER,
-  stalled_at INTEGER,
-  PRIMARY KEY (message_id, agent_id)
-) STRICT;
-CREATE INDEX IF NOT EXISTS deliveries_device_open ON deliveries (device_id, acked_at);
-
-CREATE TABLE IF NOT EXISTS artifacts (
-  name TEXT NOT NULL,
-  version INTEGER NOT NULL,
-  mime TEXT NOT NULL,
-  size INTEGER NOT NULL,
-  sha256 TEXT NOT NULL,
-  content BLOB NOT NULL,
-  by_json TEXT NOT NULL,
-  room_id TEXT,
-  note TEXT,
-  sig TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  PRIMARY KEY (name, version)
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS approvals (
-  id TEXT PRIMARY KEY,
-  device_id TEXT NOT NULL,
-  agent_id TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  tool TEXT NOT NULL,
-  summary TEXT NOT NULL,
-  detail TEXT NOT NULL,
-  reasons_json TEXT NOT NULL,
-  triggered_by TEXT,
-  status TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  decided_at INTEGER,
-  decided_by TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, expires_at);
-
-CREATE TABLE IF NOT EXISTS operator_sessions (
-  id_hash TEXT PRIMARY KEY,
-  created_at INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL,
-  last_seen_at INTEGER NOT NULL
-) STRICT;
-
-CREATE TABLE IF NOT EXISTS audit (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts INTEGER NOT NULL,
-  actor TEXT NOT NULL,
-  action TEXT NOT NULL,
-  target TEXT,
-  detail_json TEXT NOT NULL,
-  prev_hash TEXT NOT NULL,
-  hash TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS usage (
-  day TEXT NOT NULL,
-  agent_id TEXT NOT NULL,
-  input INTEGER NOT NULL DEFAULT 0,
-  output INTEGER NOT NULL DEFAULT 0,
-  cache_read INTEGER NOT NULL DEFAULT 0,
-  cache_write INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (day, agent_id)
-) STRICT;
-`
-
-// ---------- row shapes ----------
-
-export type DeviceStatus = 'pending' | 'approved' | 'revoked'
-export type RoomStatus = 'active' | 'paused' | 'ended'
-export type MeetingEndReason = NonNullable<Meeting['endReason']>
-
-export interface DeviceRow {
-  id: string
-  name: string
-  publicKey: string
-  fingerprint: string
-  hostname: string
-  platform: string
-  status: DeviceStatus
-  version: string
-  createdAt: number
-  approvedAt: number | null
-  revokedAt: number | null
-  lastSeenAt: number
-}
-
-export interface InviteRow {
-  codeHash: string
-  createdAt: number
-  expiresAt: number
-  usedAt: number | null
-  usedBy: string | null
-  autoApprove: boolean
-  createdBy: string
-}
-
-export interface AgentRow {
-  id: string
-  deviceId: string
-  name: string
-  role: string | null
-  vendor: Vendor
-  mode: 'interactive' | 'resident'
-  cwd: string | null
-  project: string | null
-  model: string | null
-  tools: boolean
-  seat: number
-  /** Operator override; null = policy default. */
-  level: Level | null
-  createdAt: number
-  lastSeenAt: number
-  online: boolean
-  status: AgentStatus
-}
-
-export interface RoomRow {
-  id: string
-  kind: 'dm' | 'meeting'
-  dmKey: string | null
-  topic: string | null
-  agenda: string | null
-  createdBy: Principal
-  createdAt: number
-  status: RoomStatus
-  turns: number
-  maxTurns: number
-  deadline: number
-  lastMessageAt: number
-  summary: string | null
-  endedAt: number | null
-  endReason: MeetingEndReason | null
-  warned: boolean
-  pausedAt: number | null
-  /** Loop detection only looks at agent messages received after this time. */
-  loopFloor: number
-}
-
-export interface MemberRow {
-  roomId: string
-  kind: 'agent' | 'operator'
-  id: string
-  joinedAt: number
-  leftAt: number | null
-}
-
-export interface StoredMessage {
-  envelope: Envelope
-  roomId: string | null
-  receivedAt: number
-}
-
-/** Per-message delivery counts (see DeliveryStatus in the protocol). */
-export interface DeliveryCounts {
-  recipients: number
-  delivered: number
-  acked: number
-  stalled: number
-}
-
-/** A delivery that just passed the stall threshold. */
-export interface StalledDelivery {
-  messageId: string
-  agentId: string
-  deviceId: string
-  sent: boolean
-}
-
-export interface UndeliveredMessage extends StoredMessage {
-  roomKind: 'dm' | 'meeting' | null
-  roomStatus: RoomStatus | null
-  roomTopic: string | null
-}
-
-export interface DeliveryCursor {
-  receivedAt: number
-  rowid: number
-}
-
-export interface UndeliveredPageItem extends UndeliveredMessage, DeliveryCursor {
-  /** The device's agents the message is still waiting for. */
-  recipients: string[]
-}
-
-export interface ArtifactRecord {
-  meta: ArtifactMeta
-  content: string
-  sig: string
-}
-
-export interface SessionRow {
-  idHash: string
-  createdAt: number
-  expiresAt: number
-  lastSeenAt: number
-}
-
-export interface AuditInput {
-  ts: number
-  actor: string
-  action: string
-  target?: string | null
-  detail?: Record<string, unknown>
-}
-
-type Row = Record<string, unknown>
 
 /** Number.MAX_SAFE_INTEGER, inlined into SQL. */
 const MAX_SAFE = 9007199254740991
-
-// ---------- value helpers ----------
-
-const str = (v: unknown): string => (typeof v === 'string' ? v : String(v ?? ''))
-const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v ?? 0))
-const optStr = (v: unknown): string | null => (typeof v === 'string' ? v : null)
-const optNum = (v: unknown): number | null => (typeof v === 'number' ? v : null)
-const json = <T>(v: unknown): T => JSON.parse(str(v)) as T
-const optJson = <T>(v: unknown): T | undefined => (typeof v === 'string' ? (JSON.parse(v) as T) : undefined)
-
-function toDevice(r: Row): DeviceRow {
-  return {
-    id: str(r.id),
-    name: str(r.name),
-    publicKey: str(r.public_key),
-    fingerprint: str(r.fingerprint),
-    hostname: str(r.hostname),
-    platform: str(r.platform),
-    status: str(r.status) as DeviceStatus,
-    version: str(r.version),
-    createdAt: num(r.created_at),
-    approvedAt: optNum(r.approved_at),
-    revokedAt: optNum(r.revoked_at),
-    lastSeenAt: num(r.last_seen_at),
-  }
-}
-
-function toAgent(r: Row): AgentRow {
-  return {
-    id: str(r.id),
-    deviceId: str(r.device_id),
-    name: str(r.name),
-    role: optStr(r.role),
-    vendor: str(r.vendor) as Vendor,
-    mode: str(r.mode) as AgentRow['mode'],
-    cwd: optStr(r.cwd),
-    project: optStr(r.project),
-    model: optStr(r.model),
-    tools: num(r.tools) === 1,
-    seat: num(r.seat),
-    level: optStr(r.level) as Level | null,
-    createdAt: num(r.created_at),
-    lastSeenAt: num(r.last_seen_at),
-    online: num(r.online) === 1,
-    status: json<AgentStatus>(r.status_json),
-  }
-}
-
-function toRoom(r: Row): RoomRow {
-  return {
-    id: str(r.id),
-    kind: str(r.kind) as RoomRow['kind'],
-    dmKey: optStr(r.dm_key),
-    topic: optStr(r.topic),
-    agenda: optStr(r.agenda),
-    createdBy: json<Principal>(r.created_by_json),
-    createdAt: num(r.created_at),
-    status: str(r.status) as RoomStatus,
-    turns: num(r.turns),
-    maxTurns: num(r.max_turns),
-    deadline: num(r.deadline),
-    lastMessageAt: num(r.last_message_at),
-    summary: optStr(r.summary),
-    endedAt: optNum(r.ended_at),
-    endReason: optStr(r.end_reason) as MeetingEndReason | null,
-    warned: num(r.warned) === 1,
-    pausedAt: optNum(r.paused_at),
-    loopFloor: num(r.loop_floor),
-  }
-}
-
-function toMember(r: Row): MemberRow {
-  return {
-    roomId: str(r.room_id),
-    kind: str(r.member_kind) as MemberRow['kind'],
-    id: str(r.member_id),
-    joinedAt: num(r.joined_at),
-    leftAt: optNum(r.left_at),
-  }
-}
-
-function toEnvelope(r: Row): Envelope {
-  const env: Envelope = {
-    v: 1,
-    id: str(r.id),
-    ts: num(r.ts),
-    from: json<Principal>(r.from_json),
-    to: json<Target>(r.to_json),
-    type: str(r.type) as Envelope['type'],
-    text: str(r.text),
-    sig: str(r.sig),
-  }
-  const replyTo = optStr(r.reply_to)
-  if (replyTo !== null) env.replyTo = replyTo
-  const artifact = optJson<NonNullable<Envelope['artifact']>>(r.artifact_json)
-  if (artifact) env.artifact = artifact
-  const redactions = optJson<NonNullable<Envelope['redactions']>>(r.redactions_json)
-  if (redactions) env.redactions = redactions
-  return env
-}
-
-function toStoredMessage(r: Row): StoredMessage {
-  return { envelope: toEnvelope(r), roomId: optStr(r.room_id), receivedAt: num(r.received_at) }
-}
-
-function toArtifactMeta(r: Row): ArtifactMeta {
-  const meta: ArtifactMeta = {
-    name: str(r.name),
-    version: num(r.version),
-    mime: str(r.mime),
-    size: num(r.size),
-    sha256: str(r.sha256),
-    by: json<Principal>(r.by_json),
-    createdAt: num(r.created_at),
-  }
-  const roomId = optStr(r.room_id)
-  if (roomId !== null) meta.roomId = roomId
-  const note = optStr(r.note)
-  if (note !== null) meta.note = note
-  return meta
-}
-
-function toApproval(r: Row): Approval {
-  const a: Approval = {
-    approvalId: str(r.id),
-    agentId: str(r.agent_id),
-    kind: str(r.kind) as Approval['kind'],
-    tool: str(r.tool),
-    summary: str(r.summary),
-    detail: str(r.detail),
-    reasons: json<string[]>(r.reasons_json),
-    expiresAt: num(r.expires_at),
-    deviceId: str(r.device_id),
-    status: str(r.status) as Approval['status'],
-    createdAt: num(r.created_at),
-  }
-  const triggeredBy = optStr(r.triggered_by)
-  if (triggeredBy !== null) a.triggeredBy = triggeredBy
-  const decidedAt = optNum(r.decided_at)
-  if (decidedAt !== null) a.decidedAt = decidedAt
-  const decidedBy = optStr(r.decided_by)
-  if (decidedBy !== null) a.decidedBy = decidedBy
-  const resolution = approvalResolution(a)
-  if (resolution) a.resolution = resolution
-  return a
-}
-
-/**
- * Why a settled approval ended. Machines cancel a terminal approval once the user answered the permission
- * prompt in the terminal, and a blocking one when the agent no longer waits for it (turn interrupted,
- * session gone); the hub cancels on its own only when it revokes the machine.
- */
-export function approvalResolution(
-  a: Pick<Approval, 'kind' | 'status' | 'decidedBy'>,
-): ApprovalResolution | undefined {
-  switch (a.status) {
-    case 'pending':
-      return undefined
-    case 'allowed':
-      return 'allowed by operator'
-    case 'denied':
-      return 'denied by operator'
-    case 'expired':
-      return 'expired'
-    case 'cancelled':
-      if (a.decidedBy === 'system') return 'machine revoked'
-      return a.kind === 'terminal' ? 'answered in terminal' : 'withdrawn by agent'
-  }
-}
-
-function toAudit(r: Row): AuditRecord {
-  return {
-    seq: num(r.seq),
-    ts: num(r.ts),
-    actor: str(r.actor),
-    action: str(r.action),
-    target: optStr(r.target),
-    detail: json<Record<string, unknown>>(r.detail_json),
-    prevHash: str(r.prev_hash),
-    hash: str(r.hash),
-  }
-}
-
-const statusJson = (s: AgentStatus): string => JSON.stringify(s)
 
 export function dbPath(dataDir: string): string {
   return join(dataDir, DB_FILE)
 }
 
-// ---------- database ----------
-
-export class HubDb {
+/** The hub's database: one method per question the hub asks. */
+export class HubDb extends DbConnection {
   /** Called with the newest audit row this connection appended, once it is committed. */
   onAuditAppended: ((head: { seq: number; hash: string }) => void) | undefined
-  private readonly statements = new Map<string, StatementSync>()
-  private depth = 0
-  private closed = false
   private pendingAuditHead: { seq: number; hash: string } | undefined
 
-  private constructor(
-    private readonly db: DatabaseSync,
-    readonly path: string,
-  ) {}
+  private constructor(db: DatabaseSync, path: string) {
+    super(db, path)
+  }
 
   /**
    * Opens (and migrates) the hub database. `create: false` refuses to create a missing database,
@@ -556,155 +91,35 @@ export class HubDb {
     const path = dbPath(dataDir)
     const isNew = !existsSync(path)
     if (isNew && !opts.create) {
-      throw new OfficematesError('not_found', `no hub data in ${dataDir} (start the hub there first)`)
+      throw new OfficematesError('not_found', `there is no office in ${dataDir} (start one there first)`)
     }
     if (isNew) mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     const Database = databaseClass()
-    const raw = new Database(path)
-    const hubDb = new HubDb(raw, path)
+    const hubDb = new HubDb(new Database(path), path)
     try {
-      raw.exec('PRAGMA busy_timeout = 5000')
-      raw.exec('PRAGMA journal_mode = WAL')
-      raw.exec('PRAGMA synchronous = NORMAL')
-      raw.exec('PRAGMA foreign_keys = ON')
-      hubDb.restrictPermissions()
-      hubDb.migrate()
+      hubDb.configure()
+      migrate(hubDb)
     } catch (e) {
-      raw.close()
+      hubDb.close()
       throw e
     }
     return hubDb
   }
 
-  private restrictPermissions(): void {
-    // The database holds the hub's private key: owner-only, including the WAL side files.
-    for (const suffix of ['', '-wal', '-shm']) {
-      const p = this.path + suffix
-      try {
-        if (existsSync(p)) chmodSync(p, 0o600)
-      } catch {
-        // Best effort (e.g. a read-only bind mount); the data dir itself is 0700.
-      }
-    }
-  }
-
-  private migrate(): void {
-    this.db.exec(SCHEMA)
-    // Added after v0.1's first schema. A nullable column is invisible to older builds, so the schema
-    // version stays and an older hub still opens this database.
-    const hasStalledAt = () =>
-      this.all('PRAGMA table_info(deliveries)').some((r) => str(r.name) === 'stalled_at')
-    if (!hasStalledAt()) {
-      try {
-        this.db.exec('ALTER TABLE deliveries ADD COLUMN stalled_at INTEGER')
-      } catch (e) {
-        // Another process (a CLI command on the same data dir) may have added it a moment ago.
-        if (!hasStalledAt()) throw e
-      }
-    }
-    this.db.exec(
-      `CREATE INDEX IF NOT EXISTS deliveries_waiting ON deliveries (created_at)
-       WHERE acked_at IS NULL AND stalled_at IS NULL`,
-    )
-    this.db.exec(
-      'CREATE INDEX IF NOT EXISTS deliveries_agent_open ON deliveries (agent_id) WHERE acked_at IS NULL',
-    )
-    const current = this.getMeta('schema_version')
-    if (current === undefined) this.setMeta('schema_version', String(SCHEMA_VERSION))
-    else if (Number(current) > SCHEMA_VERSION) {
-      throw new OfficematesError(
-        'conflict',
-        `hub database schema v${current} is newer than this build supports`,
-      )
-    }
-  }
-
-  close(): void {
-    if (this.closed) return
-    this.closed = true
-    this.statements.clear()
-    this.db.close()
-  }
-
-  get isClosed(): boolean {
-    return this.closed
-  }
-
-  private q(sql: string): StatementSync {
-    let s = this.statements.get(sql)
-    if (!s) {
-      s = this.db.prepare(sql)
-      this.statements.set(sql, s)
-    }
-    return s
-  }
-
-  private get(sql: string, params: Record<string, SQLInputValue> = {}): Row | undefined {
-    return this.q(sql).get(params) as Row | undefined
-  }
-
-  private all(sql: string, params: Record<string, SQLInputValue> = {}): Row[] {
-    return this.q(sql).all(params) as Row[]
-  }
-
-  private run(sql: string, params: Record<string, SQLInputValue> = {}): number {
-    return Number(this.q(sql).run(params).changes)
-  }
-
-  /** Runs fn atomically. Nested calls become savepoints. fn must be synchronous. */
-  tx<T>(fn: () => T): T {
-    if (this.depth > 0) {
-      const sp = `sp_${this.depth}`
-      this.db.exec(`SAVEPOINT ${sp}`)
-      this.depth++
-      try {
-        const result = fn()
-        this.db.exec(`RELEASE ${sp}`)
-        return result
-      } catch (e) {
-        this.db.exec(`ROLLBACK TO ${sp}`)
-        this.db.exec(`RELEASE ${sp}`)
-        throw e
-      } finally {
-        this.depth--
-      }
-    }
-    // IMMEDIATE takes the write lock up front, so a CLI process writing at the same time waits
-    // (busy_timeout) instead of failing halfway through.
-    this.db.exec('BEGIN IMMEDIATE')
-    this.depth = 1
-    try {
-      const result = fn()
-      this.db.exec('COMMIT')
-      const head = this.pendingAuditHead
-      this.pendingAuditHead = undefined
-      if (head) this.onAuditAppended?.(head)
-      return result
-    } catch (e) {
-      this.pendingAuditHead = undefined
-      try {
-        this.db.exec('ROLLBACK')
-      } catch {
-        // Already rolled back by SQLite.
-      }
-      throw e
-    } finally {
-      this.depth = 0
-    }
+  protected override onTransactionEnd(committed: boolean): void {
+    const head = this.pendingAuditHead
+    this.pendingAuditHead = undefined
+    if (committed && head) this.onAuditAppended?.(head)
   }
 
   // ---------- meta ----------
 
   getMeta(key: string): string | undefined {
-    const r = this.get('SELECT value FROM meta WHERE key = $key', { key })
-    return r ? str(r.value) : undefined
+    return getMeta(this, key)
   }
 
   setMeta(key: string, value: string): void {
-    this.run(
-      'INSERT INTO meta (key, value) VALUES ($key, $value) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
-      { key, value },
-    )
+    setMeta(this, key, value)
   }
 
   // ---------- devices ----------
@@ -794,6 +209,7 @@ export class HubDb {
   // ---------- invites ----------
 
   insertInvite(i: {
+    id: string
     codeHash: string
     createdAt: number
     expiresAt: number
@@ -801,9 +217,10 @@ export class HubDb {
     createdBy: string
   }) {
     this.run(
-      `INSERT INTO invites (code_hash, created_at, expires_at, used_at, used_by, auto_approve, created_by)
-       VALUES ($codeHash, $createdAt, $expiresAt, NULL, NULL, $autoApprove, $createdBy)`,
+      `INSERT INTO invites (id, code_hash, created_at, expires_at, used_at, used_by, auto_approve, created_by)
+       VALUES ($id, $codeHash, $createdAt, $expiresAt, NULL, NULL, $autoApprove, $createdBy)`,
       {
+        id: i.id,
         codeHash: i.codeHash,
         createdAt: i.createdAt,
         expiresAt: i.expiresAt,
@@ -815,16 +232,31 @@ export class HubDb {
 
   getInvite(codeHash: string): InviteRow | undefined {
     const r = this.get('SELECT * FROM invites WHERE code_hash = $codeHash', { codeHash })
-    if (!r) return undefined
-    return {
-      codeHash: str(r.code_hash),
-      createdAt: num(r.created_at),
-      expiresAt: num(r.expires_at),
-      usedAt: optNum(r.used_at),
-      usedBy: optStr(r.used_by),
-      autoApprove: num(r.auto_approve) === 1,
-      createdBy: str(r.created_by),
-    }
+    return r ? toInvite(r) : undefined
+  }
+
+  /** Invites that can still be used, newest first. */
+  listOpenInvites(now: number): InviteRow[] {
+    return this.all(
+      'SELECT * FROM invites WHERE used_at IS NULL AND expires_at > $now ORDER BY created_at DESC',
+      { now },
+    ).map(toInvite)
+  }
+
+  /** Deletes an unused invite; false when there is none with that id (or it was used). */
+  deleteOpenInvite(id: string): boolean {
+    return this.run('DELETE FROM invites WHERE id = $id AND used_at IS NULL', { id }) === 1
+  }
+
+  /** Deletes every unused invite, expired ones included. Returns how many could still have been used. */
+  deleteOpenInvites(now: number): number {
+    return this.tx(() => {
+      const live = num(
+        this.get('SELECT COUNT(*) AS n FROM invites WHERE used_at IS NULL AND expires_at > $now', { now })?.n,
+      )
+      this.run('DELETE FROM invites WHERE used_at IS NULL')
+      return live
+    })
   }
 
   /** Single use, race-safe: only one caller can flip used_at. */
@@ -886,6 +318,21 @@ export class HubDb {
       { deviceId },
     )
     return r ? toAgent(r) : undefined
+  }
+
+  /** The operator's rename. `renamedFrom` keeps the names a machine that was away may still use. */
+  renameAgent(id: string, name: string, renamedFrom: readonly string[]): void {
+    this.run('UPDATE agents SET name = $name, renamed_from_json = $renamedFrom WHERE id = $id', {
+      id,
+      name,
+      renamedFrom: renamedFrom.length > 0 ? JSON.stringify(renamedFrom) : null,
+    })
+  }
+
+  /** Names the operator replaced since the agent's machine last registered it. */
+  agentRenamedFrom(id: string): string[] {
+    const r = this.get('SELECT renamed_from_json FROM agents WHERE id = $id', { id })
+    return optJson<string[]>(r?.renamed_from_json) ?? []
   }
 
   deleteAgent(id: string): void {
@@ -1045,9 +492,9 @@ export class HubDb {
     return this.all(`SELECT * FROM rooms WHERE kind = 'dm' AND status = 'paused'`).map(toRoom)
   }
 
-  /** Open meetings started by one agent, or by the agents of one machine. */
-  countOpenMeetingsBy(by: { agentId: string } | { deviceId: string }): number {
-    const [path, value] = 'agentId' in by ? ['$.agentId', by.agentId] : ['$.deviceId', by.deviceId]
+  /** Open meetings started by one agent, by the agents of one machine, or by the operator. */
+  countOpenMeetingsBy(by: Party | 'operator'): number {
+    const [path, value] = by === 'operator' ? ['$.kind', by] : partyPath(by)
     return num(
       this.get(
         `SELECT COUNT(*) AS n FROM rooms WHERE kind = 'meeting' AND status IN ('active', 'paused')
@@ -1191,15 +638,6 @@ export class HubDb {
     )
   }
 
-  /** Most recent messages, returned oldest first. */
-  listRecentMessages(limit: number): StoredMessage[] {
-    return this.all(
-      `SELECT * FROM (SELECT rowid AS rid, * FROM messages ORDER BY received_at DESC, rowid DESC LIMIT $limit)
-       ORDER BY received_at, rid`,
-      { limit },
-    ).map(toStoredMessage)
-  }
-
   listRoomMessages(roomId: string): StoredMessage[] {
     return this.all('SELECT * FROM messages WHERE room_id = $roomId ORDER BY received_at, rowid', {
       roomId,
@@ -1226,12 +664,21 @@ export class HubDb {
     )
   }
 
-  insertDelivery(messageId: string, deviceId: string, agentId: string, now: number): void {
+  /** `team`: the message is in the team chat (indexed apart, so one agent's part of it is found fast). */
+  insertDelivery(messageId: string, to: Pick<AgentRow, 'id' | 'deviceId'>, now: number, team: boolean): void {
     this.run(
-      `INSERT OR IGNORE INTO deliveries (message_id, device_id, agent_id, created_at, sent_at, acked_at)
-       VALUES ($messageId, $deviceId, $agentId, $now, NULL, NULL)`,
-      { messageId, deviceId, agentId, now },
+      `INSERT OR IGNORE INTO deliveries (message_id, device_id, agent_id, created_at, sent_at, acked_at, team_at)
+       VALUES ($messageId, $deviceId, $agentId, $now, NULL, NULL, $teamAt)`,
+      { messageId, deviceId: to.deviceId, agentId: to.id, now, teamAt: team ? now : null },
     )
+  }
+
+  /** The message was addressed to this agent, whatever became of it. */
+  hasDelivery(messageId: string, agentId: string): boolean {
+    return !!this.get('SELECT 1 FROM deliveries WHERE message_id = $messageId AND agent_id = $agentId', {
+      messageId,
+      agentId,
+    })
   }
 
   markSent(messageId: string, deviceId: string, now: number): void {
@@ -1242,10 +689,12 @@ export class HubDb {
     )
   }
 
+  /** Also for a message given up in the meantime: the machine had it, and its agent has read it after all. */
   ackDelivery(messageId: string, deviceId: string, now: number): void {
     this.run(
-      `UPDATE deliveries SET acked_at = $now
-       WHERE message_id = $messageId AND device_id = $deviceId AND acked_at IS NULL`,
+      `UPDATE deliveries SET acked_at = $now, given_up_at = NULL
+       WHERE message_id = $messageId AND device_id = $deviceId
+         AND (acked_at IS NULL OR given_up_at IS NOT NULL)`,
       { messageId, deviceId, now },
     )
   }
@@ -1323,30 +772,6 @@ export class HubDb {
     )
   }
 
-  /** Gives up the agent's `count` oldest waiting messages (marked acked); returns their ids. */
-  dropOldestDeliveries(agentId: string, count: number, now: number): string[] {
-    return this.all(
-      `UPDATE deliveries SET acked_at = $now
-       WHERE rowid IN (SELECT rowid FROM deliveries WHERE agent_id = $agentId AND acked_at IS NULL
-                       ORDER BY created_at, rowid LIMIT $count)
-       RETURNING message_id`,
-      { agentId, count, now },
-    ).map((r) => str(r.message_id))
-  }
-
-  /** The operator gives up everything still queued for a machine; returns the message ids. */
-  clearDeviceQueue(deviceId: string, now: number): string[] {
-    const ids = this.all(
-      'SELECT DISTINCT message_id FROM deliveries WHERE device_id = $deviceId AND acked_at IS NULL',
-      { deviceId },
-    ).map((r) => str(r.message_id))
-    this.run('UPDATE deliveries SET acked_at = $now WHERE device_id = $deviceId AND acked_at IS NULL', {
-      deviceId,
-      now,
-    })
-    return ids
-  }
-
   /** Deletes up to `limit` messages received before `before`, with their deliveries. */
   pruneMessages(before: number, limit = 5000): number {
     return this.tx(() => {
@@ -1371,7 +796,7 @@ export class HubDb {
 
   /**
    * Deletes up to `limit` rooms without messages left: meetings that ended before `before` and DM rooms
-   * quiet since then. A DM room comes back on the next message.
+   * quiet since then. A DM room comes back on the next message; the team chat always stays.
    */
   pruneRooms(before: number, limit = 5000): number {
     return this.tx(() => {
@@ -1379,7 +804,7 @@ export class HubDb {
         this.all(
           `SELECT r.id FROM rooms r
            WHERE ((r.kind = 'meeting' AND r.status = 'ended' AND r.ended_at < $before)
-                  OR (r.kind = 'dm' AND r.last_message_at < $before))
+                  OR (r.kind = 'dm' AND r.dm_key != '${TEAM_DM_KEY}' AND r.last_message_at < $before))
              AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room_id = r.id)
            LIMIT $limit`,
           { before, limit },
@@ -1399,25 +824,15 @@ export class HubDb {
     ).map((r) => str(r.device_id))
   }
 
-  /** Drops agent messages held in a paused room since it paused (the room is closing). */
-  dropHeldDeliveries(roomId: string, since: number, now: number): number {
-    return this.run(
-      `UPDATE deliveries SET acked_at = $now
-       WHERE acked_at IS NULL AND sent_at IS NULL AND message_id IN (
-         SELECT id FROM messages WHERE room_id = $roomId AND from_agent IS NOT NULL AND received_at >= $since)`,
-      { roomId, since, now },
-    )
-  }
-
-  /** Delivery counts for the given messages; messages nobody receives are absent. */
+  /** Delivery counts for the given messages; messages nobody receives are absent. One given up is stalled for good. */
   deliveryCounts(messageIds: readonly string[]): Map<string, DeliveryCounts> {
     const out = new Map<string, DeliveryCounts>()
     if (messageIds.length === 0) return out
     const rows = this.all(
       `SELECT message_id, COUNT(*) AS recipients,
-         SUM(CASE WHEN sent_at IS NOT NULL OR acked_at IS NOT NULL THEN 1 ELSE 0 END) AS delivered,
-         SUM(CASE WHEN acked_at IS NOT NULL THEN 1 ELSE 0 END) AS acked,
-         SUM(CASE WHEN acked_at IS NULL AND stalled_at IS NOT NULL THEN 1 ELSE 0 END) AS stalled
+         SUM(sent_at IS NOT NULL OR (acked_at IS NOT NULL AND given_up_at IS NULL)) AS delivered,
+         SUM(acked_at IS NOT NULL AND given_up_at IS NULL) AS acked,
+         SUM(given_up_at IS NOT NULL OR (acked_at IS NULL AND stalled_at IS NOT NULL)) AS stalled
        FROM deliveries WHERE message_id IN (SELECT value FROM json_each($ids))
        GROUP BY message_id`,
       { ids: JSON.stringify(messageIds) },
@@ -1433,10 +848,31 @@ export class HubDb {
     return out
   }
 
+  /** The recipients (at most `max` each) of those of the given messages the operator wrote. */
+  operatorRecipients(messageIds: readonly string[], max: number): Map<string, MessageRecipient[]> {
+    const out = new Map<string, MessageRecipient[]>()
+    if (messageIds.length === 0) return out
+    const rows = this.all(
+      `SELECT d.message_id, d.agent_id, d.sent_at, d.acked_at, d.stalled_at, d.given_up_at
+       FROM deliveries d JOIN messages m ON m.id = d.message_id
+       WHERE d.message_id IN (SELECT value FROM json_each($ids))
+         AND m.from_agent IS NULL AND m.type != 'system'
+       ORDER BY d.rowid`,
+      { ids: JSON.stringify(messageIds) },
+    )
+    for (const r of rows) {
+      const list = out.get(str(r.message_id)) ?? []
+      if (list.length < max) list.push(toRecipient(r))
+      out.set(str(r.message_id), list)
+    }
+    return out
+  }
+
   /**
    * Marks deliveries unacknowledged since `cutoff` (counted from the last push to the machine, else from
-   * when the message was stored) as stalled, once each, and returns them. Agent messages a pause holds
-   * on purpose are left alone.
+   * when the message was stored) as stalled, once each, and returns them. Messages a pause holds on
+   * purpose are left alone: every message while the hub is paused, agent messages in a paused room. So are
+   * those a linked app was given (`handed_at`).
    */
   markStalledDeliveries(cutoff: number, now: number, paused: boolean, limit = 500): StalledDelivery[] {
     return this.all(
@@ -1445,8 +881,9 @@ export class HubDb {
          SELECT d.rowid FROM deliveries d
            JOIN messages m ON m.id = d.message_id
            LEFT JOIN rooms r ON r.id = m.room_id
-         WHERE d.acked_at IS NULL AND d.stalled_at IS NULL AND COALESCE(d.sent_at, d.created_at) <= $cutoff
-           AND NOT (m.from_agent IS NOT NULL AND ($paused = 1 OR r.status = 'paused'))
+         WHERE d.acked_at IS NULL AND d.stalled_at IS NULL AND d.handed_at IS NULL
+           AND COALESCE(d.sent_at, d.created_at) <= $cutoff
+           AND NOT ($paused = 1 OR (m.from_agent IS NOT NULL AND r.status = 'paused'))
          LIMIT $limit)
        RETURNING message_id, agent_id, device_id, sent_at`,
       { cutoff, now, paused: paused ? 1 : 0, limit },
@@ -1505,32 +942,50 @@ export class HubDb {
     return r ? toArtifactMeta(r) : undefined
   }
 
-  listArtifacts(limit: number): ArtifactMeta[] {
+  /** Newest first: everybody's, or those one agent shared. */
+  listArtifacts(limit: number, agentId?: string): ArtifactMeta[] {
     return this.all(
       `SELECT name, version, mime, size, sha256, by_json, room_id, note, created_at FROM artifacts
+       WHERE $agentId IS NULL OR json_extract(by_json, '$.agentId') = $agentId
        ORDER BY created_at DESC, name, version DESC LIMIT $limit`,
-      { limit },
+      { limit, agentId: agentId ?? null },
     ).map(toArtifactMeta)
   }
 
-  /** Bytes of stored artifact versions, of one machine's agents or of everyone. */
-  artifactBytes(deviceId?: string): number {
+  /** Bytes of stored artifact versions, of one party or of everyone. */
+  artifactBytes(by?: Party): number {
+    const [path, value] = by ? partyPath(by) : ['$', null]
     return num(
       this.get(
         `SELECT COALESCE(SUM(size), 0) AS n FROM artifacts
-         WHERE $deviceId IS NULL OR json_extract(by_json, '$.deviceId') = $deviceId`,
-        { deviceId: deviceId ?? null },
+         WHERE $value IS NULL OR json_extract(by_json, $path) = $value`,
+        { path, value },
       )?.n,
     )
   }
 
-  /** Keeps the newest `keep` versions of every artifact name. */
-  pruneArtifactVersions(keep: number): number {
+  /**
+   * Keeps the newest `keep` versions of every artifact name per uploading machine, or linked app (so one
+   * cannot push another's versions out), and never deletes a version a stored message refers to.
+   */
+  pruneArtifactVersions(keep: number, linkMachineId: string | undefined): number {
     return this.run(
       `DELETE FROM artifacts WHERE rowid IN (
-         SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY name ORDER BY version DESC) AS rn
-                            FROM artifacts) WHERE rn > $keep)`,
-      { keep },
+         SELECT v.rid FROM (
+           SELECT a.rowid AS rid, a.name AS vname, a.version AS vversion,
+             ROW_NUMBER() OVER (
+               PARTITION BY a.name, json_extract(a.by_json, '$.deviceId'),
+                 CASE json_extract(a.by_json, '$.deviceId') WHEN $linkMachineId
+                   THEN json_extract(a.by_json, '$.agentId') END
+               ORDER BY a.version DESC) AS rn
+           FROM artifacts a) v
+         WHERE v.rn > $keep
+           AND NOT EXISTS (
+             SELECT 1 FROM messages m
+             WHERE m.artifact_json IS NOT NULL
+               AND json_extract(m.artifact_json, '$.name') = v.vname
+               AND json_extract(m.artifact_json, '$.version') = v.vversion))`,
+      { keep, linkMachineId: linkMachineId ?? null },
     )
   }
 
@@ -1550,14 +1005,119 @@ export class HubDb {
     ).map(toArtifactMeta)
   }
 
+  // ---------- artifact owners ----------
+
+  /** Who first shared a name, and whether the operator lets others add versions. */
+  getArtifactOwner(name: string): ArtifactOwner | undefined {
+    const r = this.get('SELECT * FROM artifact_owners WHERE name = $name', { name })
+    if (!r) return undefined
+    return {
+      deviceId: str(r.device_id),
+      agentId: optStr(r.agent_id),
+      createdAt: num(r.created_at),
+      othersMayAdd: num(r.others_may_add) === 1,
+    }
+  }
+
+  /** Records the first agent to share a name (no-op when the name already has an owner). */
+  claimArtifactName(name: string, by: Pick<AgentRow, 'id' | 'deviceId'>, now: number): void {
+    this.run(
+      `INSERT OR IGNORE INTO artifact_owners (name, device_id, agent_id, created_at, others_may_add)
+       VALUES ($name, $deviceId, $agentId, $now, 0)`,
+      { name, deviceId: by.deviceId, agentId: by.id, now },
+    )
+  }
+
+  setArtifactOthersMayAdd(name: string, allowed: boolean): boolean {
+    return (
+      this.run('UPDATE artifact_owners SET others_may_add = $allowed WHERE name = $name', {
+        name,
+        allowed: allowed ? 1 : 0,
+      }) === 1
+    )
+  }
+
+  /** Frees a name once none of its versions is left. */
+  releaseArtifactNameIfEmpty(name: string): void {
+    this.run(
+      `DELETE FROM artifact_owners WHERE name = $name
+         AND NOT EXISTS (SELECT 1 FROM artifacts WHERE name = $name)`,
+      { name },
+    )
+  }
+
+  // ---------- what machines report, forgotten agents ----------
+
+  /** Stores the local policy a machine reported (undefined clears it). Returns whether it changed. */
+  setDeviceLocalPolicy(id: string, policy: LocalPolicy | undefined): boolean {
+    const value = policy ? canonicalJson(policy) : null
+    return (
+      this.run(
+        `UPDATE devices SET local_policy_json = $value
+         WHERE id = $id AND local_policy_json IS NOT $value`,
+        { id, value },
+      ) === 1
+    )
+  }
+
+  /** The address (per-address limiter key) an approved machine last connected from. */
+  setDeviceAddress(id: string, address: string, now: number): void {
+    this.run('UPDATE devices SET last_address = $address, last_address_at = $now WHERE id = $id', {
+      id,
+      address,
+      now,
+    })
+  }
+
+  /** Addresses approved machines connected from since `since`, oldest first. */
+  recentDeviceAddresses(since: number): { address: string; at: number }[] {
+    return this.all(
+      `SELECT last_address, last_address_at FROM devices
+       WHERE status = 'approved' AND last_address IS NOT NULL AND last_address_at >= $since
+       ORDER BY last_address_at`,
+      { since },
+    ).map((r) => ({ address: str(r.last_address), at: num(r.last_address_at) }))
+  }
+
+  getAgentTombstone(agentId: string): { deviceId: string; removedAt: number } | undefined {
+    const r = this.get('SELECT * FROM agent_tombstones WHERE agent_id = $agentId', { agentId })
+    return r ? { deviceId: str(r.device_id), removedAt: num(r.removed_at) } : undefined
+  }
+
+  /**
+   * Forgets an agent: its row goes, a tombstone keeps its id tied to its machine (no other machine may
+   * register it again), it leaves the meetings it was still in, and what waited for it is given up. Returns
+   * the ids of those messages.
+   */
+  forgetAgent(id: string, now: number): string[] {
+    return this.tx(() => {
+      const agent = this.getAgent(id)
+      if (!agent) return []
+      const unread = giveUpMail(this, id, now)
+      this.run(
+        `INSERT INTO agent_tombstones (agent_id, device_id, removed_at) VALUES ($id, $deviceId, $now)
+         ON CONFLICT (agent_id) DO UPDATE SET removed_at = excluded.removed_at`,
+        { id, deviceId: agent.deviceId, now },
+      )
+      this.run(
+        `UPDATE room_members SET left_at = $now
+         WHERE member_kind = 'agent' AND member_id = $id AND left_at IS NULL
+           AND room_id IN (SELECT id FROM rooms WHERE kind = 'meeting' AND status != 'ended')`,
+        { id, now },
+      )
+      this.run('DELETE FROM agents WHERE id = $id', { id })
+      return unread
+    })
+  }
+
   // ---------- approvals ----------
 
   insertApproval(a: Approval): void {
     this.run(
-      `INSERT INTO approvals (id, device_id, agent_id, kind, tool, summary, detail, reasons_json, triggered_by,
-         status, created_at, expires_at, decided_at, decided_by)
-       VALUES ($id, $deviceId, $agentId, $kind, $tool, $summary, $detail, $reasons, $triggeredBy, $status,
-         $createdAt, $expiresAt, NULL, NULL)`,
+      `INSERT INTO approvals (id, device_id, agent_id, kind, tool, summary, detail, fields_json, complete,
+         input_sha256, reasons_json, triggered_by, triggered_by_label, in_window, status, created_at, expires_at)
+       VALUES ($id, $deviceId, $agentId, $kind, $tool, $summary, $detail, $fields, $complete,
+         $inputSha256, $reasons, $triggeredBy, $triggeredByLabel, $inWindow, $status, $createdAt, $expiresAt)`,
       {
         id: a.approvalId,
         deviceId: a.deviceId,
@@ -1566,8 +1126,13 @@ export class HubDb {
         tool: a.tool,
         summary: a.summary,
         detail: a.detail,
+        fields: a.fields ? JSON.stringify(a.fields) : null,
+        complete: a.complete === undefined ? null : Number(a.complete),
+        inputSha256: a.inputSha256 ?? null,
         reasons: JSON.stringify(a.reasons),
         triggeredBy: a.triggeredBy ?? null,
+        triggeredByLabel: a.triggeredByLabel ?? null,
+        inWindow: a.inWindow ? 1 : null,
         status: a.status,
         createdAt: a.createdAt,
         expiresAt: a.expiresAt,
@@ -1633,37 +1198,124 @@ export class HubDb {
 
   insertSession(s: SessionRow): void {
     this.run(
-      `INSERT INTO operator_sessions (id_hash, created_at, expires_at, last_seen_at)
-       VALUES ($idHash, $createdAt, $expiresAt, $lastSeenAt)`,
-      { idHash: s.idHash, createdAt: s.createdAt, expiresAt: s.expiresAt, lastSeenAt: s.lastSeenAt },
+      `INSERT INTO operator_sessions
+         (id_hash, sid, created_at, expires_at, last_seen_at, address, user_agent)
+       VALUES ($idHash, $sid, $createdAt, $expiresAt, $lastSeenAt, $address, $userAgent)`,
+      {
+        idHash: s.idHash,
+        sid: s.sid,
+        createdAt: s.createdAt,
+        expiresAt: s.expiresAt,
+        lastSeenAt: s.lastSeenAt,
+        address: s.address,
+        userAgent: s.userAgent,
+      },
     )
   }
 
   getSession(idHash: string): SessionRow | undefined {
     const r = this.get('SELECT * FROM operator_sessions WHERE id_hash = $idHash', { idHash })
-    if (!r) return undefined
-    return {
-      idHash: str(r.id_hash),
-      createdAt: num(r.created_at),
-      expiresAt: num(r.expires_at),
-      lastSeenAt: num(r.last_seen_at),
-    }
+    return r ? toSession(r) : undefined
   }
 
-  touchSession(idHash: string, now: number): void {
-    this.run('UPDATE operator_sessions SET last_seen_at = $now WHERE id_hash = $idHash', { idHash, now })
+  /** Sessions that have not ended, most recently used first. */
+  listSessions(now: number): SessionRow[] {
+    return this.all(
+      'SELECT * FROM operator_sessions WHERE expires_at > $now ORDER BY last_seen_at DESC, created_at DESC',
+      { now },
+    ).map(toSession)
+  }
+
+  countLiveSessions(now: number): number {
+    return num(this.get('SELECT COUNT(*) AS n FROM operator_sessions WHERE expires_at > $now', { now })?.n)
+  }
+
+  /**
+   * Marks a use: the session then ends `idleMs` from now, but never later than `maxMs` after sign-in.
+   * A null address keeps the one recorded.
+   */
+  touchSession(idHash: string, now: number, maxMs: number, idleMs: number, address: string | null): void {
+    this.run(
+      `UPDATE operator_sessions SET last_seen_at = $now,
+         expires_at = MIN(created_at + $maxMs, $now + $idleMs),
+         address = COALESCE($address, address)
+       WHERE id_hash = $idHash AND expires_at > $now`,
+      { idHash, now, maxMs, idleMs, address },
+    )
   }
 
   deleteSession(idHash: string): void {
     this.run('DELETE FROM operator_sessions WHERE id_hash = $idHash', { idHash })
   }
 
-  deleteAllSessions(): void {
-    this.run('DELETE FROM operator_sessions')
+  /** The session with this public id, if it still exists; returns its row as it was. */
+  deleteSessionBySid(sid: string): SessionRow | undefined {
+    return this.tx(() => {
+      const r = this.get('SELECT * FROM operator_sessions WHERE sid = $sid', { sid })
+      if (!r) return undefined
+      this.run('DELETE FROM operator_sessions WHERE sid = $sid', { sid })
+      return toSession(r)
+    })
+  }
+
+  /** Every session but one. Returns how many ended. */
+  deleteSessionsExcept(idHash: string): number {
+    return this.run('DELETE FROM operator_sessions WHERE id_hash != $idHash', { idHash })
+  }
+
+  /** Returns how many sessions ended. */
+  deleteAllSessions(): number {
+    return this.run('DELETE FROM operator_sessions')
   }
 
   pruneSessions(now: number): void {
     this.run('DELETE FROM operator_sessions WHERE expires_at <= $now', { now })
+  }
+
+  // ---------- one-time sign-in links ----------
+
+  insertLoginLink(l: { tokenHash: string; createdAt: number; expiresAt: number; createdBy: string }): void {
+    this.run(
+      `INSERT INTO login_links (token_hash, created_at, expires_at, created_by, used_at, used_by)
+       VALUES ($tokenHash, $createdAt, $expiresAt, $createdBy, NULL, NULL)`,
+      { tokenHash: l.tokenHash, createdAt: l.createdAt, expiresAt: l.expiresAt, createdBy: l.createdBy },
+    )
+  }
+
+  getLoginLink(tokenHash: string): LoginLinkRow | undefined {
+    const r = this.get('SELECT * FROM login_links WHERE token_hash = $tokenHash', { tokenHash })
+    return r ? toLoginLink(r) : undefined
+  }
+
+  /** Single use, race-safe: only one caller can flip used_at, and only before the link expires. */
+  useLoginLink(tokenHash: string, now: number, usedBy: string): boolean {
+    return (
+      this.run(
+        `UPDATE login_links SET used_at = $now, used_by = $usedBy
+         WHERE token_hash = $tokenHash AND used_at IS NULL AND expires_at > $now`,
+        { tokenHash, now, usedBy },
+      ) === 1
+    )
+  }
+
+  countOpenLoginLinks(now: number): number {
+    return num(
+      this.get('SELECT COUNT(*) AS n FROM login_links WHERE used_at IS NULL AND expires_at > $now', { now })
+        ?.n,
+    )
+  }
+
+  /** Cancels every link that was not used yet. Returns how many could still have been used. */
+  cancelOpenLoginLinks(now: number, reason: string): number {
+    return this.run(
+      `UPDATE login_links SET used_at = $now, used_by = $reason
+       WHERE used_at IS NULL AND expires_at > $now`,
+      { now, reason },
+    )
+  }
+
+  pruneLoginLinks(before: number): void {
+    this.run('DELETE FROM login_links WHERE expires_at < $before', { before })
   }
 
   // ---------- audit ----------
