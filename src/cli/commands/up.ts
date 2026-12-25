@@ -20,15 +20,7 @@ import { makePrivate } from '../private-folder'
 import { otherSetupDone, withSetupLock } from '../setup-lock'
 import { clearStopMarker } from '../stop-marker'
 import { CliError, confirm, isInteractive, out, style } from '../ui'
-import {
-  describePlan,
-  inspect,
-  inspectAgain,
-  type Plan,
-  planFor,
-  type Situation,
-  stillToDo,
-} from '../up-plan'
+import { describePlan, inspect, type Plan, planFor, type Situation, stillToDo } from '../up-plan'
 
 const HELP = `Usage: officemates up [options]
        officemates            (the same)
@@ -213,15 +205,16 @@ export async function run(argv: string[]): Promise<number> {
   const port = intOption('up', 'port', values.port, 0, 65535)
   const noSetup = values['no-setup'] === true
   const home = officematesHome()
+  const look = () => inspect(home, resolve(hubDataDir()), values.force === true)
   await otherSetupDone(home)
-  const before = await inspect(home, resolve(hubDataDir()), values.force === true)
+  const before = await look()
   const asked = planFor(before, noSetup)
   if (asked.joins && !(await agreed(before, asked, values.yes === true))) return 1
 
   return withSetupLock(home, async () => {
     makePrivate(home)
     // Another `up` may have done all of it while this one asked or waited for its turn.
-    const s = await inspectAgain(before)
+    const s = await look()
     if (s.machine && s.machine.hubId !== s.officeId) return upElsewhere(s, s.machine, !noSetup)
     return upHere(s, stillToDo(planFor(s, noSetup), asked), {
       port,

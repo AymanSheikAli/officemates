@@ -26699,23 +26699,19 @@ function readMachineToLeave(home) {
   }
 }
 async function inspect(home, dataDir, force) {
-  const machine = force ? void 0 : readMachine(home);
-  const leaves2 = force ? readMachineToLeave(home) : void 0;
+  const joined = force ? readMachineToLeave(home) : readMachine(home);
   const hub = await probeHub(dataDir);
   const officeId = hub?.hubId ?? await officeIdIn(dataDir);
+  const startsOver = force && !(joined && joined.hubId === officeId && joinedMeanwhile(joined));
   return {
     home,
     dataDir,
-    startsOver: force,
-    ...machine ? { machine } : {},
-    ...leaves2 ? { leaves: leaves2 } : {},
+    startsOver,
+    ...joined && !startsOver ? { machine: joined } : {},
+    ...joined && startsOver ? { leaves: joined } : {},
     ...hub ? { hub } : {},
     ...officeId ? { officeId } : {}
   };
-}
-async function inspectAgain(before) {
-  const startsOver = before.startsOver && readMachineToLeave(before.home)?.deviceId === before.leaves?.deviceId;
-  return inspect(before.home, before.dataDir, startsOver);
 }
 function planFor2(s, noSetup) {
   const joins = !s.machine;
@@ -26770,6 +26766,7 @@ function describePlan(s, plan) {
      ${style.dim(`Undo: ${undo}`)}`);
   return ["Officemates puts your coding agents in one chat. It will now:", "", ...lines].join("\n");
 }
+var joinedMeanwhile;
 var init_up_plan = __esm({
   "src/cli/up-plan.ts"() {
     "use strict";
@@ -26783,6 +26780,7 @@ var init_up_plan = __esm({
     init_hub_state();
     init_local_policy();
     init_ui();
+    joinedMeanwhile = ({ pairedAt }) => pairedAt >= performance.timeOrigin && pairedAt <= Date.now();
   }
 });
 
@@ -56099,13 +56097,14 @@ async function run(argv) {
   const port = intOption("up", "port", values.port, 0, 65535);
   const noSetup = values["no-setup"] === true;
   const home = officematesHome();
+  const look = () => inspect(home, resolve4(hubDataDir()), values.force === true);
   await otherSetupDone(home);
-  const before = await inspect(home, resolve4(hubDataDir()), values.force === true);
+  const before = await look();
   const asked = planFor2(before, noSetup);
   if (asked.joins && !await agreed(before, asked, values.yes === true)) return 1;
   return withSetupLock(home, async () => {
     makePrivate(home);
-    const s = await inspectAgain(before);
+    const s = await look();
     if (s.machine && s.machine.hubId !== s.officeId) return upElsewhere(s, s.machine, !noSetup);
     return upHere(s, stillToDo(planFor2(s, noSetup), asked), {
       port,

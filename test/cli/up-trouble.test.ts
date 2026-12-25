@@ -13,15 +13,16 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { probeDaemon } from '../../src/cli/daemon-control'
 import { writeHubState } from '../../src/cli/hub-state'
-import { pidAlive } from '../../src/cli/lock'
+import { pidAlive, tryAcquireLock } from '../../src/cli/lock'
 import { HubDb } from '../../src/hub/db'
+import { homePaths } from '../../src/shared/paths'
 import type { TestComputer } from './helpers'
 import { realOffices } from './real-offices'
 
 // `officemates up` and `down` when something is in the way: another `up`, a closed pipe, a revoked computer,
 // another office at the same address. Real processes, like in up.test.ts.
 
-const { bundle, computer, office, run, hubState, machine, foregroundHub } = realOffices()
+const { bundle, cleanups, computer, office, run, hubState, machine, foregroundHub } = realOffices()
 
 const FIRST_RUN = ['up', '--yes', '--no-open', '--port', '0']
 const settingsOf = (c: TestComputer) => join(c.root, '.claude', 'settings.json')
@@ -39,6 +40,25 @@ function inHubDb<T>(c: TestComputer, use: (db: HubDb) => T): T {
     return use(db)
   } finally {
     db.close()
+  }
+}
+
+/** Runs a command whose output can be followed meanwhile. */
+function follow(c: TestComputer, ...args: string[]) {
+  const child = spawn(process.execPath, [bundle, ...args], { env: c.env, stdio: ['ignore', 'pipe', 'pipe'] })
+  cleanups.push(() => child.kill('SIGKILL'))
+  let text = ''
+  for (const stream of [child.stdout, child.stderr])
+    stream.on('data', (d: Buffer) => {
+      text += d.toString()
+    })
+  const ended = new Promise<number | null>((resolve) => {
+    child.once('close', resolve)
+  })
+  return {
+    signal: (name: NodeJS.Signals) => child.kill(name),
+    says: (words: string) => vi.waitUntil(() => text.includes(words), { timeout: 20_000 }),
+    works: async () => expect(await ended, text).toBe(0),
   }
 }
 
@@ -61,9 +81,17 @@ describe('two at once', () => {
   it('start over once with --force', async () => {
     const c = await office()
     const before = machine(c).deviceId
-    const again = [...FIRST_RUN.slice(0, 3), '--force']
-    const both = await Promise.all([run(c, ...again), run(c, ...again)])
-    for (const res of both) expect(res.code, res.stdout + res.stderr).toBe(0)
+    // Both wait for something else to finish. Then the second one stands still while the first one works.
+    const other = tryAcquireLock(join(homePaths(c.home).runDir, 'setup.lock'))
+    const again = () => follow(c, 'up', '--yes', '--no-open', '--force')
+    const first = again()
+    const second = again()
+    for (const up of [first, second]) await up.says('Waiting for it to finish')
+    second.signal('SIGSTOP')
+    other?.release()
+    await first.works()
+    second.signal('SIGCONT')
+    await second.works()
     expect((await probeDaemon(c.home))?.deviceId).toBe(machine(c).deviceId)
     expect(machine(c).deviceId).not.toBe(before)
     await run(c, 'down')

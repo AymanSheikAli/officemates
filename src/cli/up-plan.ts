@@ -49,30 +49,25 @@ function readMachineToLeave(home: string): MachineConfig | undefined {
   }
 }
 
+/** Whether the computer joined since this command was started: then another one that ran beside it did it. */
+const joinedMeanwhile = ({ pairedAt }: MachineConfig): boolean =>
+  pairedAt >= performance.timeOrigin && pairedAt <= Date.now()
+
+/** What is there now. Two commands with `force` at the same time start over once. */
 export async function inspect(home: string, dataDir: string, force: boolean): Promise<Situation> {
-  const machine = force ? undefined : readMachine(home)
-  const leaves = force ? readMachineToLeave(home) : undefined
+  const joined = force ? readMachineToLeave(home) : readMachine(home)
   const hub = await probeHub(dataDir)
   const officeId = hub?.hubId ?? (await officeIdIn(dataDir))
+  const startsOver = force && !(joined && joined.hubId === officeId && joinedMeanwhile(joined))
   return {
     home,
     dataDir,
-    startsOver: force,
-    ...(machine ? { machine } : {}),
-    ...(leaves ? { leaves } : {}),
+    startsOver,
+    ...(joined && !startsOver ? { machine: joined } : {}),
+    ...(joined && startsOver ? { leaves: joined } : {}),
     ...(hub ? { hub } : {}),
     ...(officeId ? { officeId } : {}),
   }
-}
-
-/**
- * The same look again, now that no other command changes the setup. When another one started this computer
- * over in the meantime, that is done.
- */
-export async function inspectAgain(before: Situation): Promise<Situation> {
-  const startsOver =
-    before.startsOver && readMachineToLeave(before.home)?.deviceId === before.leaves?.deviceId
-  return inspect(before.home, before.dataDir, startsOver)
 }
 
 export interface Plan {
