@@ -1,14 +1,17 @@
-// Installs a packed release into an empty prefix and goes through a first run with it, in a home directory
-// of its own: licenses, version, up, the page and its assets, status, down. Nothing outside the temp folder
-// changes.
+// Installs a packed release into an empty prefix, with the command people are told to use, and goes through a
+// first run with it, in a home directory of its own: licenses, version, up, the page and its assets, status,
+// down. Nothing outside the temp folder changes.
 //   node scripts/smoke-package.mjs <officemates.tgz>
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { build } from 'esbuild'
 
 const exec = promisify(execFile)
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -31,10 +34,33 @@ async function officemates(...args) {
   return stdout
 }
 
+/** Runs the official install command, with this package in place of the released one. */
+async function install() {
+  const source = await build({
+    entryPoints: [join(root, 'src/shared/install.ts')],
+    write: false,
+    format: 'esm',
+    logLevel: 'silent',
+  })
+  const { INSTALL_COMMAND, PACKAGE_URL } = await import(
+    `data:text/javascript;base64,${Buffer.from(source.outputFiles[0].text).toString('base64')}`
+  )
+  const release = createServer((_req, res) => res.end(readFileSync(tarball))).listen(0, '127.0.0.1')
+  try {
+    await once(release, 'listening')
+    const url = `http://127.0.0.1:${release.address().port}/officemates.tgz`
+    const [npm, ...args] = INSTALL_COMMAND.replace(PACKAGE_URL, url).split(' ')
+    console.log(`$ ${npm} ${args.join(' ')}`)
+    // The package has no dependencies, so npm needs nothing else.
+    const quiet = ['--prefix', prefix, '--no-audit', '--no-fund', '--no-update-notifier']
+    await exec(npm, [...args, ...quiet], { env, cwd: temp, timeout: 120_000 })
+  } finally {
+    release.close()
+  }
+}
+
 try {
-  // The package has no dependencies, so npm needs no network.
-  const install = ['install', '-g', '--prefix', prefix, '--offline', '--no-audit', '--no-fund', tarball]
-  await exec('npm', install, { env, cwd: temp, timeout: 120_000 })
+  await install()
 
   const dist = join(prefix, 'lib/node_modules/officemates/dist')
   assert.match(readFileSync(join(dist, 'THIRD-PARTY-LICENSES.txt'), 'utf8'), /^ws \d.*^zod \d/ms)

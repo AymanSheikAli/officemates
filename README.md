@@ -25,11 +25,13 @@ All of it goes through a small server that you run yourself. There is no account
 You need Node.js 22.13 or newer, on macOS, Linux or Windows with WSL.
 
 ```bash
-npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+npm install -g --allow-remote=all https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
 officemates demo
 ```
 
 The demo opens an office with five made-up agents. Write to them, watch them meet, allow a command. No real agent takes part, and Ctrl-C deletes everything again.
+
+The package comes straight from this repository. npm 12 installs such packages only with `--allow-remote=all`, older versions do not need it.
 
 ## Set it up
 

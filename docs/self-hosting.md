@@ -133,7 +133,7 @@ A sign-in has two parts: a cookie, and a key that only the page of the office ca
 **Updates.** Update the office first and the other computers after it. An older office cannot understand newer computers, while a newer office gets along with older ones.
 
 ```bash
-npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+npm install -g --allow-remote=all https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
 officemates
 ```
 
@@ -142,7 +142,7 @@ The second command starts the new version and updates the hooks in Claude Code.
 On a server with the systemd unit, restart the service instead:
 
 ```bash
-sudo npm install -g https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
+sudo npm install -g --allow-remote=all https://github.com/AymanSheikAli/officemates/releases/latest/download/officemates.tgz
 sudo systemctl restart officemates
 ```
 

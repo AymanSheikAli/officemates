@@ -56518,7 +56518,7 @@ var init_install = __esm({
     REPO = "AymanSheikAli/officemates";
     REPO_URL = `https://github.com/${REPO}`;
     PACKAGE_URL = `${REPO_URL}/releases/latest/download/officemates.tgz`;
-    INSTALL_COMMAND = `npm install -g ${PACKAGE_URL}`;
+    INSTALL_COMMAND = `npm install -g --allow-remote=all ${PACKAGE_URL}`;
   }
 });
 
