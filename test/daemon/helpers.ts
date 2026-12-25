@@ -166,23 +166,18 @@ export async function waitConnected(d: TestDaemon): Promise<void> {
   await waitFor(() => d.core.link.connected, 5000, 'daemon connected to the hub')
 }
 
-const liveRuntimes = new Set<ChildProcess>()
-// Safety net: no fake runtime outlives the test worker, even if a test forgets to stop it.
-process.on('exit', () => {
-  for (const c of liveRuntimes) if (c.exitCode === null) c.kill('SIGKILL')
-})
-
-/** A stand-in agent runtime (the `claude` process): a sleeping child whose pid the session is keyed on. */
+/**
+ * A stand-in agent runtime (the `claude` process): a sleeping child whose pid the session is keyed on. It reads
+ * from the test, so it ends together with it, even when a test forgets to stop it or the test runner is killed.
+ */
 export class FakeRuntime {
   readonly child: ChildProcess
   /** argv0 'claude' makes it look like a real Claude Code process to the ancestry walk. */
   constructor(opts: { argv0?: string } = {}) {
-    this.child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], {
-      stdio: 'ignore',
+    this.child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], {
+      stdio: ['pipe', 'ignore', 'ignore'],
       ...(opts.argv0 ? { argv0: opts.argv0 } : {}),
     })
-    liveRuntimes.add(this.child)
-    this.child.once('exit', () => liveRuntimes.delete(this.child))
   }
   get pid(): number {
     return this.child.pid ?? -1
